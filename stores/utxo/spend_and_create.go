@@ -1955,7 +1955,7 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 		logger.Errorf("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery: %v", hash.String(), listErr)
 		prometheusCreateFirstFinalizeFailed.Inc()
 
-		return md, spends, errors.NewProcessingError("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery", hash.String(), listErr)
+		return md, spends, errors.NewProcessingError("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery", hash.String(), parentListWriteError(hash, listErr))
 	}
 
 	// The lease of the call that creates a record is its attempt token.
@@ -2023,6 +2023,18 @@ func correctCreatedParentList(ctx context.Context, s any, tx *bt.Tx, attempt []b
 	}
 
 	return w.WriteCreatingParentLanePositions(writeCtx, []chainhash.Hash{*tx.TxIDChainHash()}, [][]byte{attempt}, lists)[0]
+}
+
+// parentListWriteError is what a caller is told of err, which stopped the list of txid from being
+// made right under a context of its own. A context error there is not the caller's, and the retry
+// predicate refuses it, so a storage error without its text replaces it. Any other error is returned
+// as it is.
+func parentListWriteError(txid *chainhash.Hash, err error) error {
+	if !errors.IsContextError(err) {
+		return err
+	}
+
+	return errors.NewStorageError("the parent lane positions of %s could not be written in time", txid.String())
 }
 
 // writeRecoveredParentList writes, before a recovery finishes a record, the record's list of its

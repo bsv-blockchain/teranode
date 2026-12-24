@@ -2076,6 +2076,10 @@ func TestRollForwardWritesTheParentListBeforeTheFinalize(t *testing.T) {
 			spendErr: locked, existing: begun, positions: oneGone,
 		},
 		{name: "the write fails", spends: answered(), writeErr: errors.NewStorageError("refused"), written: want},
+		{
+			name: "a record completed as conflicting whose list write fails", spends: []*Spend{{}, {Err: errors.ErrSpent}},
+			spendErr: taken, existing: begun, positions: both, writeErr: errors.NewStorageError("refused"), written: want,
+		},
 		{name: "the write fails at shadow", spends: answered(), lenient: true, writeErr: errors.NewStorageError("refused"), written: want, finalized: true},
 		{name: "a parent without a position at shadow", spends: []*Spend{{}, {}}, lenient: true, finalized: true},
 	} {
@@ -4486,6 +4490,7 @@ func TestSequentialSpendAndCreateCopiesTheParentsPositionsFromItsSpends(t *testi
 type listingSpenderStore struct {
 	laneSpenderStore
 	readErr      error
+	writeErr     error
 	listFailures int
 }
 
@@ -4498,7 +4503,46 @@ func (l *listingSpenderStore) ReadLanePositions(context.Context, []chainhash.Has
 }
 
 func (l *listingSpenderStore) WriteCreatingParentLanePositions(_ context.Context, txids []chainhash.Hash, _ [][]byte, _ [][]uint64) []error {
-	return make([]error, len(txids))
+	errs := make([]error, len(txids))
+	for i := range errs {
+		errs[i] = l.writeErr
+	}
+
+	return errs
+}
+
+// A create-first list write runs on a context of its own, so one that ran out of it is retryable.
+// Every other error keeps what callers read in it.
+func TestSequentialSpendAndCreateCreateFirstListWriteError(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+
+	for _, tc := range []struct {
+		name          string
+		writeErr      error
+		parentMissing bool
+	}{
+		{name: "the write ran out of time", writeErr: errors.NewStorageError("write", context.DeadlineExceeded)},
+		{name: "a lane refusal is passed on", writeErr: NewLaneParentMissingError(&parent, 0), parentMissing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &listingSpenderStore{writeErr: tc.writeErr}
+			f.spends = []*Spend{{TxID: &parent, ParentLanePosition: lane.Pack(3, 2)}}
+			f.createMeta = &meta.Data{Attempt: []byte{1}}
+			f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f,
+				childOf(t, []chainhash.Hash{parent}, []uint32{0}), 100, true)
+			require.Error(t, err)
+
+			if !tc.parentMissing {
+				require.True(t, errors.IsRetryableError(err), "%v", err)
+			}
+
+			require.False(t, errors.IsContextError(err), "%v", err)
+			require.Equal(t, tc.parentMissing, IsLaneParentMissing(err), "%v", err)
+			require.Zero(t, f.finalizeCalls, "the record stays creating")
+		})
+	}
 }
 
 // A spend-first create at lanes that cannot read a parent writes no record and keeps its spends,

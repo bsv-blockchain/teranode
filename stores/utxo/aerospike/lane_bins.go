@@ -697,6 +697,11 @@ func (s *Store) replaceParentLaneList(ctx context.Context, txid *chainhash.Hash,
 	locked := time.Now()
 
 	lockKey, lockToken, err := s.acquireLock(txid, lockRecords)
+	if errors.Is(err, errors.ErrTxExists) {
+		// Passed on, ErrTxExists would be read above as a transaction that is already stored.
+		return false, errors.NewStorageError("the creation lock of %s is held, so its parent lane positions are not replaced", txid.String())
+	}
+
 	if err != nil {
 		return false, err
 	}

@@ -920,6 +920,29 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 		require.ErrorIs(t, repair(ended, child, own, want, reversed), errors.ErrContextCanceled)
 		requireLaneParts(t, client, store, child, limit, 0, reversed)
 	})
+
+	// Quick validation and a netted list read ErrTxExists as a record that is already stored.
+	t.Run("a held creation lock is a storage error, not an existing transaction", func(t *testing.T) {
+		child, attempt, want, reversed := stopped(t, 0x8100)
+		txid := child.TxIDChainHash()
+
+		lockKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, teranodeaerospike.LockRecordIndex))
+		require.NoError(t, err)
+		require.NoError(t, client.Put(nil, lockKey, aerospike.BinMap{"created_at": 1}))
+
+		errs := store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*txid}, [][]byte{attempt}, [][]uint64{want})
+		require.Error(t, errs[0])
+		require.NotErrorIs(t, errs[0], errors.ErrTxExists)
+		require.True(t, errors.IsRetryableError(errs[0]), "%v", errs[0])
+		requireLaneParts(t, client, store, child, limit, 0, reversed)
+
+		_, err = client.Delete(nil, lockKey)
+		require.NoError(t, err)
+
+		errs = store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*txid}, [][]byte{attempt}, [][]uint64{want})
+		require.NoError(t, errs[0])
+		requireLaneParts(t, client, store, child, limit, 1, want)
+	})
 }
 
 // A create stopped after its parts, or after its master record, is finished by the same call, with

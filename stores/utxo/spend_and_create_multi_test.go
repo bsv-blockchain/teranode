@@ -543,6 +543,29 @@ func TestListAboveCheckpointNetsWithoutMinedBlockInfos(t *testing.T) {
 	}
 }
 
+// A netted list's write of a chained record's parent list runs on a context of its own, so one that
+// ran out of it fails that record with a retryable error and keeps what the record answered.
+func TestCorrectChainedListWriteOutOfTime(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+	tx := childOf(t, []chainhash.Hash{parent}, []uint32{0})
+	md := &meta.Data{}
+	spends := []*Spend{{TxID: &parent, ParentLanePosition: lane.Pack(3, 2)}}
+
+	l := &listLanes{list: &SpendAndCreateMultiList{TxIDs: []chainhash.Hash{*tx.TxIDChainHash()}}, txs: []*bt.Tx{tx},
+		copies: make([][]uint64, 1), right: make([]bool, 1)}
+	store := &listingSpenderStore{writeErr: errors.NewStorageError("write", context.DeadlineExceeded)}
+	results := []SpendAndCreateMultiResult{{Status: MultiTxCreated, Meta: md, Spends: spends}}
+
+	left := l.correctChained(context.Background(), store, time.Now().Add(time.Minute), []int{0}, [][]byte{{1}}, results)
+
+	require.Equal(t, []int{0}, left)
+	require.Equal(t, MultiTxFailed, results[0].Status)
+	require.True(t, errors.IsRetryableError(results[0].Err), "%v", results[0].Err)
+	require.False(t, errors.IsContextError(results[0].Err), "%v", results[0].Err)
+	require.Same(t, md, results[0].Meta)
+	require.Equal(t, spends, results[0].Spends)
+}
+
 // optionRecordingMultiStore records the options of every create a list makes.
 type optionRecordingMultiStore struct {
 	*laneRecordingMultiStore

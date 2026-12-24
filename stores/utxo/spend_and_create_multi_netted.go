@@ -593,7 +593,7 @@ func (l *listLanes) correctChained(ctx context.Context, s any, deadline time.Tim
 		}
 
 		results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
-			Err: errors.NewProcessingError("SpendAndCreateMulti: the parent lane positions of %s could not be written, it is left creating for recovery", l.list.TxIDs[i], errs[k])}
+			Err: errors.NewProcessingError("SpendAndCreateMulti: the parent lane positions of %s could not be written, it is left creating for recovery", l.list.TxIDs[i], parentListWriteError(&l.list.TxIDs[i], errs[k]))}
 		left = append(left, i)
 	}
 
