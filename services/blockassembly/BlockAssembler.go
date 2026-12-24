@@ -334,16 +334,31 @@ type BlockAssembler struct {
 	// subtree is gone mined, while their mark off the longest chain is unfinished; the record
 	// under SkippedForkMarkStateKey carries them, so a start repairs them although its pool is
 	// empty. skippedForkAtStart is set while Start runs the mark, before the pool is loaded. All
-	// are owned by the block-processing loop, and by Start before it.
-	skippedForkBlocksMarked  map[chainhash.Hash]uint32
-	skippedForkHeldRepair    []chainhash.Hash
-	skippedForkAtStart       bool
-	skippedForkMarkPending   bool
-	skippedForkReloadPending bool
-	skippedForkMarkWait      time.Duration
-	skippedForkMarkRetryAt   time.Time
-	skippedForkMarkRan       bool
-	skippedForkRecheck       map[chainhash.Hash]struct{}
+	// are owned by the block-processing loop, and by Start before it. skippedForkUnjudged holds, of
+	// a fork block kept for the lane index after its other transactions were marked, the ones the
+	// index could not judge and the block's height, so a later run looks up only those; a block that falls
+	// below the mark's floor owes them to the next pool reload. It is in memory only.
+	// skippedForkPoolable holds, at lanes, the transactions a run marked off the longest chain, and
+	// before a load those it could not judge, whether the pool holds them or not, until a successful
+	// pool reload has read them (skippedForkPoolableLoaded): a reload rebuilds the pool from the lane
+	// window, which does not return every record, so it reads these by hash as well. It is in
+	// memory only; while it holds any, the mark's record stays pending, so a start marks the fork
+	// blocks again and rebuilds it.
+	skippedForkBlocksMarked map[chainhash.Hash]uint32
+	skippedForkUnjudged     map[chainhash.Hash]skippedForkWait
+	skippedForkPoolable     map[chainhash.Hash]struct{}
+	// skippedForkPoolableLoaded is the set of skippedForkPoolable the last lane window load took when
+	// it opened, set when that load has read to its end and nil while one is open. The load runs
+	// while the block-processing loop waits for it, and clearSkippedForkReload drops it.
+	skippedForkPoolableLoaded atomic.Pointer[map[chainhash.Hash]struct{}]
+	skippedForkHeldRepair     []chainhash.Hash
+	skippedForkAtStart        bool
+	skippedForkMarkPending    bool
+	skippedForkReloadPending  bool
+	skippedForkMarkWait       time.Duration
+	skippedForkMarkRetryAt    time.Time
+	skippedForkMarkRan        bool
+	skippedForkRecheck        map[chainhash.Hash]struct{}
 	// skippedForkRechecking holds the hashes a recheck is checking, which saveLaneRecheck keeps in
 	// the record until the check has finished.
 	skippedForkRechecking []chainhash.Hash
@@ -970,7 +985,7 @@ drain:
 		refused := errors.NewProcessingError("[BlockAssembler] reset refused: the mark of skipped fork transactions it would owe cannot be recorded", err)
 		b.logger.Errorf("%v", refused)
 
-		b.onResetDone(storageTriggered, subtreeprocessor.ResetResponse{}, refused)
+		b.onResetDone(ctx, storageTriggered, subtreeprocessor.ResetResponse{}, refused)
 
 		b.resetOwed = owed
 
@@ -1068,7 +1083,7 @@ drain:
 	}
 	// Judge the storage outcome of this reset before replay can return an
 	// unrelated history error. A clean rotation still cured its disk fault.
-	b.onResetDone(storageTriggered, resp, err)
+	b.onResetDone(ctx, storageTriggered, resp, err)
 	// The senders get the reset's own outcome. A failed replay afterwards is not a failed reset:
 	// the pending history stays set, and the next pass replays it from the saved position
 	// without resetting again.
@@ -2198,7 +2213,7 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	}
 
 	// That load is the pool reload a mark of skipped fork transactions at start-up may owe.
-	b.skippedForkReloadPending = false
+	b.clearSkippedForkReload(ctx)
 
 	recoveredIDs, recoveryErr := b.prepareRecoveredConflictUpdates(ctx)
 	if recoveryErr != nil {
@@ -3228,7 +3243,7 @@ func (b *BlockAssembler) storageResetInterval() time.Duration {
 // fallbacks) and records its outcome like the resetCh handler does.
 func (b *BlockAssembler) resetAndRecord(ctx context.Context, validateInputs bool) error {
 	resp, err := b.resetWithResponse(ctx, validateInputs)
-	b.onResetDone(false, resp, err)
+	b.onResetDone(ctx, false, resp, err)
 
 	return err
 }
@@ -3236,7 +3251,7 @@ func (b *BlockAssembler) resetAndRecord(ctx context.Context, validateInputs bool
 // resetToBlockAndRecord preserves the movement target when a reorg needs a reset.
 func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *model.BlockHeader, height uint32, validateInputs bool) error {
 	resp, err := b.resetToBlockWithResponse(ctx, header, height, validateInputs)
-	b.onResetDone(false, resp, err)
+	b.onResetDone(ctx, false, resp, err)
 
 	return err
 }
@@ -3252,7 +3267,7 @@ func (b *BlockAssembler) resetToBlockAndRecord(ctx context.Context, header *mode
 //   - anything else (a non-storage failure after the rotation, which
 //     discarded the phantom, or a manual/reorg reset whose reload left one,
 //     which raises its own request): unchanged.
-func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocessor.ResetResponse, resetErr error) {
+func (b *BlockAssembler) onResetDone(ctx context.Context, storageTriggered bool, resp subtreeprocessor.ResetResponse, resetErr error) {
 	if storageTriggered {
 		b.lastStorageResetDone = time.Now()
 	}
@@ -3265,7 +3280,7 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 	// A reset that finished reloaded every unmined transaction, which is the pool reload a
 	// mark of skipped fork transactions may still owe.
 	if resetErr == nil {
-		b.skippedForkReloadPending = false
+		b.clearSkippedForkReload(ctx)
 	}
 
 	switch {
