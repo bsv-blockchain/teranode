@@ -1253,7 +1253,7 @@ func TestCreateFailedBesideItsPartsMarksOnlyALapsedLock(t *testing.T) {
 	ctx := context.Background()
 	tSettings := laneShadowTestSettings(t)
 
-	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	client, store, _, deferFn, storeURL := initAerospikeWithURL(t, tSettings, ulogger.NewErrorTestLogger(t), nil)
 	t.Cleanup(deferFn)
 
 	const (
@@ -1318,6 +1318,43 @@ func TestCreateFailedBesideItsPartsMarksOnlyALapsedLock(t *testing.T) {
 				require.False(t, exists, "no master")
 			})
 		}
+	}
+
+	// A create runs on its store's context, which ends when the node stops. The body's own error
+	// holds no cancellation, so there only the mark keeps the spends.
+	for _, failBody := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the store's context ends, body fails %v", failBody), func(t *testing.T) {
+			storeCtx, stop := context.WithCancel(ctx)
+			t.Cleanup(stop)
+
+			stopping, err := teranodeaerospike.New(storeCtx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+			stopping.LeaveSharedClientOpenOnClose()
+			stopping.SetExternalStore(memory.New())
+
+			seed += 10
+			child, _, want := wideChild(t, ctx, client, stopping, seed, 5, 1)
+
+			if failBody {
+				stopping.SetExternalStore(setFailingBlobStore{Store: memory.New(), before: stop})
+			} else {
+				teranodeaerospike.SetAfterParentLanePartsWritten(func() error {
+					stop()
+
+					return nil
+				})
+				t.Cleanup(func() { teranodeaerospike.SetAfterParentLanePartsWritten(nil) })
+			}
+
+			_, err = stopping.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, uint64(seed))), utxo.WithParentLanePositions(want))
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.Equal(t, !failBody, errors.Is(err, context.Canceled), "%v", err)
+			require.True(t, utxo.IsCreateOutcomeUnknown(err), "%v", err)
+
+			exists, err := client.Exists(nil, masterRecordKey(t, stopping, child.TxIDChainHash()))
+			require.NoError(t, err)
+			require.False(t, exists, "no master")
+		})
 	}
 }
 
