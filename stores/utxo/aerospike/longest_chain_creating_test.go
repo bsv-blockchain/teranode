@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -751,4 +752,114 @@ func TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches(t *testing.T) 
 			require.Nil(t, unminedSinceOf(t, &hashes[i]), "transaction %d is marked although another batch failed", i)
 		}
 	})
+}
+
+// TestMarkOnLongestChain_ClearsCreatingOnEveryRecordOfAPaginatedTransaction: the mark settles a
+// creating record that has no attempt token by clearing the pages first and the master last. A
+// page that fails stops the mark, and a page that is missing keeps the bin on the master.
+func TestMarkOnLongestChain_ClearsCreatingOnEveryRecordOfAPaginatedTransaction(t *testing.T) {
+	// Ten outputs at batch size 4: the master and pages 1 and 2, with one vout on each.
+	vouts := []uint32{0, 5, 9}
+
+	for _, tc := range []struct {
+		name        string
+		lockedPage  bool // page 1 is locked before the mark
+		failPage    bool // the clear of page 2 fails
+		missingPage bool // page 2 is deleted
+	}{
+		{name: "every record loses creating and the mark lands"},
+		{name: "the locked flag of a page is left as it was", lockedPage: true},
+		{name: "a page clear that fails stops the mark", failPage: true},
+		{name: "a missing page keeps creating on the master and the mark lands", missingPage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := ulogger.NewErrorTestLogger(t)
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.UtxoBatchSize = 4
+
+			client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+			t.Cleanup(deferFn)
+			cleanDB(t, client)
+			require.NoError(t, store.SetBlockHeight(1000))
+
+			// createTransactionWithOutputs spends the zero hash, so the store treats the parent as a
+			// coinbase; spend it well past maturity.
+			const spendHeight = 5000
+
+			parent := createTransactionWithOutputs(10)
+			hash := parent.TxIDChainHash()
+
+			_, err := store.Create(ctx, parent, 900)
+			require.NoError(t, err)
+			require.Equal(t, 2, totalExtraRecs(t, client, store, hash))
+
+			for i := uint32(0); i <= 2; i++ {
+				markCreating(t, client, store, hash, i)
+			}
+
+			if tc.lockedPage {
+				key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
+				require.NoError(t, keyErr)
+				require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Locked.String(), true)))
+			}
+
+			page2Key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 2))
+			require.NoError(t, err)
+
+			var refused *atomic.Int32
+
+			switch {
+			case tc.missingPage:
+				_, err = client.Delete(nil, page2Key)
+				require.NoError(t, err)
+			case tc.failPage:
+				refused = refuseWritesTo(store, client, page2Key)
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+			}
+
+			require.NotNil(t, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "precondition: the transaction is unmined")
+
+			err = store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+
+			store.SetBatchOperateFn(nil)
+
+			unminedSince := recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()]
+
+			if tc.failPage {
+				require.Error(t, err)
+				require.Positive(t, refused.Load(), "the fault must have fired")
+				require.True(t, recordHasCreatingBin(t, client, store, hash, 0), "the master of an incomplete transaction must keep creating")
+				require.NotNil(t, unminedSince, "nothing is marked")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Nil(t, unminedSince, "the transaction is marked")
+
+			if tc.missingPage {
+				require.True(t, recordHasCreatingBin(t, client, store, hash, 0), "the master of an incomplete transaction must keep creating")
+				require.False(t, recordHasCreatingBin(t, client, store, hash, 1))
+
+				return
+			}
+
+			for i := uint32(0); i <= 2; i++ {
+				require.Falsef(t, recordHasCreatingBin(t, client, store, hash, i), "record %d must not have a creating bin", i)
+			}
+
+			if tc.lockedPage {
+				require.True(t, recordLocked(t, client, store, hash, 1), "the mark is not a mine, so it leaves the locked flag of a page")
+			}
+
+			for _, vout := range vouts {
+				if tc.lockedPage && vout == 5 {
+					continue // the locked page refuses a spend
+				}
+
+				_, err = store.Spend(ctx, spendOutput(t, parent, vout), spendHeight)
+				require.NoErrorf(t, err, "vout %d must be spendable", vout)
+			}
+		})
+	}
 }
