@@ -482,7 +482,8 @@ type BlockAttempt struct {
 // writing it. A caller takes a new random token for each attempt at a block and passes it on every
 // list of that attempt. utxoset needs it for a list below the checkpoint at
 // utxostore_laneMigration lanes: a list whose token is not the one on record for the block looks
-// for each transaction before writing it, and a list with the token on record does not.
+// for each transaction before writing it, and a list with the token on record does not, unless
+// tx_mined partitions from before the switch to lanes remain.
 func WithBlockAttempt(blockHash chainhash.Hash, token [16]byte) CreateOption {
 	return func(o *CreateOptions) {
 		o.BlockAttempt = &BlockAttempt{BlockHash: blockHash, Token: token}

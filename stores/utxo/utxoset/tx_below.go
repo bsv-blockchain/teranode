@@ -36,9 +36,10 @@ func belowWidthFor(retention uint32) uint64 {
 }
 
 // belowSchemaSQL creates what utxostore_laneMigration lanes adds to the schema, in one transaction
-// under an advisory lock on the table's name, so two stores that open at once take turns.
-// tx_below's column order packs without padding.
+// under an advisory lock on the table's name, so two stores that open at once take turns. A lock
+// wait ends after widthsLockTimeout. tx_below's column order packs without padding.
 var belowSchemaSQL = fmt.Sprintf(`
+SET LOCAL lock_timeout = '%dms';
 SELECT pg_advisory_xact_lock(%d, %d);
 CREATE TABLE IF NOT EXISTS tx_below (
     lane_position  BIGINT   NOT NULL,
@@ -66,7 +67,7 @@ CREATE TABLE IF NOT EXISTS tx_below_state (
     width          BIGINT   NOT NULL CHECK (width > 0),
     refused_height INTEGER  NOT NULL DEFAULT 0
 );
-ALTER TABLE applied_block ADD COLUMN IF NOT EXISTS attempt BYTEA`, partitionLockKey1, partitionLockKey2("tx_below"))
+ALTER TABLE applied_block ADD COLUMN IF NOT EXISTS attempt BYTEA`, widthsLockTimeout.Milliseconds(), partitionLockKey1, partitionLockKey2("tx_below"))
 
 // belowRecordWidthSQL records the partition width the first time, and belowWidthSQL reads the one
 // recorded, which never changes.
@@ -209,7 +210,7 @@ SELECT state.refused_height,
 // markBelowAttempt records the list's attempt at its block and reads which of its transactions
 // have identity rows. look is true when the block is on record under another attempt's token, so an
 // earlier write may hold some of the transactions in tx_below. A block at or below the refused
-// height, which the drop raises past every partition it has dropped, is refused.
+// height, which a drop raises before it detaches its partition, is refused.
 func (s *Store) markBelowAttempt(ctx context.Context, list *utxo.SpendAndCreateMultiList,
 	height uint32) (held map[chainhash.Hash]bool, look bool, err error) {
 	attempt := list.Options.BlockAttempt
@@ -234,7 +235,7 @@ func (s *Store) markBelowAttempt(ctx context.Context, list *utxo.SpendAndCreateM
 	}
 
 	if int64(height) <= int64(refused) {
-		return nil, false, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] a list of block %s at height %d is refused: tx_below partitions up to height %d have been dropped",
+		return nil, false, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] a list of block %s at height %d is refused: tx_below partitions up to height %d have been dropped or are about to be",
 			attempt.BlockHash.String(), height, refused)
 	}
 

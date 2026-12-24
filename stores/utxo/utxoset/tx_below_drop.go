@@ -85,9 +85,10 @@ SELECT EXISTS (SELECT 1 FROM %s
  WHERE lane_position <@ (SELECT range_agg(int8range(r.lo, r.hi, '[]'))
                            FROM unnest($1::bigint[], $2::bigint[]) AS r(lo, hi)))`
 
-// The drop's records, written with the DROP TABLE in one transaction. The marks of refused blocks,
-// the applied_block rows with an attempt token, go with it: such a block is never written again. A
-// row with no token stays.
+// belowRefuseSQL raises the refused height, which a drop does before it detaches. The others are the
+// drop's records, written with the DROP TABLE in one transaction. The marks of refused blocks, the
+// applied_block rows with an attempt token, go with it: such a block is never written again. A row
+// with no token stays.
 const (
 	belowForgetPartitionSQL = `DELETE FROM tx_below_partition WHERE lane = $1 AND part = $2`
 	belowRaiseDroppedSQL    = `INSERT INTO tx_below_lane (lane, dropped) VALUES ($1, $2)
@@ -157,7 +158,8 @@ type belowDropStats struct {
 // it, every row of it is below the floor, and (3) no row of it holds a position the floor lists. A
 // row in the way of a partition the floor rests inside restarts the wait, so such a partition is
 // read once a wait. The partition is then closed to new rows, and the position, (2) and (3) are
-// judged again on floors read after the close, which reopens it if any fails.
+// judged again on floors read after the close, which reopens it if any fails. Otherwise blocks up to
+// that floor's anchor are refused from then on, and the partition is detached and dropped.
 func (s *Store) dropBelowPartitions(ctx context.Context, height uint32) (int, error) {
 	if !s.stopsMinedWrites() || s.retainIndefinitely {
 		return 0, nil
@@ -297,18 +299,20 @@ func (s *Store) listBelowPartitions(ctx context.Context) ([]belowTable, error) {
 	return tables, nil
 }
 
-// dropBelowPartition drops one partition if the rules allow, and reports whether it did. A
-// partition already detached, or pending detach, passed them in a pass that did not finish, and is
-// finished without judging it again, given a floor whose anchor the drop can refuse blocks up to.
+// dropBelowPartition drops one partition if the rules allow, and reports whether it did. Before the
+// detach it raises the refused height to the anchor of the floor the recheck used: each block up to
+// there is stored, and from the detach on no reader finds the partition's rows. A partition already
+// detached, or pending detach, passed the rules and raised the height in a pass that did not finish,
+// and is finished without judging it again, with a floor or without one. A pass stopped between the
+// raise and the detach leaves the height raised and the partition attached, to be judged again, which
+// may reopen it.
 func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor lane.StoredFloor,
 	recorded belowRecorded, height uint32) (bool, error) {
 	var stats belowDropStats
 
 	p := table.belowPartition
-	anchor := floor.AnchorHeight
 
-	switch {
-	case table.attached && !table.detachPending:
+	if table.attached && !table.detachPending {
 		started := time.Now()
 
 		keep, err := s.belowKeptForNow(ctx, p, floor, recorded, height, &stats)
@@ -354,7 +358,6 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 		}
 
 		floor = floors[p.lane]
-		anchor = floor.AnchorHeight
 
 		// The position the wait ran at, or the partition is judged from the start.
 		at, partly, ok := belowJudgedAt(p, floor, recorded.from(p, s.belowWidth), s.belowWidth)
@@ -374,14 +377,14 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 			return false, s.reopenBelow(ctx, p)
 		}
 
+		// On its own and before the detach, so a detach or a drop left unfinished refuses them too.
+		if _, err := s.pool.Exec(ctx, belowRefuseSQL, int32(floor.AnchorHeight)); err != nil { //nolint:gosec // a block height
+			return false, errors.NewStorageError("[utxoset] refuse the blocks up to the anchor of the drop of partition %s", p.name(), err)
+		}
+
 		if err := s.belowFault("detach", p); err != nil {
 			return false, err
 		}
-
-	case floor.Position == 0:
-		s.logger.Warnf("[utxoset] partition %s is detached and lane %d has no floor to refuse blocks up to: it is left in place", p.name(), p.lane)
-
-		return false, nil
 	}
 
 	started := time.Now()
@@ -406,7 +409,7 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 		return false, err
 	}
 
-	gone, err := s.dropDetachedBelow(ctx, p, anchor, mark)
+	gone, err := s.dropDetachedBelow(ctx, p, mark)
 	if err != nil || !gone {
 		return false, err
 	}
@@ -653,26 +656,28 @@ func (s *Store) alterBelow(ctx context.Context, p belowPartition, ddl string) (b
 // detachBelow detaches the partition, or finishes a detach left pending. It reports false when the
 // detach did not finish within detachTimeout.
 func (s *Store) detachBelow(ctx context.Context, table belowTable) (bool, error) {
+	mode := "CONCURRENTLY"
+
 	switch {
 	case table.detachPending:
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf("ALTER TABLE tx_below DETACH PARTITION %s FINALIZE", table.name())); err != nil {
-			return false, errors.NewStorageError("[utxoset] finalize detach of partition %s", table.name(), err)
+		mode = "FINALIZE"
+	case !table.attached:
+		return true, nil
+	}
+
+	// With its own deadline, because CONCURRENTLY waits for every open transaction on the parent, and
+	// FINALIZE for every older snapshot while it holds a lock on the parent that an attach waits for.
+	dctx, cancel := context.WithTimeout(ctx, detachTimeout)
+	defer cancel()
+
+	if _, err := s.pool.Exec(dctx, fmt.Sprintf("ALTER TABLE tx_below DETACH PARTITION %s %s", table.name(), mode)); err != nil {
+		if errors.Is(dctx.Err(), context.DeadlineExceeded) {
+			s.logger.Warnf("[utxoset] detach of partition %s did not finish within %s; it is retried next block", table.name(), detachTimeout)
+
+			return false, nil
 		}
 
-	case table.attached:
-		// With its own deadline, because it waits for every open transaction on the parent.
-		dctx, cancel := context.WithTimeout(ctx, detachTimeout)
-		defer cancel()
-
-		if _, err := s.pool.Exec(dctx, fmt.Sprintf("ALTER TABLE tx_below DETACH PARTITION %s CONCURRENTLY", table.name())); err != nil {
-			if errors.Is(dctx.Err(), context.DeadlineExceeded) {
-				s.logger.Warnf("[utxoset] detach of partition %s did not finish within %s; it is retried next block", table.name(), detachTimeout)
-
-				return false, nil
-			}
-
-			return false, errors.NewStorageError("[utxoset] detach partition %s", table.name(), err)
-		}
+		return false, errors.NewStorageError("[utxoset] detach partition %s %s", table.name(), mode, err)
 	}
 
 	return true, nil
@@ -680,9 +685,9 @@ func (s *Store) detachBelow(ctx context.Context, table belowTable) (bool, error)
 
 // dropDetachedBelow drops the detached table and records the drop, in one transaction under the
 // lock a create of the partition takes, so a create either sees the table or the record of its
-// drop. Blocks up to anchor, the height of the floor the drop was judged on, are refused from then
-// on: each is stored, so none is written again. It reports false when the lock is busy.
-func (s *Store) dropDetachedBelow(ctx context.Context, p belowPartition, anchor uint32, mark uint64) (bool, error) {
+// drop. The attempt marks of the blocks up to the refused height, raised before the detach, go with
+// it. It reports false when the lock is busy.
+func (s *Store) dropDetachedBelow(ctx context.Context, p belowPartition, mark uint64) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, minedDropTimeout)
 	defer cancel()
 
@@ -706,7 +711,6 @@ func (s *Store) dropDetachedBelow(ctx context.Context, p belowPartition, anchor 
 	batch.Queue("DROP TABLE " + p.name())
 	batch.Queue(belowForgetPartitionSQL, int16(p.lane), int64(p.part)) //nolint:gosec // a partition number is at most MaxPosition
 	batch.Queue(belowRaiseDroppedSQL, int16(p.lane), int64(mark))      //nolint:gosec // an in-lane position
-	batch.Queue(belowRefuseSQL, int32(anchor))                         //nolint:gosec // a block height
 	batch.Queue(belowForgetMarksSQL)
 
 	if err := dbTx.SendBatch(ctx, batch).Close(); err != nil {

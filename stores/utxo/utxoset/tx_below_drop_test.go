@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -246,29 +248,48 @@ func TestBelowPartitionDropInterrupted(t *testing.T) {
 		}
 	}
 
+	afterDetach := func(t *testing.T, d *belowDrop) {
+		d.s.dropHook = func(string) { panic("killed after the detach") }
+		require.PanicsWithValue(t, "killed after the detach", func() { _ = d.pass(belowFirstPass + d.s.belowDropWait()) })
+		d.s.dropHook = nil
+		require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+	}
+
 	for _, tc := range []struct {
 		name      string
 		interrupt func(t *testing.T, d *belowDrop)
-		position  uint64
-		dropped   bool
+		// position and anchor are the floor the next pass finds, anchor belowAnchor when 0;
+		// noFloor says it finds none.
+		position uint64
+		anchor   uint32
+		noFloor  bool
+		dropped  bool
+		// refused is the refused height of a partition left standing.
+		refused uint32
 	}{
 		{name: "after the close", interrupt: failAt("recheck"), position: 8, dropped: true},
 		{name: "after the close, and the floor then short", interrupt: failAt("recheck"), position: 4},
 		{name: "before the detach", interrupt: failAt("detach"), position: 8, dropped: true},
-		{name: "mid detach", position: 8, dropped: true, interrupt: func(t *testing.T, d *belowDrop) {
-			failAt("detach")(t, d)
-
-			if _, err := d.s.pool.Exec(d.ctx, `UPDATE pg_inherits SET inhdetachpending = true
-				 WHERE inhrelid = 'tx_below_l5_p0'::regclass AND inhparent = 'tx_below'::regclass`); err != nil {
-				t.Skipf("cannot reach the detach-pending state here, which needs a catalog write: %v", err)
-			}
-		}},
+		{name: "before the detach, and the floor then short", interrupt: failAt("detach"), position: 4, refused: belowAnchor},
+		{name: "mid detach", position: 8, dropped: true, interrupt: midDetach(failAt("detach"))},
 		{name: "between the detach and the drop", position: 8, dropped: true, interrupt: func(t *testing.T, d *belowDrop) {
-			d.s.dropHook = func(string) { panic("killed after the detach") }
-			require.PanicsWithValue(t, "killed after the detach", func() { _ = d.pass(belowFirstPass + d.s.belowDropWait()) })
-			d.s.dropHook = nil
-			require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+			afterDetach(t, d)
+
+			// A block at the anchor height written again, at positions outside the detached partition.
+			w := tests.BuildMultiWorkload(t, 0x7d, 1, 2)
+			w.StoreRoots(t, d.s, 5_000)
+			coins := countRows(t, d.s, d.ctx, "utxo")
+			d.source.n.Store(8)
+
+			_, err := d.s.SpendAndCreateMulti(d.ctx, outpointOnly(w.Txs), belowAnchor, belowOptions(belowAnchor, 2)...)
+			require.ErrorContains(t, err, fmt.Sprintf("is refused: tx_below partitions up to height %d", belowAnchor))
+			require.Zero(t, countRows(t, d.s, d.ctx, "tx_below"))
+			require.Equal(t, coins, countRows(t, d.s, d.ctx, "utxo"))
 		}},
+		{name: "between the detach and the drop, and the floor then lower", interrupt: afterDetach, position: 4,
+			anchor: belowAnchor - 10, dropped: true},
+		{name: "between the detach and the drop, and the lane's floor then gone", interrupt: afterDetach, noFloor: true,
+			dropped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newBelowDrop(t)
@@ -277,7 +298,16 @@ func TestBelowPartitionDropInterrupted(t *testing.T) {
 
 			tc.interrupt(t, d)
 
-			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, tc.position, belowAnchor)}
+			anchor := belowAnchor
+			if tc.anchor != 0 {
+				anchor = tc.anchor
+			}
+
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, tc.position, anchor)}
+			if tc.noFloor {
+				d.floors.floors = nil
+			}
+
 			require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
 
 			if tc.dropped {
@@ -285,9 +315,73 @@ func TestBelowPartitionDropInterrupted(t *testing.T) {
 				return
 			}
 
+			var refused uint32
+			require.NoError(t, d.s.pool.QueryRow(d.ctx, `SELECT refused_height FROM tx_below_state`).Scan(&refused))
+			require.Equal(t, tc.refused, refused)
+			require.Equal(t, 4, d.rows(t))
 			d.requireOpen(t)
 		})
 	}
+}
+
+// midDetach is before followed by the state a detach stopped part way through leaves.
+func midDetach(before func(t *testing.T, d *belowDrop)) func(t *testing.T, d *belowDrop) {
+	return func(t *testing.T, d *belowDrop) {
+		before(t, d)
+
+		if _, err := d.s.pool.Exec(d.ctx, `UPDATE pg_inherits SET inhdetachpending = true
+			 WHERE inhrelid = 'tx_below_l5_p0'::regclass AND inhparent = 'tx_below'::regclass`); err != nil {
+			t.Skipf("cannot reach the detach-pending state here, which needs a catalog write: %v", err)
+		}
+	}
+}
+
+// A detach left pending waits for every older snapshot. A pass gives up on it at its deadline, so it
+// does not hold a lock on tx_below for as long as the reader lives, and a later pass finishes it.
+func TestBelowPartitionFinalizeGivesUpOnAnOldSnapshot(t *testing.T) {
+	d := newBelowDrop(t)
+	d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+	require.NoError(t, d.pass(belowFirstPass))
+
+	midDetach(func(t *testing.T, d *belowDrop) {
+		belowDropFault = func(step, _ string) error {
+			if step == "detach" {
+				return errors.NewProcessingError("killed")
+			}
+
+			return nil
+		}
+
+		require.ErrorContains(t, d.pass(belowFirstPass+d.s.belowDropWait()), "killed")
+
+		belowDropFault = nil
+	})(t, d)
+
+	reader, err := d.s.pool.BeginTx(d.ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	require.NoError(t, err)
+
+	defer func() { _ = reader.Rollback(d.ctx) }()
+
+	var n int
+	require.NoError(t, reader.QueryRow(d.ctx, `SELECT count(*) FROM tx_below`).Scan(&n))
+
+	done := make(chan error, 1)
+
+	go func() { done <- d.pass(belowFirstPass + d.s.belowDropWait()) }()
+
+	select {
+	case err = <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * detachTimeout):
+		require.NoError(t, reader.Rollback(d.ctx))
+		t.Fatalf("the pass waited for the reader, and then returned %v", <-done)
+	}
+
+	require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+
+	require.NoError(t, reader.Rollback(d.ctx))
+	require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
+	d.requireDropped(t)
 }
 
 // A reader that holds the partition past the close's lock wait leaves it for a later pass.

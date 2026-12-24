@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -707,4 +708,23 @@ func TestLanesReadsRecordsFromBeforeTheSwitch(t *testing.T) {
 		require.NotContains(t, got, text, name)
 	}
 
+}
+
+// A lanes store that opens while another holds the schema's lock gives up, rather than waiting for it
+// for ever.
+func TestLanesOpenBoundsItsSchemaLockWait(t *testing.T) {
+	s, ctx, _ := newBelowStore(t, 8)
+
+	holder, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2("tx_below"))
+	require.NoError(t, err)
+
+	bounded, cancel := context.WithTimeout(ctx, widthsLockTimeout+15*time.Second)
+	defer cancel()
+
+	require.ErrorContains(t, s.openBelow(bounded), "SQLSTATE 55P03")
 }
