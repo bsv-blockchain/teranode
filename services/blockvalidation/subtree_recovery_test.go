@@ -421,6 +421,8 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeData, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: want, extendOnly: true},
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeMeta, dah: want, extendOnly: true},
+				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeLanePositions, dah: want, extendOnly: true},
 			}
 			if tt.lanes {
 				wantCalls = append(wantCalls, setDAHCall{key: *f.block.Hash(), fileType: fileformat.FileTypeLaneProof, dah: want, extendOnly: true})
@@ -463,8 +465,14 @@ func (s sqlScheduler) ScheduleBlobDeletion(ctx context.Context, key []byte, file
 	return id, err == nil, err
 }
 
+// CancelBlobDeletion reports no pending deletion as false, as the blockchain service does.
 func (s sqlScheduler) CancelBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
-	return true, s.store.CancelBlobDeletion(ctx, key, fileType, int32(storeType))
+	err := s.store.CancelBlobDeletion(ctx, key, fileType, int32(storeType))
+	if errors.Is(err, errors.ErrNotFound) {
+		return false, nil
+	}
+
+	return err == nil, err
 }
 
 func (s sqlScheduler) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {

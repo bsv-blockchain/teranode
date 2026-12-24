@@ -120,7 +120,7 @@ func (b *BlockParents) ObserveParent(parentHash chainhash.Hash, lanePosition uin
 // (model.LaneParentJudge), for a block whose parent is parent. Unlike the shadow it acts on its
 // answer, so its first parent loads the chain, waiting up to prepareTimeout (lanesView); a block
 // whose parents are all in the block loads nothing. It counts nothing. On a nil Reader every parent
-// is not_ready, except a coinbase outside the coinbase lane, which goes back to its record.
+// is not_ready.
 func (r *Reader) ParentJudge(ctx context.Context, parent chainhash.Hash) *ParentJudge {
 	return &ParentJudge{r: r, ctx: ctx, parent: parent}
 }
@@ -185,13 +185,8 @@ func (j *ParentJudge) load() {
 // the position: not on a chain the floors do not hold on (a disconnected one, or one that joins the
 // main chain below the anchor), nor for a position below everything the index saw of its lane, nor
 // while a block of the chain holds no rows. Any of those, a position not valid, and a
-// spilled row not in memory, leave it unjudged. A coinbase outside the coinbase lane goes back to its
-// record (ByRecord): no mined step lists it.
-func (j *ParentJudge) JudgeParent(_ chainhash.Hash, pos uint64, coinbase bool) model.LaneParentVerdict {
-	if UnjudgedCoinbase(coinbase, pos) {
-		return model.LaneParentVerdict{ByRecord: true}
-	}
-
+// spilled row not in memory, leave it unjudged.
+func (j *ParentJudge) JudgeParent(_ chainhash.Hash, pos uint64) model.LaneParentVerdict {
 	j.load()
 
 	if j.view == nil {

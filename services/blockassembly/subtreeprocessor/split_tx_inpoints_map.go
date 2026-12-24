@@ -9,6 +9,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/dolthub/swiss"
 )
 
@@ -24,14 +25,16 @@ import (
 // not scan them, and there is no per-tx allocation to keep alive.
 //
 // A record is [2B subtree index][1B flags][4B payload length][payload], then,
-// only when the recordHasPosition flag is set, the tx's 8-byte lane position
-// (util/lane, little-endian). The payload is the TxInpoints.Serialize wire
-// format, so the stored bytes can be appended to subtree meta, or copied to the
-// other half of the double buffer, without decoding them; the payload length
-// does not count the position. The flags only exist to give back exactly what
-// was stored for the shapes the wire format cannot tell apart (see the flag
-// consts), and to say a position follows. A position is kept only at
-// utxostore_laneMigration shadow, so without lanes every record is as before.
+// only when the recordHasParentPositions flag is set, the 8-byte lane position
+// (util/lane, little-endian) of each parent, and then, only when the
+// recordHasPosition flag is set, the tx's own 8-byte lane position. The payload
+// is the TxInpoints.Serialize wire format, so the stored bytes can be appended to
+// subtree meta, or copied to the other half of the double buffer, without
+// decoding them; the payload length does not count the positions. The flags only
+// exist to give back exactly what was stored for the shapes the wire format
+// cannot tell apart (see the flag consts), and to say positions follow. A
+// position is kept only at utxostore_laneMigration shadow and lanes, and
+// parents' positions only at lanes, so without lanes every record is as before.
 //
 // Records are append-only. Set over an existing hash and Delete only touch the
 // index and leave the old record behind; Clear releases all of it, so the retired
@@ -101,9 +104,12 @@ const (
 	// recordHasPosition: the record ends with the tx's 8-byte lane position, after
 	// the payload, which its length does not count.
 	recordHasPosition
+	// recordHasParentPositions: one 8-byte lane position per parent follows the
+	// payload, before the tx's own. The parent count is the payload's.
+	recordHasParentPositions
 )
 
-// txInpointsPositionSize is the size of the lane position a record may end with.
+// txInpointsPositionSize is the size of one lane position in a record.
 const txInpointsPositionSize = 8
 
 var errNilInpoints = errors.NewProcessingError("the stored inpoints are nil")
@@ -139,8 +145,12 @@ func (b *txInpointsBucket) record(h uint64) []byte {
 	chunk, off := b.chunks[h>>32], uint32(h)
 	n := binary.LittleEndian.Uint32(chunk[off+3:])
 
-	if chunk[off+2]&recordHasPosition != 0 {
+	if flags := chunk[off+2]; flags&recordHasPosition != 0 {
 		n += txInpointsPositionSize
+
+		if flags&recordHasParentPositions != 0 {
+			n += txInpointsPositionSize * binary.LittleEndian.Uint32(chunk[off+txInpointsRecordHeader:])
+		}
 	}
 
 	return chunk[off : off+txInpointsRecordHeader+n]
@@ -160,6 +170,36 @@ func recordPosition(rec []byte) uint64 {
 	}
 
 	return binary.LittleEndian.Uint64(rec[len(rec)-txInpointsPositionSize:])
+}
+
+// appendParentPositions appends the parents' lane positions a record keeps to dst.
+func appendParentPositions(dst []uint64, rec []byte) []uint64 {
+	if rec[2]&recordHasParentPositions == 0 {
+		return dst
+	}
+
+	return appendPositionBytes(dst, rec[txInpointsRecordHeader+len(recordPayload(rec)):len(rec)-txInpointsPositionSize])
+}
+
+// appendPositionBytes appends the lane positions encoded in b to dst.
+func appendPositionBytes(dst []uint64, b []byte) []uint64 {
+	for ; len(b) >= txInpointsPositionSize; b = b[txInpointsPositionSize:] {
+		dst = append(dst, binary.LittleEndian.Uint64(b))
+	}
+
+	return dst
+}
+
+// recordPositions returns the lane positions a record keeps. Nothing in the result aliases rec.
+func recordPositions(rec []byte) lane.TxPositions {
+	positions := lane.TxPositions{Own: recordPosition(rec)}
+
+	if rec[2]&recordHasParentPositions != 0 {
+		count := binary.LittleEndian.Uint32(recordPayload(rec))
+		positions.Parents = appendParentPositions(make([]uint64, 0, count), rec)
+	}
+
+	return positions
 }
 
 // copyRecord appends the record of hash to dst and reports whether hash exists.
@@ -206,19 +246,20 @@ func (b *txInpointsBucket) putRecord(hash chainhash.Hash, rec []byte) {
 // put encodes inpoints into the arena and indexes them under hash; the caller
 // holds the bucket lock.
 func (b *txInpointsBucket) put(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) {
-	b.putAt(hash, inpoints, 0)
+	b.putAt(hash, inpoints, lane.TxPositions{})
 }
 
-// putAt is put keeping the tx's lane position after the payload; position 0 keeps none, and the
-// record is then exactly what put writes.
-func (b *txInpointsBucket) putAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) {
+// putAt is put keeping the tx's lane positions after the payload. An own position of 0 keeps none,
+// and the record is then exactly what put writes. The parents' positions are kept only when there
+// is one for each parent.
+func (b *txInpointsBucket) putAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) {
 	payload, flags := payloadOf(inpoints)
 
 	if testHookAfterSizing != nil {
 		testHookAfterSizing(inpoints)
 	}
 
-	if position == 0 {
+	if positions.Own == 0 {
 		h, rec := b.alloc(txInpointsRecordHeader + payload)
 		writeRecord(rec, inpoints, flags)
 		b.index().Put(hash, h)
@@ -226,9 +267,22 @@ func (b *txInpointsBucket) putAt(hash chainhash.Hash, inpoints *subtreepkg.TxInp
 		return
 	}
 
-	h, rec := b.alloc(txInpointsRecordHeader + payload + txInpointsPositionSize)
+	var parents []uint64
+	if inpoints != nil && len(positions.Parents) > 0 && len(positions.Parents) == len(inpoints.ParentTxHashes) {
+		parents = positions.Parents
+		flags |= recordHasParentPositions
+	}
+
+	h, rec := b.alloc(txInpointsRecordHeader + payload + txInpointsPositionSize*(len(parents)+1))
 	writeRecord(rec[:txInpointsRecordHeader+payload], inpoints, flags|recordHasPosition)
-	binary.LittleEndian.PutUint64(rec[txInpointsRecordHeader+payload:], position)
+
+	at := txInpointsRecordHeader + payload
+	for _, parent := range parents {
+		binary.LittleEndian.PutUint64(rec[at:], parent)
+		at += txInpointsPositionSize
+	}
+
+	binary.LittleEndian.PutUint64(rec[at:], positions.Own)
 	b.index().Put(hash, h)
 }
 
@@ -384,21 +438,24 @@ func (s *SplitTxInpointsMap) Get(hash chainhash.Hash) (*subtreepkg.TxInpoints, b
 }
 
 // AppendSerialized appends the inpoints of hash to dst in TxInpoints.Serialize's
-// wire format, without decoding them. found reports whether hash is in the map;
-// err is what Serialize would have returned for the stored inpoints (they cannot
-// be serialized, or are nil), in which case dst is returned unchanged.
-func (s *SplitTxInpointsMap) AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error) {
-	return s.appendPayload(dst, hash, false)
+// wire format, without decoding them, and returns the lane position the same
+// record keeps, 0 for none. A non-nil parents has the parents' lane positions of
+// the same record appended to it, none when the record keeps none. found reports
+// whether hash is in the map; err is what Serialize would have returned for the
+// stored inpoints (they cannot be serialized, or are nil), in which case dst and
+// parents are unchanged.
+func (s *SplitTxInpointsMap) AppendSerialized(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error) {
+	return s.appendPayload(dst, hash, parents, false)
 }
 
 // AppendMetaInpoints is AppendSerialized with the check subtreepkg.Meta.Serialize
 // makes on every node but the first: inpoints whose parent hashes were never set
 // (nil, as opposed to empty) are refused with subtreepkg.ErrCannotSerializeSubtreeNotSet.
-func (s *SplitTxInpointsMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error) {
-	return s.appendPayload(dst, hash, true)
+func (s *SplitTxInpointsMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error) {
+	return s.appendPayload(dst, hash, parents, true)
 }
 
-func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, requireParents bool) ([]byte, bool, error) {
+func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, parents *[]uint64, requireParents bool) ([]byte, uint64, bool, error) {
 	b := s.bucket(hash)
 
 	b.mu.Lock()
@@ -406,21 +463,41 @@ func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, requ
 
 	h, ok := b.handle(hash)
 	if !ok {
-		return dst, false, nil
+		return dst, 0, false, nil
 	}
 
 	rec := b.record(h)
 
 	switch flags := rec[2]; {
 	case flags&recordNil != 0:
-		return dst, true, errNilInpoints
+		return dst, 0, true, errNilInpoints
 	case flags&recordNoVouts != 0:
-		return dst, true, subtreepkg.ErrParentTxHashesMismatch
+		return dst, 0, true, subtreepkg.ErrParentTxHashesMismatch
 	case requireParents && flags&recordParentsSet == 0:
-		return dst, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
+		return dst, 0, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
 	}
 
-	return append(dst, recordPayload(rec)...), true, nil
+	if parents != nil {
+		*parents = appendParentPositions(*parents, rec)
+	}
+
+	return append(dst, recordPayload(rec)...), recordPosition(rec), true, nil
+}
+
+// Positions returns the lane positions kept with hash, the zero value when the map does not hold
+// hash or keeps none. Nothing in the result aliases the map.
+func (s *SplitTxInpointsMap) Positions(hash chainhash.Hash) lane.TxPositions {
+	b := s.bucket(hash)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	h, ok := b.handle(hash)
+	if !ok {
+		return lane.TxPositions{}
+	}
+
+	return recordPositions(b.record(h))
 }
 
 // Position returns the lane position kept with hash, or 0 when the map does not hold hash or
@@ -475,26 +552,26 @@ func (s *SplitTxInpointsMap) Length() int {
 }
 
 func (s *SplitTxInpointsMap) Set(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) {
-	s.SetAt(hash, inpoints, 0)
+	s.SetAt(hash, inpoints, lane.TxPositions{})
 }
 
-// SetAt is Set keeping the tx's lane position; 0 keeps none and is exactly Set.
-func (s *SplitTxInpointsMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) {
+// SetAt is Set keeping the tx's lane positions; the zero value keeps none and is exactly Set.
+func (s *SplitTxInpointsMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) {
 	b := s.bucket(hash)
 
 	b.mu.Lock()
 	defer b.mu.Unlock() // put can panic (writeRecord), and block assembly recovers
 
-	b.putAt(hash, inpoints, position)
+	b.putAt(hash, inpoints, positions)
 }
 
 func (s *SplitTxInpointsMap) SetIfNotExists(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) (*subtreepkg.TxInpoints, bool) {
-	return s.SetIfNotExistsAt(hash, inpoints, 0)
+	return s.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{})
 }
 
-// SetIfNotExistsAt is SetIfNotExists keeping the tx's lane position; 0 keeps none and is exactly
-// SetIfNotExists. A hash already in the map keeps the position it has.
-func (s *SplitTxInpointsMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool) {
+// SetIfNotExistsAt is SetIfNotExists keeping the tx's lane positions; the zero value keeps none and
+// is exactly SetIfNotExists. A hash already in the map keeps the positions it has.
+func (s *SplitTxInpointsMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) (*subtreepkg.TxInpoints, bool) {
 	b := s.bucket(hash)
 
 	var scratch [txInpointsScratch]byte
@@ -507,7 +584,7 @@ func (s *SplitTxInpointsMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *sub
 			return append(scratch[:0], b.record(h)...), false
 		}
 
-		b.putAt(hash, inpoints, position)
+		b.putAt(hash, inpoints, positions)
 
 		return nil, true
 	}()
@@ -679,11 +756,11 @@ func (s *SplitTxInpointsMap) ParallelBulkSetIfNotExists(
 }
 
 // ParallelBulkSetIfNotExistsAt is ParallelBulkSetIfNotExists keeping positions[i], the lane
-// position of hashes[i], with each inserted entry; a nil positions keeps none.
+// positions of hashes[i], with each inserted entry; a nil positions keeps none.
 func (s *SplitTxInpointsMap) ParallelBulkSetIfNotExistsAt(
 	hashes []chainhash.Hash,
 	inpoints []*subtreepkg.TxInpoints,
-	positions []uint64,
+	positions []lane.TxPositions,
 	wasSet []bool,
 ) {
 	n := len(hashes)
@@ -731,12 +808,12 @@ func (s *SplitTxInpointsMap) ParallelBulkSetIfNotExistsAt(
 		defer b.mu.Unlock()
 		for _, idx := range indices {
 			if !b.has(hashes[idx]) {
-				var position uint64
+				var held lane.TxPositions
 				if positions != nil {
-					position = positions[idx]
+					held = positions[idx]
 				}
 
-				b.putAt(hashes[idx], inpoints[idx], position)
+				b.putAt(hashes[idx], inpoints[idx], held)
 				wasSet[idx] = true
 			} else {
 				// Explicitly record the existing-key result so the contract
@@ -791,9 +868,9 @@ func (s *SplitTxInpointsMap) PutMultiBucketTxInpoints(bucket uint16, keys []chai
 	return s.PutMultiBucketTxInpointsAt(bucket, keys, values, nil)
 }
 
-// PutMultiBucketTxInpointsAt is PutMultiBucketTxInpoints keeping positions[i], the lane position of
-// keys[i], with each inserted entry; a nil positions keeps none.
-func (s *SplitTxInpointsMap) PutMultiBucketTxInpointsAt(bucket uint16, keys []chainhash.Hash, values []*subtreepkg.TxInpoints, positions []uint64) []bool {
+// PutMultiBucketTxInpointsAt is PutMultiBucketTxInpoints keeping positions[i], the lane positions
+// of keys[i], with each inserted entry; a nil positions keeps none.
+func (s *SplitTxInpointsMap) PutMultiBucketTxInpointsAt(bucket uint16, keys []chainhash.Hash, values []*subtreepkg.TxInpoints, positions []lane.TxPositions) []bool {
 	n := len(keys)
 	if len(values) < n {
 		n = len(values)
@@ -807,12 +884,12 @@ func (s *SplitTxInpointsMap) PutMultiBucketTxInpointsAt(bucket uint16, keys []ch
 	defer b.mu.Unlock() // put can panic (writeRecord), and block assembly recovers
 	for i := 0; i < n; i++ {
 		if !b.has(keys[i]) {
-			var position uint64
+			var held lane.TxPositions
 			if i < len(positions) {
-				position = positions[i]
+				held = positions[i]
 			}
 
-			b.putAt(keys[i], values[i], position)
+			b.putAt(keys[i], values[i], held)
 			wasInserted[i] = true
 		}
 	}

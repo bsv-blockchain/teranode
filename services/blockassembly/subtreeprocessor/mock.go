@@ -272,7 +272,7 @@ func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, map[chainhash.
 }
 
 // HoldChildrenOfCappedParents implements Interface.HoldChildrenOfCappedParents: holds nothing.
-func (m *MockSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context, _ time.Duration, _ []subtree.Node, _ []*subtree.TxInpoints, _ []uint64, _ [][]uint64,
+func (m *MockSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context, _ time.Duration, _ []subtree.Node, _ []*subtree.TxInpoints, _ []lane.TxPositions, _ [][]uint64,
 	admit func([]bool) bool) (bool, error) {
 	return admit(nil), nil
 }
@@ -289,7 +289,7 @@ func (m *MockSubtreeProcessor) AddBatchBounded(nodes []subtree.Node, txInpoints 
 }
 
 // AddPositionedBatchBounded implements Interface.AddPositionedBatchBounded
-func (m *MockSubtreeProcessor) AddPositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, _ []uint32, positions []uint64) Admission {
+func (m *MockSubtreeProcessor) AddPositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, _ []uint32, positions []lane.TxPositions) Admission {
 	args := m.Called(nodes, txInpoints, positions, inBlock)
 	return args.Get(0).(Admission)
 }
@@ -317,7 +317,7 @@ func (m *MockSubtreeProcessor) AddDirectly(node *subtree.Node, txInpoints *subtr
 }
 
 // AddDirectlyAt implements Interface.AddDirectlyAt
-func (m *MockSubtreeProcessor) AddDirectlyAt(node *subtree.Node, txInpoints *subtree.TxInpoints, position uint64, skipNotification, reportOnly bool) error {
+func (m *MockSubtreeProcessor) AddDirectlyAt(node *subtree.Node, txInpoints *subtree.TxInpoints, position lane.TxPositions, skipNotification, reportOnly bool) error {
 	args := m.Called(node, txInpoints, position, skipNotification, reportOnly)
 
 	if args.Get(0) == nil {

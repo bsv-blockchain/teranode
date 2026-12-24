@@ -67,7 +67,7 @@ func laneMoveBenchSource(b *testing.B, disk bool, hashes []chainhash.Hash) TxInp
 		next[l]++
 
 		in := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{parent}, []uint32{1, uint32(i)}) //nolint:gosec // i < 2^20
-		src.SetAt(h, &in, lane.Pack(uint8(l), next[l]))                                            //nolint:gosec // l < 17
+		src.SetAt(h, &in, lane.TxPositions{Own: lane.Pack(uint8(l), next[l])})                     //nolint:gosec // l < 17
 	}
 
 	return src

@@ -96,6 +96,7 @@ message ValidateTransactionResponse {
   string reason = 3;     // Reason for rejection if invalid
   bytes metadata = 4;    // Additional metadata for the transaction
   uint64 lane_position = 5; // The created record's own lane position at utxostore_laneMigration shadow, 0 when none; metadata does not carry it
+  repeated uint64 parent_lane_positions = 6; // Each distinct parent's lane position, in the metadata's parent order, at utxostore_laneMigration lanes; metadata does not carry them
 }
 
 // ValidateTransactionBatchRequest contains multiple transactions for batch validation
@@ -111,6 +112,8 @@ message ValidateTransactionBatchResponse {
   repeated errors.TError errors = 2;        // Array of error messages, one per transaction
   repeated bytes metadata = 3;       // Array of metadata for each transaction
   repeated uint64 lane_positions = 4; // Each transaction's lane_position, as in ValidateTransactionResponse; empty from a server built before it
+  repeated uint64 parent_lane_positions = 5; // Every transaction's parent_lane_positions, one after another; empty below utxostore_laneMigration lanes
+  repeated uint32 parent_lane_position_counts = 6; // How many of parent_lane_positions each transaction has; empty when parent_lane_positions is
 }
 
 // GetBlockHeightResponse provides the current block height

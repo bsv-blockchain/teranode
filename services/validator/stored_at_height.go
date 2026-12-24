@@ -21,6 +21,9 @@ type InputParent struct {
 	IsCoinbase bool
 	// Height is the lowest height the parent was mined at.
 	Height uint32
+	// LanePosition is the parent's own lane position, unchecked, at utxostore_laneMigration lanes,
+	// else 0.
+	LanePosition uint64
 }
 
 // CheckStoredTxAtHeight runs, on a tx already in the UTXO store, the checks whose verdict depends
@@ -158,6 +161,9 @@ func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.
 	}
 
 	parent.IsCoinbase = data.IsCoinbase
+	if coinbaseHeight != nil {
+		parent.LanePosition = data.LanePosition
+	}
 
 	switch {
 	case len(data.BlockHeights) > 0:

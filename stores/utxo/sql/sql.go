@@ -1953,11 +1953,22 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 		WHERE hash = $1
 	`
 
-	// lane_position is read only when the caller names it, so every other Get
-	// runs the statement it always did.
+	// The lane columns are read only when the caller names them, so every other
+	// Get runs the statement it always did.
 	wantLanePosition := contains(bins, fields.LanePosition)
+	wantParentLanePositions := contains(bins, fields.ParentLanePositions)
+	laneColumns := ""
+
 	if wantLanePosition {
-		q = strings.Replace(q, ",inserted_at", ",inserted_at\n\t\t,lane_position", 1)
+		laneColumns += "\n\t\t,lane_position"
+	}
+
+	if wantParentLanePositions {
+		laneColumns += "\n\t\t,parent_lane_positions"
+	}
+
+	if laneColumns != "" {
+		q = strings.Replace(q, ",inserted_at", ",inserted_at"+laneColumns, 1)
 	}
 
 	data := &meta.Data{}
@@ -1983,6 +1994,12 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 		dest = append(dest, lanePosition)
 	}
 
+	var parentLanePositions *[]byte
+	if wantParentLanePositions {
+		parentLanePositions = new([]byte)
+		dest = append(dest, parentLanePositions)
+	}
+
 	err := s.db.QueryRowContext(ctx, q, hash[:]).Scan(dest...)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2002,6 +2019,10 @@ func (s *Store) getUnbatched(ctx context.Context, hash *chainhash.Hash, bins []f
 
 	if lanePosition != nil && lanePosition.Valid {
 		data.LanePosition = lane.FromSigned(lanePosition.Int64)
+	}
+
+	if parentLanePositions != nil {
+		data.ParentLanePositions = meta.ParentLanePositionsFromBytes(*parentLanePositions)
 	}
 
 	// CreatedAt mirrors the aerospike bin: Unix milliseconds, set once at insert.
@@ -5520,14 +5541,20 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 	// Query 1: Bulk fetch from transactions table
 	inClause, inArgs := buildINClause(hashes, 1)
 
-	// lane_position is selected last, and only when the caller names it.
+	// The lane columns are selected last, and only when the caller names them.
 	wantLanePosition := contains(bins, fields.LanePosition)
-	laneColumn := ""
+	wantParentLanePositions := contains(bins, fields.ParentLanePositions)
+	laneColumns := ""
+
 	if wantLanePosition {
-		laneColumn = ", lane_position"
+		laneColumns += ", lane_position"
 	}
 
-	q := `SELECT hash, id, version, lock_time, fee, size_in_bytes, coinbase, frozen, conflicting, locked, unmined_since, inserted_at` + laneColumn + ` FROM transactions WHERE hash IN ` + inClause
+	if wantParentLanePositions {
+		laneColumns += ", parent_lane_positions"
+	}
+
+	q := `SELECT hash, id, version, lock_time, fee, size_in_bytes, coinbase, frozen, conflicting, locked, unmined_since, inserted_at` + laneColumns + ` FROM transactions WHERE hash IN ` + inClause
 
 	rows, err := s.db.QueryContext(ctx, q, inArgs...)
 	if err != nil {
@@ -5555,6 +5582,12 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 			dest = append(dest, lanePosition)
 		}
 
+		var parentLanePositions *[]byte
+		if wantParentLanePositions {
+			parentLanePositions = new([]byte)
+			dest = append(dest, parentLanePositions)
+		}
+
 		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
 			return err
@@ -5562,6 +5595,10 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 
 		if lanePosition != nil && lanePosition.Valid {
 			row.data.LanePosition = lane.FromSigned(lanePosition.Int64)
+		}
+
+		if parentLanePositions != nil {
+			row.data.ParentLanePositions = meta.ParentLanePositionsFromBytes(*parentLanePositions)
 		}
 
 		copy(row.hash[:], hashBytes)

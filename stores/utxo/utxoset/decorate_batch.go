@@ -37,8 +37,8 @@ func (s *Store) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaD
 		hashes = append(hashes, it.Hash)
 	}
 
-	res, err := s.lookupManyLane(ctx, hashes, wantsConflictingChildren(fieldNames), !wantsBody(fieldNames),
-		wantsLanePosition(fieldNames))
+	res, err := s.lookupManyParents(ctx, hashes, wantsConflictingChildren(fieldNames), !wantsBody(fieldNames),
+		wantsLanePosition(fieldNames), wantsParentLanePositions(fieldNames))
 	if err != nil {
 		return errors.NewStorageError("[utxoset][BatchDecorate]", err)
 	}

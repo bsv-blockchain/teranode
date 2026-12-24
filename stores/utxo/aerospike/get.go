@@ -870,6 +870,8 @@ func (s *Store) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaD
 	externalTxFetched := 0
 	externalTxSkipped := 0
 
+	var parentLists parentLaneBins
+
 NEXT_BATCH_RECORD:
 	for idx, batchRecord := range batchRecords {
 		if err := batchRecord.BatchRec().Err; err != nil {
@@ -1265,9 +1267,17 @@ NEXT_BATCH_RECORD:
 						s.logger.Warnf("[BatchDecorate][%s] ignoring lane position bin of unexpected type %T", items[idx].Hash, v)
 					}
 				}
+			case fields.ParentLanePositions:
+				// Absent on a record created with none, and leaves nil. A bin is decoded after the
+				// loop, so the part records of all the items are read together.
+				if v := bins[key.String()]; v != nil {
+					parentLists.add(idx, items[idx].Hash, v)
+				}
 			}
 		}
 	}
+
+	s.decorateParentLanePositions(ctx, items, parentLists)
 
 	prometheusTxMetaAerospikeMapGetMulti.Inc()
 	prometheusTxMetaAerospikeMapGetMultiN.Add(float64(len(batchRecords)))
@@ -1278,6 +1288,40 @@ NEXT_BATCH_RECORD:
 	}
 
 	return nil
+}
+
+// parentLaneBins are the parentLanePos bins one BatchDecorate call read: of items[at[i]], whose
+// transaction is txids[i], the bin values[i].
+type parentLaneBins struct {
+	at     []int
+	txids  []chainhash.Hash
+	values []interface{}
+}
+
+func (b *parentLaneBins) add(at int, txid chainhash.Hash, value interface{}) {
+	b.at = append(b.at, at)
+	b.txids = append(b.txids, txid)
+	b.values = append(b.values, value)
+}
+
+// decorateParentLanePositions gives each item its whole parent lane-position list, or, for one that
+// cannot be read whole, a storage error on that item. An item that already has an error keeps it.
+func (s *Store) decorateParentLanePositions(ctx context.Context, items []*utxo.UnresolvedMetaData, bins parentLaneBins) {
+	if len(bins.at) == 0 {
+		return
+	}
+
+	lists, errs := s.parentLaneLists(ctx, bins.txids, bins.values)
+
+	for i, at := range bins.at {
+		switch {
+		case items[at].Err != nil:
+		case errs[i] != nil:
+			items[at].Err = classifyRecordError("could not read the parent lane positions", errs[i])
+		default:
+			items[at].Data.ParentLanePositions = lists[i]
+		}
+	}
 }
 
 // processInputsToTxInpoints converts stored input data into transaction input points.

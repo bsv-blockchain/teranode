@@ -3040,10 +3040,10 @@ func (b *BlockAssembler) AddTxBatchBounded(nodes []subtree.Node, txInpoints []*s
 	return b.subtreeProcessor.AddBatchBounded(nodes, txInpoints, inBlock, validatedHeights)
 }
 
-// AddPositionedTxBatchBounded is AddTxBatchBounded for a batch that carries each transaction's own
-// lane position (util/lane), positions[i] for nodes[i] and 0 for none, at utxostore_laneMigration
-// shadow. A nil positions takes AddTxBatchBounded's path unchanged.
-func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) subtreeprocessor.Admission {
+// AddPositionedTxBatchBounded is AddTxBatchBounded for a batch that carries each transaction's
+// lane positions (util/lane), positions[i] for nodes[i] and the zero value for none, at
+// utxostore_laneMigration shadow and lanes. A nil positions takes AddTxBatchBounded's path unchanged.
+func (b *BlockAssembler) AddPositionedTxBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, inBlock bool, validatedHeights []uint32, positions []lane.TxPositions) subtreeprocessor.Admission {
 	if positions == nil {
 		return b.subtreeProcessor.AddBatchBounded(nodes, txInpoints, inBlock, validatedHeights)
 	}
@@ -5457,7 +5457,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 			switch {
 			case unminedTransaction.LanePosition != 0:
 				// at utxostore_laneMigration shadow the tx's lane position goes into the pool with it
-				err = b.subtreeProcessor.AddDirectlyAt(unminedTransaction.Node, unminedTransaction.TxInpoints, unminedTransaction.LanePosition, true, isReload)
+				err = b.subtreeProcessor.AddDirectlyAt(unminedTransaction.Node, unminedTransaction.TxInpoints,
+					lane.TxPositions{Own: unminedTransaction.LanePosition, Parents: unminedTransaction.ParentLanePositions}, true, isReload)
 			case isReload:
 				err = b.subtreeProcessor.AddDirectlyReportOnly(unminedTransaction.Node, unminedTransaction.TxInpoints, true)
 			default:
@@ -6174,18 +6175,30 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 }
 
 // refuseUnpositionedReload fails the unmined reload, naming the record, when lane input is strict
-// (settings.UtxoStoreSettings.LaneStrict) and tx has no valid lane position. Every live record has
-// one once the historical conversion has finished, so a record without one is a fault: added to the
-// pool, it would leave the lane bitmaps of its subtree short, and the mined step would refuse our
-// block. Below strict it refuses nothing.
+// (settings.UtxoStoreSettings.LaneStrict) and tx has no valid lane position, or, at
+// utxostore_laneMigration lanes, none for one of its parents. Every live record has them once the
+// historical conversion has finished, so a record without one is a fault: added to the pool, it
+// would leave the lane bitmaps of its subtree short, and the mined step would refuse our block, or
+// leave the subtree without its positions file. Below strict it refuses nothing.
 func (b *BlockAssembler) refuseUnpositionedReload(tx *utxo.UnminedTransaction) error {
-	if b.settings == nil || !b.settings.UtxoStore.LaneStrict() || lane.Valid(tx.LanePosition) {
+	if b.settings == nil || !b.settings.UtxoStore.LaneStrict() {
 		return nil
 	}
 
-	lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+	if !lane.Valid(tx.LanePosition) {
+		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
 
-	return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has no valid lane position", tx.Node.Hash.String())
+		return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has no valid lane position", tx.Node.Hash.String())
+	}
+
+	if b.settings.UtxoStore.LaneMigration.StoresReorgFiles() && tx.TxInpoints != nil &&
+		!(lane.TxPositions{Parents: tx.ParentLanePositions}).HasParents(len(tx.TxInpoints.ParentTxHashes)) {
+		lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+		return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has %d lane positions for its %d parents", tx.Node.Hash.String(), len(tx.ParentLanePositions), len(tx.TxInpoints.ParentTxHashes))
+	}
+
+	return nil
 }
 
 // loadUnminedTransactionsWithDiskSort loads unmined transactions with memory
@@ -6316,8 +6329,9 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		BufferRecords: b.settings.BlockAssembly.UnminedTxSortBufferRecords,
 		WithInpoints:  true,
 		// At utxostore_laneMigration shadow each tx's lane position goes through the sort into
-		// the pool.
-		WithPositions: b.settings.UtxoStore.LaneMigration.Stamps(),
+		// the pool, and at lanes its parents' positions too.
+		WithPositions:       b.settings.UtxoStore.LaneMigration.Stamps(),
+		WithParentPositions: b.settings.UtxoStore.LaneMigration.StoresReorgFiles(),
 	})
 	if err != nil {
 		return errors.NewProcessingError("error creating unmined transaction sorter", err)
@@ -6394,7 +6408,8 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 				}
 			}
 
-			if err = sorter.AddAt(int64(unminedTx.CreatedAt), *unminedTx.Node, unminedTx.TxInpoints, validatedHeight, unminedTx.LanePosition); err != nil {
+			if err = sorter.AddAt(int64(unminedTx.CreatedAt), *unminedTx.Node, unminedTx.TxInpoints, validatedHeight,
+				lane.TxPositions{Own: unminedTx.LanePosition, Parents: unminedTx.ParentLanePositions}); err != nil {
 				return errors.NewProcessingError("error buffering unmined transaction %s for sorting", unminedTx.Node.Hash, err)
 			}
 

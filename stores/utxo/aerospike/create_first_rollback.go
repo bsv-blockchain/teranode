@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 )
@@ -338,7 +339,7 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 	cleanupCtx, cancel := context.WithTimeout(ctx, time.Duration(s.holdSeconds())*time.Second)
 	defer cancel()
 
-	endErr := s.removeRolledBackData(cleanupCtx, hash, state.childCount, attempt)
+	endErr := s.removeRolledBackData(cleanupCtx, key, hash, state, attempt)
 	if endErr == nil {
 		endErr = s.convertToHold(key, hash, state, attempt)
 	}
@@ -352,12 +353,21 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 	return endErr
 }
 
-// removeRolledBackData removes the pagination children that carry the token and the external
-// blobs of a rolled back attempt. The caller holds the busy marker of the master.
-func (s *Store) removeRolledBackData(ctx context.Context, hash *chainhash.Hash, childCount int, attempt []byte) error {
-	if childCount > 0 {
+// removeRolledBackData removes the pagination children that carry the token, the parts of the
+// master's parent lane positions and the external blobs of a rolled back attempt. The caller holds
+// the busy marker of the master. The parts go here because the hold replaces the master and drops
+// the marker that names them.
+func (s *Store) removeRolledBackData(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte) error {
+	if childCount := state.childCount; childCount > 0 {
 		if childErr := s.deleteChildRecordsWithRetry(ctx, hash, childCount, attemptFilter(attempt)); childErr != nil {
 			return errors.NewStorageError("ending the rollback of %s: the pagination child pass did not complete; the master record is left rolling back so a retry can find the %d child record(s)", hash.String(), childCount, childErr)
+		}
+	}
+
+	// A list stored in parts is only on an external record.
+	if state.external {
+		if err := s.deleteRolledBackLaneParts(ctx, key, hash); err != nil {
+			return errors.NewStorageError("ending the rollback of %s: the parts of its parent lane positions were not deleted; the master record is left rolling back so a retry can find them", hash.String(), err)
 		}
 	}
 
@@ -366,6 +376,35 @@ func (s *Store) removeRolledBackData(ctx context.Context, hash *chainhash.Hash, 
 	}
 
 	return s.deleteExternalBlobs(ctx, hash)
+}
+
+// deleteRolledBackLaneParts deletes the parts the marker of the rolling back master at key names,
+// if it holds one. ctx bounds the cleanup: once it has ended no delete starts, since another caller
+// may take the rollback over and a new create may then write fresh parts.
+func (s *Store) deleteRolledBackLaneParts(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash) error {
+	if err := ctx.Err(); err != nil {
+		return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", hash.String(), err)
+	}
+
+	policy := util.GetAerospikeWritePolicy(s.settings, 0)
+	policy.BasePolicy = *util.GetAerospikeReadPolicy(s.settings)
+
+	rec, aErr := s.client.Operate(policy, key, pruner.ParentLaneHeadOp())
+	if aErr != nil {
+		if errors.Is(aErr, aerospike.ErrKeyNotFound) {
+			return nil
+		}
+
+		return errors.NewStorageError("reading the parent lane-position marker of %s", hash.String(), aErr)
+	}
+
+	marker, _, markerErr := pruner.ParentLaneMarker(rec.Bins[fields.ParentLanePositions.String()])
+	if markerErr != nil {
+		s.logger.Warnf("[EndCreateFirstRollback][%s] any parts of its parent lane positions are left behind: %v", hash.String(), markerErr)
+		return nil
+	}
+
+	return s.deleteAllParentLaneParts(ctx, hash, marker.Parts)
 }
 
 // markReversed records on the master that every spend of the rolling back attempt has been
@@ -710,12 +749,14 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 	return true, nil
 }
 
-// creatingState is what a master record's creating, rolling back and hold bins say.
+// creatingState is what a master record's creating, rolling back and hold bins say, and its lane
+// position.
 type creatingState struct {
 	attempt         []byte
 	holdUntil       int64
 	unminedSince    int
 	childCount      int
+	lanePosition    uint64
 	absent          bool
 	creating        bool
 	rollingBack     bool
@@ -724,6 +765,7 @@ type creatingState struct {
 	hold            bool
 	busy            bool
 	hasUnminedSince bool
+	external        bool
 }
 
 // creatingStateBins are the bins readCreatingState reads.
@@ -738,12 +780,19 @@ var creatingStateBins = []string{
 	fields.Busy.String(),
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
+	fields.LanePosition.String(),
+	fields.External.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
 // attempt. An absent record is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
-	rec, err := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
+	return s.readCreatingStateWith(s.client.Get, key)
+}
+
+// readCreatingStateWith is readCreatingState with get as the record read.
+func (s *Store) readCreatingStateWith(get func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error), key *aerospike.Key) (creatingState, error) {
+	rec, err := get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
 	if err != nil {
 		if errors.Is(err, aerospike.ErrKeyNotFound) {
 			return creatingState{absent: true}, nil
@@ -779,6 +828,9 @@ func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 		state.unminedSince = v
 		state.hasUnminedSince = true
 	}
+
+	state.lanePosition, _ = lanePositionFromBins(rec.Bins)
+	state.external, _ = rec.Bins[fields.External.String()].(bool)
 
 	return state, nil
 }

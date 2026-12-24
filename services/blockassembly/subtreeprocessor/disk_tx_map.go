@@ -17,6 +17,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,7 +52,13 @@ const (
 	// lanes every record is as before. The payload length counts the position.
 	recordMagicPositioned = 0xA6
 
-	// recordPositionSize is the size of the lane position a payload may end with.
+	// recordMagicParents starts a record whose payload ends with the 8-byte lane
+	// position of each parent and then the tx's own, after the serialized
+	// TxInpoints, whose parent count says how many there are. Only
+	// utxostore_laneMigration lanes writes one. The payload length counts them all.
+	recordMagicParents = 0xA7
+
+	// recordPositionSize is the size of one lane position in a payload.
 	recordPositionSize = 8
 
 	// indexBytesPerEntry is the measured RAM cost of one index entry (Go map
@@ -560,7 +567,7 @@ func (m *DiskTxMap) writeInflight(g *generation, logIdx int) {
 
 // isRecordMagic reports whether b starts a record.
 func isRecordMagic(b byte) bool {
-	return b == recordMagic || b == recordMagicPositioned
+	return b == recordMagic || b == recordMagicPositioned || b == recordMagicParents
 }
 
 // readRecord returns the payload of the record at offset in segment logIdx of g, and the magic
@@ -669,30 +676,47 @@ func parseRecord(b []byte, logIdx int, offset int64) ([]byte, byte, error) {
 		return nil, 0, errors.NewStorageError("disk tx map: truncated or empty record at %d on log segment %d", offset, logIdx)
 	}
 
+	if b[0] == recordMagicParents {
+		parents, inpointsSize, ok := serializedInpointsSize(b[recordHeaderSize : recordHeaderSize+size])
+		if !ok || parents == 0 || uint64(inpointsSize)+recordPositionSize*(uint64(parents)+1) != uint64(size) { //nolint:gosec // both are lengths
+			return nil, 0, errors.NewStorageError("disk tx map: record at %d on log segment %d has the wrong length for its parents' positions", offset, logIdx)
+		}
+	}
+
 	return b[recordHeaderSize : recordHeaderSize+size], b[0], nil
 }
 
-// splitPositioned returns the serialized TxInpoints of a payload and the lane position it ends
-// with, or 0 when its record, started by magic, keeps none.
-func splitPositioned(payload []byte, magic byte) ([]byte, uint64) {
-	if magic != recordMagicPositioned {
-		return payload, 0
+// splitPositioned returns the parts of a payload whose record starts with magic: the serialized
+// TxInpoints, the encoded lane positions of the parents, empty when it keeps none, and the tx's
+// lane position, 0 when it keeps none. The first two alias payload.
+func splitPositioned(payload []byte, magic byte) (serialized, parents []byte, position uint64) {
+	if magic != recordMagicPositioned && magic != recordMagicParents {
+		return payload, nil, 0
 	}
 
 	cut := len(payload) - recordPositionSize
+	position = binary.LittleEndian.Uint64(payload[cut:])
 
-	return payload[:cut], binary.LittleEndian.Uint64(payload[cut:])
+	if magic == recordMagicPositioned {
+		return payload[:cut], nil, position
+	}
+
+	// parseRecord has checked the length against the parent count
+	start := cut - recordPositionSize*int(binary.LittleEndian.Uint32(payload))
+
+	return payload[:start], payload[start:cut], position
 }
 
-// positionedPayload returns the payload stored for inpoints with the tx's lane position, and the
-// magic its record starts with: the serialized inpoints alone under recordMagic when position is
-// 0, or followed by the position under recordMagicPositioned. A TxInpoints that can't be
-// serialized is stored as serializePayload stores it, without the position.
+// positionedPayload returns the payload stored for inpoints with the tx's lane positions, and the
+// magic its record starts with: the serialized inpoints alone under recordMagic when the own
+// position is 0; followed by the own position under recordMagicPositioned; and, when there is one
+// position for each parent, by the parents' positions and then the own under recordMagicParents.
+// A TxInpoints that can't be serialized is stored as serializePayload stores it, without them.
 //
-// The positioned payload is serialized into one allocation sized for the position too, so keeping
-// a position costs no second allocation per tx.
-func (m *DiskTxMap) positionedPayload(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) ([]byte, byte) {
-	if position == 0 {
+// The payload is serialized into one allocation sized for the positions too, so keeping them
+// costs no second allocation per tx.
+func (m *DiskTxMap) positionedPayload(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) ([]byte, byte) {
+	if positions.Own == 0 {
 		return m.serializePayload(hash, inpoints), recordMagic
 	}
 
@@ -701,12 +725,22 @@ func (m *DiskTxMap) positionedPayload(hash chainhash.Hash, inpoints *subtreepkg.
 		return m.serializePayload(hash, inpoints), recordMagic
 	}
 
-	payload, err := inpoints.AppendSerialized(make([]byte, 0, size+recordPositionSize))
+	var parents []uint64
+
+	magic := byte(recordMagicPositioned)
+
+	if len(positions.Parents) > 0 && len(positions.Parents) == len(inpoints.ParentTxHashes) {
+		parents, magic = positions.Parents, recordMagicParents
+	}
+
+	payload, err := inpoints.AppendSerialized(make([]byte, 0, size+recordPositionSize*(len(parents)+1)))
 	if err != nil {
 		return m.serializePayload(hash, inpoints), recordMagic
 	}
 
-	return binary.LittleEndian.AppendUint64(payload, position), recordMagicPositioned
+	payload = lane.AppendPositions(payload, parents)
+
+	return binary.LittleEndian.AppendUint64(payload, positions.Own), magic
 }
 
 // pinEntry returns hash's entry and pins the generation it points into, so
@@ -756,12 +790,12 @@ func (m *DiskTxMap) waitForReaders(parity int) {
 // inpoints are not returned (no caller uses them): a duplicate returns nil,
 // false.
 func (m *DiskTxMap) SetIfNotExists(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) (*subtreepkg.TxInpoints, bool) {
-	return m.SetIfNotExistsAt(hash, inpoints, 0)
+	return m.SetIfNotExistsAt(hash, inpoints, lane.TxPositions{})
 }
 
-// SetIfNotExistsAt is SetIfNotExists keeping the tx's lane position in its record on disk, which
-// costs no RAM; 0 keeps none and is exactly SetIfNotExists.
-func (m *DiskTxMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool) {
+// SetIfNotExistsAt is SetIfNotExists keeping the tx's lane positions in its record on disk, which
+// costs no RAM; the zero value keeps none and is exactly SetIfNotExists.
+func (m *DiskTxMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) (*subtreepkg.TxInpoints, bool) {
 	s := &m.shards[shardOf(hash)]
 
 	s.mu.Lock()
@@ -773,7 +807,7 @@ func (m *DiskTxMap) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.T
 
 	// Serialized and appended outside the lock; wasted only on a racing
 	// duplicate.
-	payload, magic := m.positionedPayload(hash, inpoints, position)
+	payload, magic := m.positionedPayload(hash, inpoints, positions)
 
 	offset := m.appendRecord(m.gen.Load(), hash, payload, magic)
 	if offset < 0 {
@@ -958,7 +992,7 @@ func (m *DiskTxMap) MoveFromAt(src *DiskTxMap, hashes []chainhash.Hash, wasSet [
 			}
 
 			if positions != nil {
-				_, positions[at[i]] = splitPositioned(payload, magic)
+				_, _, positions[at[i]] = splitPositioned(payload, magic)
 			}
 
 			payloads = append(payloads, payload)
@@ -1054,22 +1088,54 @@ func (m *DiskTxMap) GetWithErr(hash chainhash.Hash) (*subtreepkg.TxInpoints, boo
 	return inpoints, true, nil
 }
 
-// GetAtWithErr is GetWithErr that also returns the lane position kept with hash, or 0 when it
-// keeps none, from the same read.
-func (m *DiskTxMap) GetAtWithErr(hash chainhash.Hash) (*subtreepkg.TxInpoints, uint64, bool, error) {
+// GetAtWithErr is GetWithErr that also returns the lane positions kept with hash, the zero value
+// when it keeps none, from the same read.
+func (m *DiskTxMap) GetAtWithErr(hash chainhash.Hash) (*subtreepkg.TxInpoints, lane.TxPositions, bool, error) {
 	s, g, entry, exists := m.pinEntry(hash)
 	if !exists {
-		return nil, 0, false, nil
+		return nil, lane.TxPositions{}, false, nil
 	}
 
 	defer unpin(s, g)
 
-	inpoints, position, err := m.readEntry(g, hash, entry)
+	inpoints, positions, err := m.readEntry(g, hash, entry)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, lane.TxPositions{}, false, err
 	}
 
-	return inpoints, position, true, nil
+	return inpoints, positions, true, nil
+}
+
+// Positions returns the lane positions kept with hash, the zero value when the map does not hold
+// hash, keeps none, or cannot read its record (an error recorded on the map, as Get records it).
+func (m *DiskTxMap) Positions(hash chainhash.Hash) lane.TxPositions {
+	s, g, entry, exists := m.pinEntry(hash)
+	if !exists {
+		return lane.TxPositions{}
+	}
+
+	defer unpin(s, g)
+
+	payload, magic, err := readRecord(g, g.logOf(hash), entryOffset(entry))
+	if err != nil {
+		m.recordErr(err)
+		return lane.TxPositions{}
+	}
+
+	_, parents, position := splitPositioned(payload, magic)
+
+	return decodedPositions(parents, position)
+}
+
+// decodedPositions copies the parts splitPositioned returns into a TxPositions.
+func decodedPositions(parents []byte, position uint64) lane.TxPositions {
+	positions := lane.TxPositions{Own: position}
+
+	if len(parents) > 0 {
+		positions.Parents = appendPositionBytes(make([]uint64, 0, len(parents)/recordPositionSize), parents)
+	}
+
+	return positions
 }
 
 // Position returns the lane position kept with hash, or 0 when the map does not hold hash, keeps
@@ -1082,6 +1148,82 @@ func (m *DiskTxMap) Position(hash chainhash.Hash) uint64 {
 	}
 
 	return position
+}
+
+// AppendSerialized is SplitTxInpointsMap.AppendSerialized for the disk map: it copies the inpoints
+// bytes of hash's record to dst without decoding them, returns the lane position the same record
+// keeps and appends its parents' positions to a non-nil parents. A read error is returned, not
+// recorded on the map, as GetWithErr does.
+func (m *DiskTxMap) AppendSerialized(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error) {
+	return m.appendStored(dst, hash, parents, false)
+}
+
+// AppendMetaInpoints is AppendSerialized, refusing inpoints without parents, which a disk map reads
+// back as never set, with subtreepkg.ErrCannotSerializeSubtreeNotSet.
+func (m *DiskTxMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash, parents *[]uint64) (out []byte, position uint64, found bool, err error) {
+	return m.appendStored(dst, hash, parents, true)
+}
+
+func (m *DiskTxMap) appendStored(dst []byte, hash chainhash.Hash, parentPositions *[]uint64, requireParents bool) ([]byte, uint64, bool, error) {
+	s, g, entry, exists := m.pinEntry(hash)
+	if !exists {
+		return dst, 0, false, nil
+	}
+
+	// the record can alias a mapped log file, so it is copied before the generation is unpinned
+	defer unpin(s, g)
+
+	logIdx := g.logOf(hash)
+
+	payload, magic, err := readRecord(g, logIdx, entryOffset(entry))
+	if err != nil {
+		return dst, 0, false, err
+	}
+
+	serialized, encodedParents, position := splitPositioned(payload, magic)
+
+	parents, size, ok := serializedInpointsSize(serialized)
+	if !ok {
+		return dst, 0, false, errors.NewStorageError("disk tx map: decoding inpoints of %s on log segment %d", hash.String(), logIdx)
+	}
+
+	if requireParents && parents == 0 {
+		return dst, 0, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
+	}
+
+	if parentPositions != nil {
+		*parentPositions = appendPositionBytes(*parentPositions, encodedParents)
+	}
+
+	return append(dst, serialized[:size]...), position, true, nil
+}
+
+// serializedInpointsSize returns the number of parents of the inpoints at the start of b, in
+// TxInpoints.Serialize's wire format, and the bytes they take. ok is false when b is shorter than
+// its counts say.
+func serializedInpointsSize(b []byte) (parents uint32, size int, ok bool) {
+	if len(b) < 4 {
+		return 0, 0, false
+	}
+
+	parents = binary.LittleEndian.Uint32(b)
+
+	// in 64 bits, so no count can wrap the offset
+	offset := 4 + uint64(parents)*chainhash.HashSize
+
+	for i := uint32(0); i < parents; i++ {
+		if offset+4 > uint64(len(b)) {
+			return 0, 0, false
+		}
+
+		offset += 4 + 4*uint64(binary.LittleEndian.Uint32(b[offset:]))
+	}
+
+	if offset > uint64(len(b)) {
+		return 0, 0, false
+	}
+
+	return parents, int(offset), true //nolint:gosec // at most len(b)
 }
 
 // PositionWithErr is Position returning a read error instead of recording it on the map. A caller
@@ -1100,7 +1242,7 @@ func (m *DiskTxMap) PositionWithErr(hash chainhash.Hash) (uint64, error) {
 		return 0, err
 	}
 
-	_, position := splitPositioned(payload, magic)
+	_, _, position := splitPositioned(payload, magic)
 
 	return position, nil
 }
@@ -1121,30 +1263,30 @@ func (m *DiskTxMap) LookupPosition(hash chainhash.Hash) (uint64, bool, error) {
 		return 0, false, err
 	}
 
-	_, position := splitPositioned(payload, magic)
+	_, _, position := splitPositioned(payload, magic)
 
 	return position, true, nil
 }
 
 // readEntry reads and decodes the record of hash's entry in g, which the caller has pinned.
-func (m *DiskTxMap) readEntry(g *generation, hash chainhash.Hash, entry uint64) (*subtreepkg.TxInpoints, uint64, error) {
+func (m *DiskTxMap) readEntry(g *generation, hash chainhash.Hash, entry uint64) (*subtreepkg.TxInpoints, lane.TxPositions, error) {
 	logIdx := g.logOf(hash)
 
 	payload, magic, err := readRecord(g, logIdx, entryOffset(entry))
 	if err != nil {
-		return nil, 0, err
+		return nil, lane.TxPositions{}, err
 	}
 
-	serialized, position := splitPositioned(payload, magic)
+	serialized, parents, position := splitPositioned(payload, magic)
 
 	inpoints, err := subtreepkg.NewTxInpointsFromBytes(serialized)
 	if err != nil {
-		return nil, 0, errors.NewStorageError("disk tx map: decoding inpoints of %s on log segment %d", hash.String(), logIdx, err)
+		return nil, lane.TxPositions{}, errors.NewStorageError("disk tx map: decoding inpoints of %s on log segment %d", hash.String(), logIdx, err)
 	}
 
 	inpoints.SubtreeIndex = entrySubtreeIndex(entry)
 
-	return &inpoints, position, nil
+	return &inpoints, decodedPositions(parents, position), nil
 }
 
 // Delete removes a hash from the map, reporting whether it was there. Its
@@ -1175,13 +1317,13 @@ func (m *DiskTxMap) Length() int {
 
 // Set stores inpoints for a hash, overwriting any existing entry.
 func (m *DiskTxMap) Set(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints) {
-	m.SetAt(hash, inpoints, 0)
+	m.SetAt(hash, inpoints, lane.TxPositions{})
 }
 
-// SetAt is Set keeping the tx's lane position in its record on disk; 0 keeps none and is exactly
-// Set.
-func (m *DiskTxMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) {
-	payload, magic := m.positionedPayload(hash, inpoints, position)
+// SetAt is Set keeping the tx's lane positions in its record on disk; the zero value keeps none and
+// is exactly Set.
+func (m *DiskTxMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) {
+	payload, magic := m.positionedPayload(hash, inpoints, positions)
 
 	offset := m.appendRecord(m.gen.Load(), hash, payload, magic)
 	if offset < 0 {
@@ -1194,10 +1336,10 @@ func (m *DiskTxMap) SetAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, 
 	s.mu.Unlock()
 }
 
-// SetBatch stores each tx's inpoints like Set, with its lane position when it has one.
+// SetBatch stores each tx's inpoints like Set, with its lane positions when it has them.
 func (m *DiskTxMap) SetBatch(txs []*utxostore.UnminedTransaction) {
 	for _, tx := range txs {
-		m.SetAt(tx.Hash, tx.TxInpoints, tx.LanePosition)
+		m.SetAt(tx.Hash, tx.TxInpoints, lane.TxPositions{Own: tx.LanePosition, Parents: tx.ParentLanePositions})
 	}
 }
 

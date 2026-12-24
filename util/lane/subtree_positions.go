@@ -1,7 +1,10 @@
 package lane
 
 import (
+	"bufio"
 	"encoding/binary"
+	"hash/crc32"
+	"io"
 	"math"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -9,251 +12,394 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 )
 
-// The subtree lane positions file sits beside a subtree's meta file (go-subtree Meta, which has
-// no version and is not changed). For each node of the subtree, in node order, it carries the
-// transaction's own lane position and one lane position per distinct parent, in the parent order
-// of that node's TxInpoints in the meta file. The file is laid out in columns, so it decodes into
-// three flat arrays, the same shape SubtreePositions holds in memory, reading each byte once:
+// The subtree lane positions file holds the lane position of each node of one subtree, in node
+// order, and then the lane positions of each node's parents, all little endian:
 //
+//	own section:
 //	[4]    magic "LNSP"
-//	[1]    format version, 1
+//	[1]    format version, 3
 //	[32]   subtree root hash
-//	[4]    node count n, uint32 LE
-//	[8*n]  own position of each node, uint64 LE
-//	[4*n]  parent count of each node, uint32 LE
-//	[8*p]  every node's parent positions, node by node, where p is the sum of the counts
+//	[4]    node count n, uint32
+//	[8*n]  each node's own position, uint64
+//	[4]    CRC-32C (Castagnoli) of every byte before it
 //
-// The coinbase placeholder, node 0 of a block's first subtree, has no position yet: it is written
-// as own position 0 with no parents. No other node may carry a zero or invalid position.
+//	parents section:
+//	[8]    total parent count p, uint64
+//	[8*p]  parent positions, uint64, node by node in node order and within a node in the order of
+//	       its TxInpoints.ParentTxHashes
+//	[4]    CRC-32C of the root hash, the node count, the total and the parent positions
 //
-// A reader that needs both the meta and the positions should fetch the two files concurrently;
-// decoding the positions reads each byte once and allocates the result and its three arrays,
-// however many nodes the subtree holds.
+// The checksums are there because the positions have no other check: one flipped bit can give a
+// different valid position, which would later mark the wrong transaction as mined. The second one
+// covers the root hash and node count, so the parents section is bound to its subtree and can be
+// checked without checksumming the own positions.
+//
+// Own position 0 is allowed at node 0 only, for the coinbase placeholder, which has no position.
+//
+// The file does not say which node a parent belongs to. The parent counts come from the caller.
 
 const (
-	// SubtreePositionsVersion is the only version of the subtree lane positions file.
-	SubtreePositionsVersion = byte(1)
+	// SubtreeLanesVersion is the version of the subtree lane positions file that is written and
+	// read. A file of any other version is refused.
+	SubtreeLanesVersion = byte(3)
 
 	subtreePositionsMagic = "LNSP"
 
-	subtreePositionsHead = len(subtreePositionsMagic) + 1 + chainhash.HashSize + 4
+	subtreeLanesRootAt      = len(subtreePositionsMagic) + 1
+	subtreePositionsHead    = subtreeLanesRootAt + chainhash.HashSize + 4
+	subtreePositionsSumSize = 4
+	subtreeLanesTotalSize   = 8
 
-	// perNodeFixed is each node's own position and parent count.
-	perNodeFixed = PositionSize + 4
+	// subtreeLanesChunk is how many parent positions are read at a time.
+	subtreeLanesChunk = 4096
 )
 
-// SubtreePositions holds a subtree's lane positions in three flat arrays indexed by node, so a
-// million-node subtree costs three array allocations, not one per node. Node i's own position is Own[i]
-// and its parent positions are Parents[ParentStart[i]:ParentStart[i+1]]. ParentStart has one more
-// entry than Own. Build one with NewSubtreePositions and AppendNode, or by decoding a file.
-type SubtreePositions struct {
-	RootHash    chainhash.Hash
-	Own         []uint64
-	ParentStart []uint32
-	Parents     []uint64
-}
+var subtreePositionsCRC = crc32.MakeTable(crc32.Castagnoli)
 
-// NewSubtreePositions starts an empty positions set for a subtree, with room for nodes nodes and
-// parents parent positions in total.
-func NewSubtreePositions(root chainhash.Hash, nodes, parents int) *SubtreePositions {
-	start := make([]uint32, 1, nodes+1)
-
-	return &SubtreePositions{
-		RootHash:    root,
-		Own:         make([]uint64, 0, nodes),
-		ParentStart: start,
-		Parents:     make([]uint64, 0, parents),
-	}
-}
-
-// AppendNode adds the next node's own position and parent positions, copying the parents.
-func (s *SubtreePositions) AppendNode(own uint64, parents []uint64) error {
-	if uint64(len(s.Parents))+uint64(len(parents)) > math.MaxUint32 {
-		return errors.NewProcessingError("subtree lane positions: more than 2^32 parent positions")
+// checkSubtreePosition is CheckPosition for node i, except that node 0 may have no position.
+func checkSubtreePosition(i int, position uint64) error {
+	if i == 0 && position == None {
+		return nil
 	}
 
-	s.Own = append(s.Own, own)
-	s.Parents = append(s.Parents, parents...)
-	s.ParentStart = append(s.ParentStart, uint32(len(s.Parents))) //nolint:gosec // bounded above
-
-	return nil
-}
-
-// Len is the number of nodes.
-func (s *SubtreePositions) Len() int {
-	return len(s.Own)
-}
-
-// NodeParents returns node i's parent positions, a view into Parents capped so an append cannot
-// run into the next node's.
-func (s *SubtreePositions) NodeParents(i int) []uint64 {
-	lo, hi := s.ParentStart[i], s.ParentStart[i+1]
-
-	return s.Parents[lo:hi:hi]
-}
-
-// checkShape validates the arrays' shape and every position: all valid, except the coinbase
-// placeholder form (own 0, no parents) which only node 0 may have.
-func (s *SubtreePositions) checkShape() error {
-	if len(s.ParentStart) != len(s.Own)+1 || s.ParentStart[0] != 0 || int(s.ParentStart[len(s.Own)]) != len(s.Parents) {
-		return errors.NewProcessingError("subtree lane positions: offsets do not match %d nodes and %d parents", len(s.Own), len(s.Parents))
-	}
-
-	for i, own := range s.Own {
-		lo, hi := s.ParentStart[i], s.ParentStart[i+1]
-		if hi < lo {
-			return errors.NewProcessingError("subtree node %d: parent offsets run backwards", i)
-		}
-
-		if own == None && lo == hi && i == 0 {
-			continue
-		}
-
-		if err := CheckPosition(own); err != nil {
-			return errors.NewProcessingError("subtree node %d own lane position", i, err)
-		}
-	}
-
-	for j, p := range s.Parents {
-		if err := CheckPosition(p); err != nil {
-			return errors.NewProcessingError("subtree parent lane position %d", j, err)
-		}
+	if err := CheckPosition(position); err != nil {
+		return errors.NewProcessingError("subtree node %d lane position", i, err)
 	}
 
 	return nil
 }
 
-// EncodeSubtreePositions serializes s in one exactly sized allocation. It checks every position
-// first, so it never writes a file its own decoder would refuse.
-func EncodeSubtreePositions(s *SubtreePositions) ([]byte, error) {
-	if err := s.checkShape(); err != nil {
-		return nil, err
+// addParentCount adds node's parent count to total.
+func addParentCount(total, node, count int) (int, error) {
+	if count < 0 {
+		return 0, errors.NewProcessingError("subtree node %d has %d parents", node, count)
 	}
 
-	n := len(s.Own)
+	if count > math.MaxInt-total {
+		return 0, errors.NewProcessingError("subtree node %d: too many parents", node)
+	}
 
-	buf := make([]byte, 0, subtreePositionsHead+n*perNodeFixed+len(s.Parents)*PositionSize)
+	return total + count, nil
+}
+
+// EncodeSubtreeLanes serializes st's own positions and parent positions in one exactly sized
+// allocation. parents holds them node by node, and parentCounts says how many each node has. The
+// own positions are one per node, with none at node 0 if and only if node 0 is the coinbase
+// placeholder. Every parent position must be valid, and the placeholder has no parents.
+func EncodeSubtreeLanes(st *subtreepkg.Subtree, own []uint64, parents []uint64, parentCounts func(node int) int) ([]byte, error) {
+	if st == nil || st.RootHash() == nil {
+		return nil, errors.NewProcessingError("subtree lane positions: a subtree with a root hash is required")
+	}
+
+	if len(own) != st.Length() {
+		return nil, errors.NewProcessingError("subtree lane positions hold %d nodes, the subtree %d", len(own), st.Length())
+	}
+
+	placeholder := len(own) > 0 && st.Nodes[0].Hash == subtreepkg.CoinbasePlaceholderHashValue
+	if len(own) > 0 && placeholder != (own[0] == None) {
+		return nil, errors.NewProcessingError("subtree node 0: only the coinbase placeholder has no lane position, and it has none")
+	}
+
+	total := 0
+
+	for i, position := range own {
+		if err := checkSubtreePosition(i, position); err != nil {
+			return nil, err
+		}
+
+		count := parentCounts(i)
+		if i == 0 && placeholder && count > 0 {
+			return nil, errors.NewProcessingError("subtree node 0: the coinbase placeholder has no parents, not %d", count)
+		}
+
+		var err error
+		if total, err = addParentCount(total, i, count); err != nil {
+			return nil, err
+		}
+	}
+
+	if total != len(parents) {
+		return nil, errors.NewProcessingError("subtree parent counts add to %d for %d parent positions", total, len(parents))
+	}
+
+	for i, position := range parents {
+		if err := CheckPosition(position); err != nil {
+			return nil, errors.NewProcessingError("subtree parent position %d", i, err)
+		}
+	}
+
+	root := st.RootHash()
+	ownSize := subtreePositionsHead + len(own)*PositionSize + subtreePositionsSumSize
+	parentsSize := subtreeLanesTotalSize + len(parents)*PositionSize + subtreePositionsSumSize
+
+	buf := make([]byte, 0, ownSize+parentsSize)
 	buf = append(buf, subtreePositionsMagic...)
-	buf = append(buf, SubtreePositionsVersion)
-	buf = append(buf, s.RootHash[:]...)
-	buf = binary.LittleEndian.AppendUint32(buf, uint32(n)) //nolint:gosec // a subtree holds far fewer than 2^32 nodes
-	buf = AppendPositions(buf, s.Own)
+	buf = append(buf, SubtreeLanesVersion)
+	buf = append(buf, root[:]...)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(own))) //nolint:gosec // a subtree holds far fewer than 2^32 nodes
+	buf = AppendPositions(buf, own)
+	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf, subtreePositionsCRC))
 
-	for i := 0; i < n; i++ {
-		buf = binary.LittleEndian.AppendUint32(buf, s.ParentStart[i+1]-s.ParentStart[i])
-	}
+	section := len(buf)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(parents)))
+	buf = AppendPositions(buf, parents)
 
-	return AppendPositions(buf, s.Parents), nil
+	sum := crc32.Checksum(buf[subtreeLanesRootAt:subtreePositionsHead], subtreePositionsCRC)
+	sum = crc32.Update(sum, subtreePositionsCRC, buf[section:])
+
+	return binary.LittleEndian.AppendUint32(buf, sum), nil
 }
 
-// DecodeSubtreePositions parses a subtree lane positions file and checks every position. It reads
-// each byte once and allocates the result and its three arrays, each sized only after the buffer is
-// known to hold what it claims: the own and offset arrays from the checked node count, the parent
-// array from the counted total once the parent block's length matches it. It does not compare the result with the subtree; CheckSubtreePositions
-// does.
-func DecodeSubtreePositions(b []byte) (*SubtreePositions, error) {
+// checkSubtreeLanesFormat checks that a header starts a file of the version read.
+func checkSubtreeLanesFormat(head []byte) error {
+	if string(head[:len(subtreePositionsMagic)]) != subtreePositionsMagic {
+		return errors.NewProcessingError("subtree lane positions file does not start with %q", subtreePositionsMagic)
+	}
+
+	if version := head[len(subtreePositionsMagic)]; version != SubtreeLanesVersion {
+		return errors.NewProcessingError("subtree lane positions file has unsupported version %d", version)
+	}
+
+	return nil
+}
+
+// checkSubtreeLanesHead checks a header, subtreePositionsHead bytes, against st.
+func checkSubtreeLanesHead(head []byte, st *subtreepkg.Subtree) error {
+	if err := checkSubtreeLanesFormat(head); err != nil {
+		return err
+	}
+
+	root := chainhash.Hash(head[subtreeLanesRootAt : subtreeLanesRootAt+chainhash.HashSize])
+	if stRoot := st.RootHash(); stRoot == nil || *stRoot != root {
+		return errors.NewProcessingError("subtree lane positions are for subtree %s, not this one", root.String())
+	}
+
+	if n := binary.LittleEndian.Uint32(head[subtreePositionsHead-4:]); uint64(n) != uint64(st.Length()) {
+		return errors.NewProcessingError("subtree lane positions hold %d nodes, the subtree %d", n, st.Length())
+	}
+
+	return nil
+}
+
+// decodeOwnPositions returns the n own positions of b, a file from its start to at least the end
+// of the own checksum, which it checks first.
+func decodeOwnPositions(b []byte, n int) ([]uint64, error) {
+	end := subtreePositionsHead + n*PositionSize
+	if crc32.Checksum(b[:end], subtreePositionsCRC) != binary.LittleEndian.Uint32(b[end:]) {
+		return nil, errors.NewProcessingError("subtree lane positions file fails its checksum")
+	}
+
+	positions := make([]uint64, n)
+	for i := range positions {
+		positions[i] = binary.LittleEndian.Uint64(b[subtreePositionsHead+i*PositionSize:])
+		if err := checkSubtreePosition(i, positions[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	return positions, nil
+}
+
+// SubtreeOwnPositionsFor returns the own positions of a whole file and checks that it is for st:
+// the same root hash and node count, and no position at node 0 if and only if node 0 is the
+// coinbase placeholder. It does not look at the parents section.
+func SubtreeOwnPositionsFor(b []byte, st *subtreepkg.Subtree) ([]uint64, error) {
+	if st == nil {
+		return nil, errors.NewProcessingError("subtree lane positions: the subtree is required")
+	}
+
 	if len(b) < subtreePositionsHead {
 		return nil, errors.NewProcessingError("subtree lane positions file is %d bytes, too short", len(b))
 	}
 
-	if string(b[:len(subtreePositionsMagic)]) != subtreePositionsMagic {
-		return nil, errors.NewProcessingError("subtree lane positions file does not start with %q", subtreePositionsMagic)
-	}
-
-	if v := b[len(subtreePositionsMagic)]; v != SubtreePositionsVersion {
-		return nil, errors.NewProcessingError("subtree lane positions file has unsupported version %d", v)
-	}
-
-	n := uint64(binary.LittleEndian.Uint32(b[subtreePositionsHead-4:]))
-	rest := b[subtreePositionsHead:]
-
-	if n*perNodeFixed > uint64(len(rest)) {
-		return nil, errors.NewProcessingError("subtree lane positions file claims %d nodes in %d bytes", n, len(rest))
-	}
-
-	ownBytes := rest[:n*PositionSize]
-	countBytes := rest[n*PositionSize : n*perNodeFixed]
-	parentBytes := rest[n*perNodeFixed:]
-
-	// The own and offset arrays are sized from n, which the buffer has already been checked to
-	// hold. One pass over the own and count columns fills both and totals the parents.
-	s := &SubtreePositions{
-		Own:         make([]uint64, n),
-		ParentStart: make([]uint32, n+1),
-	}
-	copy(s.RootHash[:], b[len(subtreePositionsMagic)+1:])
-
-	var total uint64
-
-	for i := range s.Own {
-		s.Own[i] = binary.LittleEndian.Uint64(ownBytes[i*PositionSize:])
-		total += uint64(binary.LittleEndian.Uint32(countBytes[i*4:]))
-
-		// The offsets are 32-bit: refuse a total they cannot hold before it wraps. It runs before
-		// the parent block's length is compared, so a total past 2^32 is refused here even when
-		// the block's length would match it.
-		if total > math.MaxUint32 {
-			return nil, errors.NewProcessingError("subtree lane positions file: counts sum past 2^32 parents")
-		}
-
-		s.ParentStart[i+1] = uint32(total)
-	}
-
-	// The parent block must hold exactly the counted positions. Compare by division, so a large
-	// total cannot wrap a multiplication into a match.
-	if uint64(len(parentBytes))%PositionSize != 0 || uint64(len(parentBytes))/PositionSize != total {
-		return nil, errors.NewProcessingError("subtree lane positions file: counts sum to %d parents, %d bytes remain", total, len(parentBytes))
-	}
-
-	s.Parents = make([]uint64, total)
-	for j := range s.Parents {
-		s.Parents[j] = binary.LittleEndian.Uint64(parentBytes[j*PositionSize:])
-	}
-
-	if err := s.checkShape(); err != nil {
+	if err := checkSubtreeLanesHead(b, st); err != nil {
 		return nil, err
 	}
 
-	return s, nil
+	if len(b) < subtreePositionsHead+st.Length()*PositionSize+subtreePositionsSumSize {
+		return nil, errors.NewProcessingError("subtree lane positions file is %d bytes, too short", len(b))
+	}
+
+	positions, err := decodeOwnPositions(b, st.Length())
+	if err != nil {
+		return nil, err
+	}
+
+	if len(positions) > 0 && (st.Nodes[0].Hash == subtreepkg.CoinbasePlaceholderHashValue) != (positions[0] == None) {
+		return nil, errors.NewProcessingError("subtree node 0: only the coinbase placeholder has no lane position, and it has none")
+	}
+
+	return positions, nil
 }
 
-// CheckSubtreePositions checks a decoded positions file against the subtree and its meta: the
-// same root hash and node count, one parent position per distinct parent of each node, and the
-// position-less form only on a coinbase placeholder at node 0.
-func CheckSubtreePositions(s *SubtreePositions, st *subtreepkg.Subtree, meta *subtreepkg.Meta) error {
-	if s == nil || st == nil || meta == nil {
-		return errors.NewProcessingError("subtree lane positions: positions, subtree and meta are required")
+// DecodeSubtreeLanesSummary parses a whole file without its subtree, for display. It returns the
+// root hash the file names, its own positions and how many parent positions it holds. It checks
+// both checksums and every position, and allocates only once the file's length is what its two
+// counts need.
+func DecodeSubtreeLanesSummary(b []byte) (chainhash.Hash, []uint64, uint64, error) {
+	var root chainhash.Hash
+
+	if len(b) < subtreePositionsHead {
+		return root, nil, 0, errors.NewProcessingError("subtree lane positions file is %d bytes, too short", len(b))
 	}
 
-	if root := st.RootHash(); root == nil || *root != s.RootHash {
-		return errors.NewProcessingError("subtree lane positions are for subtree %s, not this one", s.RootHash.String())
+	if err := checkSubtreeLanesFormat(b); err != nil {
+		return root, nil, 0, err
 	}
 
-	if s.Len() != st.Length() || len(meta.TxInpoints) < st.Length() {
-		return errors.NewProcessingError("subtree lane positions hold %d nodes, the subtree %d and its meta %d", s.Len(), st.Length(), len(meta.TxInpoints))
+	// In 64 bits, so no node count can wrap the size it needs.
+	n := uint64(binary.LittleEndian.Uint32(b[subtreePositionsHead-4:]))
+	section := uint64(subtreePositionsHead+subtreePositionsSumSize) + n*PositionSize
+	fixed := section + subtreeLanesTotalSize + subtreePositionsSumSize
+
+	if uint64(len(b)) < fixed {
+		return root, nil, 0, errors.NewProcessingError("subtree lane positions file claims %d nodes in %d bytes", n, len(b))
 	}
 
-	for i := 0; i < s.Len(); i++ {
-		placeholder := i == 0 && st.Nodes[0].Hash == subtreepkg.CoinbasePlaceholderHashValue
-		parents := s.NodeParents(i)
+	total := binary.LittleEndian.Uint64(b[section:])
+	if size := uint64(len(b)) - fixed; size%PositionSize != 0 || total != size/PositionSize {
+		return root, nil, 0, errors.NewProcessingError("subtree lane positions file claims %d nodes and %d parents in %d bytes", n, total, len(b))
+	}
 
-		if placeholder != (s.Own[i] == None) {
-			return errors.NewProcessingError("subtree node %d: only the coinbase placeholder has no lane position, and it has none", i)
+	own, err := decodeOwnPositions(b, int(n)) //nolint:gosec // n positions fit in b
+	if err != nil {
+		return root, nil, 0, err
+	}
+
+	end := len(b) - subtreePositionsSumSize
+	sum := crc32.Checksum(b[subtreeLanesRootAt:subtreePositionsHead], subtreePositionsCRC)
+
+	if crc32.Update(sum, subtreePositionsCRC, b[section:end]) != binary.LittleEndian.Uint32(b[end:]) {
+		return root, nil, 0, errors.NewProcessingError("subtree lane positions file's parent section fails its checksum")
+	}
+
+	for i := range total {
+		at := section + subtreeLanesTotalSize + i*PositionSize
+		if err := CheckPosition(binary.LittleEndian.Uint64(b[at:])); err != nil {
+			return root, nil, 0, errors.NewProcessingError("subtree parent position %d", i, err)
+		}
+	}
+
+	copy(root[:], b[subtreeLanesRootAt:])
+
+	return root, own, total, nil
+}
+
+// SubtreeParentPositions holds the lane positions of the parents of each node of a subtree.
+type SubtreeParentPositions struct {
+	positions []uint64
+	offsets   []int // node i's parents are positions[offsets[i]:offsets[i+1]]
+}
+
+// Of returns the parent positions of a node, nil if it has no parents.
+func (p *SubtreeParentPositions) Of(node int) []uint64 {
+	from, to := p.offsets[node], p.offsets[node+1]
+	if from == to {
+		return nil
+	}
+
+	return p.positions[from:to:to]
+}
+
+// subtreeLanesReadError is the error for a failed read. A file that ends too soon is damaged. Any
+// other error is the reader's own and is kept as the cause.
+func subtreeLanesReadError(part string, err error) error {
+	// Compared directly: errors.Is would also match an error whose message only mentions EOF.
+	if err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // see above
+		return errors.NewProcessingError("subtree lane positions file is truncated in the %s", part)
+	}
+
+	return errors.NewStorageError("could not read the %s of a subtree lane positions file", part, err)
+}
+
+// ReadSubtreeParentPositions streams a file and returns the parent positions, split
+// between the nodes by parentCounts. It checks the header against st and the parents section
+// against its checksum. It skips the own positions without holding or checking them. A read that
+// fails, other than by reaching the end of the file, is an ErrStorageError that errors.Is matches
+// against the reader's error.
+func ReadSubtreeParentPositions(r io.Reader, st *subtreepkg.Subtree, parentCounts func(node int) int) (*SubtreeParentPositions, error) {
+	if st == nil {
+		return nil, errors.NewProcessingError("subtree lane positions: the subtree is required")
+	}
+
+	br := bufio.NewReaderSize(r, subtreeLanesChunk*PositionSize)
+
+	var head [subtreePositionsHead]byte
+	if _, err := io.ReadFull(br, head[:]); err != nil {
+		return nil, subtreeLanesReadError("header", err)
+	}
+
+	if err := checkSubtreeLanesHead(head[:], st); err != nil {
+		return nil, err
+	}
+
+	if _, err := br.Discard(st.Length()*PositionSize + subtreePositionsSumSize); err != nil {
+		return nil, subtreeLanesReadError("own positions", err)
+	}
+
+	offsets := make([]int, st.Length()+1)
+	total := 0
+
+	for i := range st.Length() {
+		var err error
+		if total, err = addParentCount(total, i, parentCounts(i)); err != nil {
+			return nil, err
 		}
 
-		if placeholder {
-			if len(parents) != 0 {
-				return errors.NewProcessingError("subtree node 0, the coinbase placeholder, has parent positions")
-			}
+		offsets[i+1] = total
+	}
 
-			continue
+	var field [subtreeLanesTotalSize]byte
+	if _, err := io.ReadFull(br, field[:]); err != nil {
+		return nil, subtreeLanesReadError("parent total", err)
+	}
+
+	// Before allocating, so the file's total sizes nothing.
+	if claimed := binary.LittleEndian.Uint64(field[:]); claimed != uint64(total) {
+		return nil, errors.NewProcessingError("subtree lane positions file holds %d parent positions, the subtree's nodes have %d", claimed, total)
+	}
+
+	sum := crc32.Checksum(head[subtreeLanesRootAt:], subtreePositionsCRC)
+	sum = crc32.Update(sum, subtreePositionsCRC, field[:])
+
+	positions := make([]uint64, total)
+	chunk := make([]byte, min(total, subtreeLanesChunk)*PositionSize)
+
+	for next := 0; next < total; {
+		read := chunk[:min(total-next, subtreeLanesChunk)*PositionSize]
+		if _, err := io.ReadFull(br, read); err != nil {
+			return nil, subtreeLanesReadError("parent positions", err)
 		}
 
-		p := TxPositions{Own: s.Own[i], Parents: parents}
-		if err := p.Check(meta.TxInpoints[i].ParentTxHashes); err != nil {
-			return errors.NewProcessingError("subtree node %d (%s)", i, st.Nodes[i].Hash.String(), err)
+		sum = crc32.Update(sum, subtreePositionsCRC, read)
+
+		for at := 0; at < len(read); at += PositionSize {
+			positions[next] = binary.LittleEndian.Uint64(read[at:])
+			next++
 		}
 	}
 
-	return nil
+	var stored [subtreePositionsSumSize]byte
+	if _, err := io.ReadFull(br, stored[:]); err != nil {
+		return nil, subtreeLanesReadError("parent checksum", err)
+	}
+
+	if sum != binary.LittleEndian.Uint32(stored[:]) {
+		return nil, errors.NewProcessingError("subtree lane positions file's parent section fails its checksum")
+	}
+
+	switch _, err := br.ReadByte(); {
+	case err == nil:
+		return nil, errors.NewProcessingError("subtree lane positions file: bytes follow the parent section")
+	case err != io.EOF: //nolint:errorlint // as in subtreeLanesReadError
+		return nil, subtreeLanesReadError("end", err)
+	}
+
+	for i, position := range positions {
+		if err := CheckPosition(position); err != nil {
+			return nil, errors.NewProcessingError("subtree parent position %d", i, err)
+		}
+	}
+
+	return &SubtreeParentPositions{positions: positions, offsets: offsets}, nil
 }

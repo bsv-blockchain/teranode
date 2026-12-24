@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -321,6 +323,133 @@ func TestDeleteComplete_HalfCompletedCascadeLeavesNoMineableRecord(t *testing.T)
 	store.SetExternalStore(healthy)
 	require.NoError(t, store.DeleteComplete(ctx, hash),
 		"a retry after a failed cascade must not error on the work the first attempt already did")
+}
+
+// A full delete removes the parts of a long parent list. With the creation lock held it leaves them,
+// and the next create of the transaction overwrites them.
+func TestDeleteComplete_RemovesTheParentListParts(t *testing.T) {
+	ctx := context.Background()
+	tSettings := laneShadowTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	const limit = 2
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(limit))
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	seed := uint32(7_000)
+
+	t.Run("an ended context takes no lock and leaves the parts", func(t *testing.T) {
+		seed += 10
+
+		child, _, want := wideChild(t, ctx, client, store, seed, 5, 1)
+		txid := child.TxIDChainHash()
+
+		_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, uint64(seed))))
+		require.NoError(t, err)
+
+		locks := 0
+
+		store.SetLockPutFn(func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+			locks++
+			return client.PutBins(policy, key, bins...)
+		})
+		t.Cleanup(func() { store.SetLockPutFn(nil) })
+
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+
+		require.ErrorIs(t, store.DeleteComplete(ended, txid), errors.ErrStorageError)
+		require.Zero(t, locks)
+
+		for k := range len(want)/limit + 1 {
+			exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, k))
+			require.NoError(t, err)
+			require.True(t, exists, "part %d is left", k)
+		}
+	})
+
+	t.Run("a master written again before the parts go keeps them", func(t *testing.T) {
+		child, _, want := wideChild(t, ctx, client, store, 7_500, 5, 1)
+		txid := child.TxIDChainHash()
+
+		_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, 7_500)))
+		require.NoError(t, err)
+
+		// The lock of the part delete is the first taken after the master is gone.
+		rewritten := false
+
+		store.SetLockPutFn(func(policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+			rewritten = true
+
+			if err := client.Put(nil, masterRecordKey(t, store, txid), aerospike.BinMap{fields.TxID.String(): txid.CloneBytes()}); err != nil {
+				return err
+			}
+
+			return client.PutBins(policy, key, bins...)
+		})
+		t.Cleanup(func() { store.SetLockPutFn(nil) })
+
+		require.NoError(t, store.DeleteComplete(ctx, txid))
+		require.True(t, rewritten)
+
+		for k := range len(want)/limit + 1 {
+			exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, k))
+			require.NoError(t, err)
+			require.True(t, exists, "part %d belongs to the master written since", k)
+		}
+	})
+
+	for _, outputs := range []int{1, 2*batch + 3} {
+		for _, lockHeld := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d outputs, lock held %v", outputs, lockHeld), func(t *testing.T) {
+				seed += 10
+
+				child, _, want := wideChild(t, ctx, client, store, seed, 5, outputs)
+				opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed)))}
+				txid := child.TxIDChainHash()
+
+				_, _, err := store.SpendAndCreate(ctx, child, 101, opts...)
+				require.NoError(t, err)
+				requireLaneParts(t, client, store, child, limit, 0, want)
+
+				lockKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txid, teranode_aerospike.LockRecordIndex))
+				require.NoError(t, err)
+
+				if lockHeld {
+					require.NoError(t, client.Put(nil, lockKey, aerospike.BinMap{"created_at": 1}))
+				}
+
+				require.NoError(t, store.DeleteComplete(ctx, txid))
+
+				exists, err := client.Exists(nil, masterRecordKey(t, store, txid))
+				require.NoError(t, err)
+				require.False(t, exists)
+
+				if !lockHeld {
+					requireNoLaneParts(t, client, store, txid, 0, 3)
+
+					return
+				}
+
+				for k := range 3 {
+					exists, err = client.Exists(nil, lanePartKey(t, store, txid, 0, k))
+					require.NoError(t, err)
+					require.True(t, exists, "part %d is left for the holder of the lock", k)
+				}
+
+				require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 0, 0), aerospike.BinMap{"stale": 1}))
+				_, err = client.Delete(nil, lockKey)
+				require.NoError(t, err)
+
+				_, _, err = store.SpendAndCreate(ctx, child, 101, append(opts, utxo.WithParentLanePositions(want))...)
+				require.NoError(t, err)
+				requireLaneParts(t, client, store, child, limit, 0, want)
+			})
+		}
+	}
 }
 
 // TestDeleteComplete_AbsentChildrenAreSuccess exercises the cascade's documented
@@ -687,6 +816,115 @@ func TestEndCreateFirstRollback_HoldsTxidThroughTheCascade(t *testing.T) {
 		require.False(t, got.Hold)
 		require.Equal(t, second.Attempt, got.Attempt)
 		require.True(t, childRecordExists(t, client, store, hash, 1), "the replacement's children must survive the stale rollback")
+	})
+
+	t.Run("a cleanup whose time ends sends no further child batch, and a retry finishes it", func(t *testing.T) {
+		child := paginatedSpendAndCreateTx(t, tests.Tx, 4, 6104, 3*tSettings.UtxoStore.UtxoBatchSize+1)
+		hash := child.TxIDChainHash()
+
+		md, err := store.Create(ctx, child, 101, utxo.WithCreating(true))
+		require.NoError(t, err)
+		require.Equal(t, 3, masterChildCount(t, client, store, hash), "precondition")
+
+		began, err := beginAsCreator(ctx, store, hash, md.Attempt)
+		require.NoError(t, err)
+		require.True(t, began)
+		require.NoError(t, store.ReleaseRollbackHold(ctx, hash, md.Attempt))
+
+		pages := make(map[string]bool, 3)
+
+		for page := uint32(1); page <= 3; page++ {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, page))
+			require.NoError(t, err)
+
+			pages[string(key.Digest())] = true
+		}
+
+		var (
+			sizes    []int
+			timeouts []time.Duration
+			stop     context.CancelFunc = func() {}
+		)
+
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			aErr := client.BatchOperate(policy, records)
+			size := 0
+
+			for _, record := range records {
+				if pages[string(record.BatchRec().Key.Digest())] {
+					size++
+				}
+			}
+
+			if size > 0 {
+				sizes, timeouts = append(sizes, size), append(timeouts, policy.TotalTimeout)
+				stop()
+			}
+
+			return aErr
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+
+		require.ErrorContains(t, store.EndCreateFirstRollback(ended, hash, md.Attempt), "the pagination child pass did not complete")
+		require.Empty(t, sizes, "no batch is sent once the time has ended")
+
+		budget := 5 * time.Second
+		during, cancelDuring := context.WithTimeout(ctx, budget)
+		defer cancelDuring()
+
+		stop = cancelDuring
+
+		require.ErrorContains(t, store.EndCreateFirstRollback(during, hash, md.Attempt), "the pagination child pass did not complete")
+		require.Equal(t, []int{2}, sizes, "the second batch is not sent")
+		require.Positive(t, timeouts[0])
+		require.LessOrEqual(t, timeouts[0], budget, "the batch ends with the time left")
+		require.True(t, childRecordExists(t, client, store, hash, 3))
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, hash, got))
+		require.True(t, got.RollingBack, "the master stays rolling back, so a retry finds the pages")
+		require.False(t, got.Hold)
+
+		stop = func() {}
+
+		require.NoError(t, store.EndCreateFirstRollback(ctx, hash, md.Attempt))
+		requireHeld(t, ctx, store, hash)
+
+		for page := uint32(1); page <= 3; page++ {
+			require.False(t, childRecordExists(t, client, store, hash, page), "page %d is gone", page)
+		}
+	})
+
+	t.Run("a complete delete whose time ends during the child pass still sends every batch", func(t *testing.T) {
+		child := paginatedSpendAndCreateTx(t, tests.Tx, 4, 6105, 3*tSettings.UtxoStore.UtxoBatchSize+1)
+		hash := child.TxIDChainHash()
+
+		_, err := store.Create(ctx, child, 101)
+		require.NoError(t, err)
+		require.Equal(t, 3, masterChildCount(t, client, store, hash), "precondition")
+
+		during, stop := context.WithCancel(ctx)
+		defer stop()
+
+		var sizes []int
+
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			sizes = append(sizes, len(records))
+			stop()
+		}))
+
+		// the master is gone and it held the page count, so no later call could find the pages
+		require.NoError(t, store.DeleteComplete(during, hash))
+		require.Equal(t, []int{2, 1}, sizes, "every batch is sent, none with more than maxBatchKeys keys")
+
+		for page := uint32(1); page <= 3; page++ {
+			require.False(t, childRecordExists(t, client, store, hash, page), "page %d is gone", page)
+		}
 	})
 }
 

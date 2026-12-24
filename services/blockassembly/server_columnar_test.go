@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -546,7 +547,7 @@ type holdingSubtreeProcessor struct {
 const holdPosition = uint64(77)
 
 func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints,
-	_ []uint64, unminedParents [][]uint64, admit func([]bool) bool) (bool, error) {
+	_ []lane.TxPositions, unminedParents [][]uint64, admit func([]bool) bool) (bool, error) {
 	h.attempts++
 
 	if h.roundFor > 0 && (!h.roundFirstOnly || h.attempts == 1) {

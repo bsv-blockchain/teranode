@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -136,7 +137,8 @@ const laneAuditPartitionCount = 4096
 
 // AuditLaneCoverage reads every record in opts.Partitions and tallies its lane positions against
 // chain: each master record's own position, parent copy and owed slot moves, each page record's
-// position against its master's, and the slot of every spent output. A parent copy is counted
+// position against its master's, each part of a parent copy too long for its master record, and
+// the slot of every spent output. A parent copy is counted
 // against the record's distinct parents, read from its inputs or its external transaction. It
 // writes nothing. Stop teranode first, so the counts are of one state.
 func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
@@ -296,7 +298,7 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *a
 // auditLaneRecord tallies one record, and hands a master record to number when it is set. A record
 // without a 32-byte txid bin is not a transaction record; one holding none of the bins the scan
 // names never reaches it. A master record is the one whose key is its txid; any
-// other with a txid is a page, which numbering leaves to its master.
+// other with a txid is a page or a part of a parent copy, which numbering leaves to its master.
 func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tally, chain *audit.Chain, number *backfill.IndexWriter) error {
 	bins := rec.Bins
 	namespace, set := r.namespace, r.set
@@ -317,6 +319,12 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 	own := binLanePosition(bins[fields.LanePosition.String()])
 
 	if !bytes.Equal(masterKey.Digest(), rec.Key.Digest()) {
+		// A record with a parent list that is not the master is a part of one, and holds no
+		// position of its own to compare as a page's.
+		if bins[fields.ParentLanePositions.String()] != nil {
+			return r.countPart(masterKey, tally)
+		}
+
 		switch {
 		case own == lane.None:
 			tally.Inc(audit.PageWithoutOwn, 1)
@@ -336,7 +344,7 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		tally.Inc(audit.OwedMoves, int64(len(owed)))
 	}
 
-	parents, entries := parentCopy(coinbase, bins[fields.ParentLanePositions.String()])
+	parents, entries := r.masterParentCopy(coinbase, chainhash.Hash(txid), bins[fields.ParentLanePositions.String()], tally)
 
 	if parents == audit.ParentsMissing && bodyNotRetained(bins) {
 		parents = audit.ParentsNotNeededBodyless
@@ -674,6 +682,91 @@ func binBlockIDs(v interface{}) ([]uint32, bool) {
 	}
 
 	return ids, ok
+}
+
+// masterParentCopy is parentCopy for a master record, reading a copy stored in parts whole first. A
+// copy whose parts are missing or short is ParentsPartsBroken, and one whose parts cannot be read
+// is ParentsPartsUnread.
+func (r *laneAuditReader) masterParentCopy(coinbase bool, txid chainhash.Hash, v interface{}, tally *audit.Tally) (audit.Count, []uint64) {
+	_, marked, markerErr := pruner.ParentLaneMarker(v)
+
+	switch {
+	case coinbase || !marked:
+		return parentCopy(coinbase, v)
+	case markerErr != nil:
+		return audit.ParentsMalformed, nil
+	}
+
+	lists, errs := readParentLaneLists(r.namespace, r.set, r.batchRead, []chainhash.Hash{txid}, []interface{}{v})
+
+	switch {
+	case errors.Is(errs[0], errors.ErrStorageError):
+		return tally.ParentPartsUnread(errs[0]), nil
+	case errs[0] != nil:
+		return audit.ParentsPartsBroken, nil
+	}
+
+	for _, p := range lists[0] {
+		if !lane.Valid(p) {
+			return audit.ParentsMalformed, nil
+		}
+	}
+
+	return audit.ParentsPresent, lists[0]
+}
+
+// batchRead runs a batch of point reads under the point reads' policy.
+func (r *laneAuditReader) batchRead(records []aerospike.BatchRecordIfc) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+
+	policy := aerospike.NewBatchPolicy()
+	if r.policy != nil {
+		policy.BasePolicy = *r.policy
+	}
+
+	if err := r.client.BatchOperate(policy, records); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// countPart counts a part of a parent list by whether its master record holds a marker.
+func (r *laneAuditReader) countPart(masterKey *aerospike.Key, tally *audit.Tally) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+
+	policy := aerospike.NewWritePolicy(0, 0)
+	if r.policy != nil {
+		policy.BasePolicy = *r.policy
+	}
+
+	master, aErr := r.client.Operate(policy, masterKey, pruner.ParentLaneHeadOp())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			tally.Inc(audit.PartOrphan, 1)
+			return nil
+		}
+
+		if err := r.ctx.Err(); err != nil {
+			return err
+		}
+
+		tally.ReadFailed(audit.PartMasterUnread, errors.NewStorageError("could not read the master record of a part", aErr))
+
+		return nil
+	}
+
+	if _, marked, _ := pruner.ParentLaneMarker(master.Bins[fields.ParentLanePositions.String()]); marked {
+		tally.Inc(audit.PartRecords, 1)
+	} else {
+		tally.Inc(audit.PartOrphan, 1)
+	}
+
+	return nil
 }
 
 // parentCopy judges a master's parent copy by itself and returns its entries when every one is a

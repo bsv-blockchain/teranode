@@ -943,7 +943,7 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 		// height; check it at this block's height, as the full-validation path does
 		// (checkStoredConflictingAtHeight). A record pruned since the probe, the tx or a parent,
 		// fails open, as below.
-		if err = u.checkStoredTxAtHeight(ctx, txHash, nil, block.Height, atHeightOptions); err != nil {
+		if _, err = u.checkStoredTxAtHeight(ctx, txHash, nil, block.Height, atHeightOptions); err != nil {
 			if !errors.Is(err, errors.ErrTxNotFound) {
 				return err
 			}

@@ -261,6 +261,30 @@ func TestParentLanePositionsFollowTheInpoints(t *testing.T) {
 
 	want := lane.AppendPositions(nil, []uint64{parentPosition})
 
+	// read is what a caller naming the field is told, from whichever table answers.
+	read := func(arm string) {
+		t.Helper()
+
+		got, err := s.Get(ctx, child.TxIDChainHash(), fields.ParentLanePositions)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{parentPosition}, got.ParentLanePositions, arm)
+	}
+
+	read("identity row")
+
+	// Two reads sharing a get batch: only the one that named the field is handed the list.
+	named := &getItem{hash: *child.TxIDChainHash(), wantParents: true, done: make(chan getResult, 1)}
+	other := &getItem{hash: *child.TxIDChainHash(), done: make(chan getResult, 2)} // in the batch twice
+	s.sendGetBatch([]*getItem{other, named, other})
+	require.Equal(t, []uint64{parentPosition}, (<-named.done).data.ParentLanePositions)
+	require.Nil(t, (<-other.done).data.ParentLanePositions)
+	require.Nil(t, (<-other.done).data.ParentLanePositions)
+
+	// An identity row with no marker and no containment row sends the read to the second tier.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1`, hashBytes(child))
+	require.NoError(t, err)
+	read("second tier")
+
 	_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 101, OnLongestChain: true})
 	require.NoError(t, err)
 
@@ -271,12 +295,20 @@ func TestParentLanePositionsFollowTheInpoints(t *testing.T) {
 	// The preserved copy takes the full payload only from a stamped containment row.
 	stampThrough(t, s, ctx, 0, map[uint32]uint32{101: 7})
 	require.False(t, identExists(t, s, ctx, child), "the stamp deletes the identity row")
+	read("containment row")
 
 	require.NoError(t, s.PreserveTransactions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, 5_000))
 
 	got, ok = parentLanes(t, s, ctx, "preserved_parent", child)
 	require.True(t, ok)
 	require.Equal(t, want, got, "the preserved copy carries them")
+
+	// Only the preserved copy is left to answer.
+	_, err = s.pool.Exec(ctx, `DELETE FROM tx_mined WHERE txid = $1`, hashBytes(child))
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `DELETE FROM utxo WHERE txid = $1`, hashBytes(child))
+	require.NoError(t, err)
+	read("preserved copy")
 }
 
 // A list that does not match the transaction's parents, or that holds an invalid position, is not

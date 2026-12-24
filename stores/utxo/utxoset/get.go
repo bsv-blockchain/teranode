@@ -51,11 +51,12 @@ func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fie
 	wantChildren := wantsConflictingChildren(fieldNames)
 	wantBody := wantsBody(fieldNames)
 	wantLane := wantsLanePosition(fieldNames)
+	wantParents := wantsParentLanePositions(fieldNames)
 
 	if s.getBatcher != nil {
-		data, err = s.getBatched(ctx, hash, wantChildren, wantBody, wantLane)
+		data, err = s.getBatched(ctx, hash, wantChildren, wantBody, wantLane, wantParents)
 	} else {
-		data, err = s.getDirect(ctx, hash, wantChildren, wantBody, wantLane)
+		data, err = s.getDirect(ctx, hash, wantChildren, wantBody, wantLane, wantParents)
 	}
 
 	if err != nil {
@@ -78,8 +79,8 @@ func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fie
 // and a second copy of it here is a defect waiting for one copy to be fixed and the other
 // forgotten.
 func (s *Store) getDirect(ctx context.Context, hash *chainhash.Hash,
-	wantChildren, wantBody, wantLane bool) (*meta.Data, error) {
-	res, err := s.lookupManyLane(ctx, []chainhash.Hash{*hash}, wantChildren, !wantBody, wantLane)
+	wantChildren, wantBody, wantLane, wantParents bool) (*meta.Data, error) {
+	res, err := s.lookupManyParents(ctx, []chainhash.Hash{*hash}, wantChildren, !wantBody, wantLane, wantParents)
 	if err != nil {
 		return nil, err
 	}

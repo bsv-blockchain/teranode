@@ -1873,20 +1873,26 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 
 		// Infrastructure failures are not verdicts on the block: a storage/service outage, or a
 		// parent-header run from our own store that was unanchored or unlinked (issue #1467),
-		// says nothing about consensus validity. Relabelling them "block is not valid" tells an
-		// operator running cmd/checkblock that a perfectly good block is consensus-invalid.
+		// says nothing about consensus validity, and neither does a validation whose context ended.
+		// Relabelling them "block is not valid" tells an operator running cmd/checkblock that a
+		// perfectly good block is consensus-invalid.
 		//
 		// Deliberately NOT a blanket ErrProcessing pass-through: block.Valid reports genuine
 		// consensus failures as processing errors too (model/Block.go's target-difficulty check,
 		// for one), so passing all of them through would mislabel real invalid blocks as
 		// infrastructure trouble — the mirror image of the bug being fixed here.
-		if errors.Is(err, errors.ErrStorageError) || errors.Is(err, errors.ErrServiceError) || errors.Is(err, errors.ErrBlockHeaderContext) {
+		if errors.Is(err, errors.ErrStorageError) || errors.Is(err, errors.ErrServiceError) || errors.Is(err, errors.ErrBlockHeaderContext) || isCallerSpecificResult(err) {
 			return nil, errors.WrapGRPC(err)
 		}
 		return nil, errors.WrapGRPC(errors.NewBlockInvalidError("[ValidateBlock][%s] block is not valid", block.String(), err))
 	}
 
 	if err = u.blockValidation.checkOldBlockIDs(ctx, oldBlockIDsMap, block); err != nil {
+		// only this error is a verdict on the block: any other says the check could not be made
+		if !errors.Is(err, errors.ErrBlockInvalid) {
+			return nil, errors.WrapGRPC(err)
+		}
+
 		return nil, errors.WrapGRPC(errors.NewBlockInvalidError("[ValidateBlock][%s] block is not valid", block.String(), err))
 	}
 

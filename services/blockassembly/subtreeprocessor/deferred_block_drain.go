@@ -10,6 +10,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // deferredBlockDrain is the end of a moveForwardBlock that the caller runs
@@ -155,14 +156,19 @@ func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*T
 	// Compact in place: nodes is not read again, and each write lands at or
 	// before the position being read.
 	kept := nodes[:0]
-	keptPositions := positions[:0]
+
+	// the subtrees are built from each tx's own position, for their lane bitmaps
+	var keptPositions []uint64
+	if positions != nil {
+		keptPositions = make([]uint64, 0, len(nodes))
+	}
 
 	for i := range nodes {
 		if keep[i] {
 			kept = append(kept, nodes[i])
 
 			if positions != nil {
-				keptPositions = append(keptPositions, positions[i])
+				keptPositions = append(keptPositions, positions[i].Own)
 			}
 		}
 	}
@@ -178,15 +184,15 @@ func (stp *SubtreeProcessor) addDrainedBatches(ctx context.Context, batches []*T
 
 // drainedPositions returns the lane positions of the batches' transactions in batch order, total
 // of them, or nil when no batch carries any, as at utxostore_laneMigration off.
-func drainedPositions(batches []*TxBatch, total int) []uint64 {
-	var positions []uint64
+func drainedPositions(batches []*TxBatch, total int) []lane.TxPositions {
+	var positions []lane.TxPositions
 
 	at := 0
 
 	for _, batch := range batches {
 		if batch.positions != nil {
 			if positions == nil {
-				positions = make([]uint64, total)
+				positions = make([]lane.TxPositions, total)
 			}
 
 			copy(positions[at:], batch.positions)
@@ -203,7 +209,7 @@ func drainedPositions(batches []*TxBatch, total int) []uint64 {
 // reports how many it placed in subtrees: a duplicate that placeNode skipped
 // is not counted, and a node that placeNode put in a subtree is counted even
 // when completing that subtree failed.
-func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []uint64,
+func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []lane.TxPositions,
 	transactionMap *SortedHashSet, losingTxHashesMap txmap.TxMap, skipNotification bool) (int, error) {
 	placed := 0
 
@@ -216,12 +222,12 @@ func (stp *SubtreeProcessor) addDrainedNodesSequentially(nodes []subtreepkg.Node
 			continue
 		}
 
-		var position uint64
+		var held lane.TxPositions
 		if positions != nil {
-			position = positions[i]
+			held = positions[i]
 		}
 
-		wasPlaced, err := stp.placeNodeAt(node, inpoints[i], position, skipNotification)
+		wasPlaced, err := stp.placeNodeAt(node, inpoints[i], held, skipNotification)
 		if err != nil {
 			stp.logger.Errorf("[SubtreeProcessor] error adding node %s during sequential remainder processing: %v", node.Hash.String(), err)
 		}
@@ -259,8 +265,8 @@ func filterDrainedNodes(nodes []subtreepkg.Node, transactionMap *SortedHashSet, 
 // order, so the first copy is the one that is inserted and kept, as it is
 // when the nodes are added one by one.
 //
-// positions, when not nil, holds each node's lane position, kept with its inpoints.
-func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []uint64, keep []bool) {
+// positions, when not nil, holds each node's lane positions, kept with its inpoints.
+func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []*subtreepkg.TxInpoints, positions []lane.TxPositions, keep []bool) {
 	workers := runtime.GOMAXPROCS(0)
 
 	owned := make([][]int, workers)
@@ -280,12 +286,12 @@ func setIfNotExistsInOrder(m TxInpointsMap, nodes []subtreepkg.Node, inpoints []
 
 		wg.Go(func() {
 			for _, i := range idxs {
-				var position uint64
+				var held lane.TxPositions
 				if positions != nil {
-					position = positions[i]
+					held = positions[i]
 				}
 
-				if _, wasSet := m.SetIfNotExistsAt(nodes[i].Hash, inpoints[i], position); !wasSet {
+				if _, wasSet := m.SetIfNotExistsAt(nodes[i].Hash, inpoints[i], held); !wasSet {
 					keep[i] = false
 				}
 			}

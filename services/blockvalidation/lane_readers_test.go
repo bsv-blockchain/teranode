@@ -2,8 +2,11 @@ package blockvalidation
 
 import (
 	"context"
+	"io"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-bt/v2/unlocker"
+	"github.com/bsv-blockchain/go-chaincfg"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
@@ -22,9 +26,12 @@ import (
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/settings"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -36,6 +43,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // laneReaderAnswer is teranode_lane_reader_answers_total for one reader and kind, over every via.
@@ -557,8 +566,9 @@ func TestShadowLaneDuplicatesGivesUpOnItsOwnDeadline(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-// At lanes the parent check answers from the lane rows of the block's chain, with no mined write: an
-// unmined parent is refused as today, and a parent the index cannot place is retried, never passed.
+// At lanes the parent check places each outside parent by the position in the subtree's positions
+// file on the lane rows of the block's chain, reading no record: a parent on no block is refused as
+// today, and one that cannot be judged is retried, never passed.
 func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
 	t.Parallel()
 
@@ -567,6 +577,7 @@ func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
 	for _, c := range []parentsAtLanesCase{
 		{name: "a parent an earlier block took", migration: lanes, parentPos: lane.Pack(3, 1)},
 		{name: "a parent no block took", migration: lanes, parentPos: lane.Pack(3, 2), wantErr: errors.ErrBlockIncomplete, invalid: true},
+		{name: "a parent only a fork block took", migration: lanes, parentPos: lane.Pack(5, 1), forkTook: true, wantErr: errors.ErrBlockInvalid, invalid: true},
 		{name: "off, an unmined parent, the control", migration: settings.LaneMigrationOff, parentPos: lane.Pack(3, 1), wantErr: errors.ErrBlockIncomplete, invalid: true},
 		{name: "no lane index", migration: lanes, parentPos: lane.Pack(3, 1), noReader: true, wantErr: errors.ErrServiceError},
 		// The parent's block reached the index before its mined step stored its rows: the check
@@ -575,7 +586,30 @@ func TestBlockValidationJudgesParentsFromTheLaneRowsAtLanes(t *testing.T) {
 		{name: "the parent's block has no rows", migration: lanes, parentPos: lane.Pack(3, 2), noRows: true, wantErr: errors.ErrServiceError},
 		// Under optimistic mining the block is stored before its check: one not judged stays stored,
 		// not invalid and not mined, and is queued to be validated again.
-		{name: "optimistic, no lane index", migration: lanes, parentPos: lane.Pack(3, 1), noReader: true, optimistic: true},
+		{name: "optimistic, no lane index", migration: lanes, parentPos: lane.Pack(3, 1), noReader: true, optimistic: true, addedFirst: true},
+		{name: "a parent seeded into the genesis block's rows", migration: lanes, parentPos: lane.Pack(7, 1)},
+		{name: "a coinbase-lane parent an earlier block took", migration: lanes, parentPos: lane.Pack(lane.CoinbaseLane, 1)},
+		{name: "the conversion's stand-in position", migration: lanes, parentPos: lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel), wantErr: errors.ErrServiceError},
+		{name: "no positions file", migration: lanes, parentPos: lane.Pack(3, 1), noFile: true, wantErr: errors.ErrServiceError},
+		{name: "cancelled while reading the positions file", migration: lanes, parentPos: lane.Pack(3, 1), cancelRead: true, wantErr: errors.ErrContextCanceled},
+		// the file store codes a damaged blob header this way, and a corrupt blob is not retried
+		{name: "a positions file with a damaged header", migration: lanes, parentPos: lane.Pack(3, 1), readErr: errors.NewStorageError("bad header", errors.NewBlobCorruptError("magic does not match")), wantErr: errors.ErrServiceError},
+		// A block quick validation stored has no positions files.
+		{name: "a stored block below the checkpoint, no positions files", migration: lanes, parentPos: lane.Pack(3, 2), noFile: true, belowCheckpoint: true},
+		// Under optimistic mining a block with no positions file is not added first.
+		{name: "optimistic, no positions file", migration: lanes, parentPos: lane.Pack(3, 1), optimistic: true, noFile: true, wantErr: errors.ErrServiceError},
+		{name: "optimistic, the positions file check fails", migration: lanes, parentPos: lane.Pack(3, 2), optimistic: true, existsErr: errors.NewStorageError("store down"), wantErr: errors.ErrBlockIncomplete, invalid: true},
+		// added first, and the background check cannot read the file: validated again, not invalid
+		{name: "optimistic, the positions file cannot be read", migration: lanes, parentPos: lane.Pack(3, 1), optimistic: true, readErr: errors.NewStorageError("read timed out"), addedFirst: true},
+		{name: "optimistic, a parent no block took", migration: lanes, parentPos: lane.Pack(3, 2), optimistic: true, addedFirst: true, invalid: true},
+		// Through the RPC: a validation that did not finish says nothing about the block. Some paths
+		// report a cancel as a processing error.
+		{name: "rpc, cancelled while reading the subtree meta", migration: lanes, parentPos: lane.Pack(3, 1), rpc: true, cancelMetaRead: true, wantErr: context.Canceled},
+		{name: "rpc, off, cancelled during the old block ID check", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, cancelOldIDCheck: true, wantErr: context.Canceled},
+		{name: "rpc, off, the old block ID check cannot be made", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, oldIDCheckErr: errors.NewStorageError("store down"), wantErr: errors.ErrStorageError},
+		// as the blockchain client returns it: no code of ours says the service was down
+		{name: "rpc, off, the blockchain service is down for the old block ID check", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, oldIDCheckErr: errors.UnwrapGRPC(status.Error(codes.Unavailable, "connection refused")), wantErr: errors.ErrProcessing},
+		{name: "rpc, off, a parent mined off the chain", migration: settings.LaneMigrationOff, parentPos: lane.Pack(5, 1), forkTook: true, rpc: true, parentMinedOnFork: true, wantErr: errors.ErrBlockInvalid, invalid: true},
 	} {
 		t.Run(c.name, func(t *testing.T) { judgesParentsAtLanes(t, c) })
 	}
@@ -588,8 +622,30 @@ type parentsAtLanesCase struct {
 	noReader  bool
 	// rowsAfterLoad stores the parent block's rows after the index loaded it; noRows stores none.
 	rowsAfterLoad, noRows bool
-	optimistic            bool
-	wantErr               error
+	// forkTook stores a sibling of the parent's block that took the parent's position.
+	forkTook   bool
+	optimistic bool
+	// noFile stores no positions file; readErr and existsErr fail the read and the existence check of
+	// it.
+	noFile             bool
+	readErr, existsErr error
+	// cancelRead cancels the validation's context at the read of it.
+	cancelRead bool
+	// rpc validates through Server.ValidateBlock only.
+	rpc bool
+	// cancelMetaRead cancels the validation's context at the read of the subtree meta.
+	cancelMetaRead bool
+	// parentMinedOnFork stores the parent's record as mined in the fork's block.
+	parentMinedOnFork bool
+	// cancelOldIDCheck cancels the validation's context at the check of a parent's old block IDs;
+	// oldIDCheckErr fails that check.
+	cancelOldIDCheck bool
+	oldIDCheckErr    error
+	// belowCheckpoint validates a stored block again, with a checkpoint at its height.
+	belowCheckpoint bool
+	// addedFirst is a block optimistic mining stores before its check.
+	addedFirst bool
+	wantErr    error
 	// invalid is whether the verdict reads as an invalid block, as today's does for a parent with
 	// no mined block (the off row).
 	invalid bool
@@ -636,6 +692,16 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	rows, err := lane.BuildMapRows(3, lanePositions(1))
 	require.NoError(t, err)
 
+	coinbaseRows, err := lane.BuildMapRows(lane.CoinbaseLane, lanePositions(1))
+	require.NoError(t, err)
+
+	rows = append(rows, coinbaseRows...)
+
+	// The genesis block's rows hold what the seeder placed.
+	seededRows, err := lane.BuildMapRows(7, lanePositions(1))
+	require.NoError(t, err)
+	require.NoError(t, blockChainStore.InsertLaneMapRows(ctx, model.GenesisBlockID, seededRows))
+
 	// finishParentsMinedStep stores the parent block's rows, unless it has none, and sets its mined_set.
 	finishParentsMinedStep := func() {
 		if !c.noRows {
@@ -651,20 +717,49 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 		finishParentsMinedStep()
 	}
 
+	var (
+		forkBlock *model.Block
+		forkID    uint64
+	)
+
+	if c.forkTook {
+		forkBlock = &model.Block{
+			Header:           minedBIP34Header(t, 4, tSettings.ChainCfgParams.GenesisHash, &chainhash.Hash{2}),
+			Height:           1,
+			CoinbaseTx:       coinbaseAtHeight(t, 1),
+			TransactionCount: 2,
+		}
+
+		forkID, _, err = blockChainStore.StoreBlock(ctx, forkBlock, "")
+		require.NoError(t, err)
+
+		forkRows, err := lane.BuildMapRows(5, lanePositions(1))
+		require.NoError(t, err)
+		require.NoError(t, blockChainStore.InsertLaneMapRows(ctx, uint32(forkID), forkRows)) //nolint:gosec // a test block ID
+		require.NoError(t, blockchainClient.SetBlockMinedSet(ctx, forkBlock.Hash(), 0))
+	}
+
 	privateKey, err := bec.NewPrivateKey()
 	require.NoError(t, err)
 	address, err := bscript.NewAddressFromPublicKey(privateKey.PubKey(), true)
 	require.NoError(t, err)
 
-	// The parent's record carries its lane position and, created at lanes, no block.
+	// The parent's record is created as at lanes, with no block. It carries a position no block took,
+	// so a check that read the record would answer for that position instead of the file's.
 	parentTx := bt.NewTx()
 	require.NoError(t, parentTx.From("1111111111111111111111111111111111111111111111111111111111111111", 0,
 		"76a914000000000000000000000000000000000000000088ac", 51*100000000))
 	parentTx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, 0x64, 0x00, 0x00, 0x00, '/', 'P'})
 	require.NoError(t, parentTx.AddP2PKHOutputFromAddress(address.AddressString, 50*100000000))
 
-	_, _, err = realUtxoStore.SpendAndCreate(ctx, parentTx, 1, utxostore.WithLanePosition(c.parentPos), utxostore.WithCreateOnly())
+	_, _, err = realUtxoStore.SpendAndCreate(ctx, parentTx, 1, utxostore.WithLanePosition(lane.Pack(3, 9)), utxostore.WithCreateOnly())
 	require.NoError(t, err)
+
+	if c.parentMinedOnFork {
+		_, err = realUtxoStore.SetMinedMulti(ctx, []*chainhash.Hash{parentTx.TxIDChainHash()},
+			utxostore.MinedBlockInfo{BlockID: uint32(forkID), BlockHeight: 1}) //nolint:gosec // a test block ID
+		require.NoError(t, err)
+	}
 
 	txT := bt.NewTx()
 	require.NoError(t, txT.FromUTXOs(&bt.UTXO{TxIDHash: parentTx.TxIDChainHash(), Vout: 0,
@@ -693,6 +788,14 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	require.NoError(t, err)
 	require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, subtreeMetaBytes))
 
+	// The writers store the file at lanes only.
+	if c.migration == settings.LaneMigrationLanes && !c.noFile {
+		parentCounts := func(node int) int { return node } // the coinbase has no parent, the transaction one
+		file, err := lane.EncodeSubtreeLanes(subtree, []uint64{lane.None, lane.Pack(4, 1)}, []uint64{c.parentPos}, parentCounts)
+		require.NoError(t, err)
+		require.NoError(t, subtreeStore.Set(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, file))
+	}
+
 	coinbaseTx := coinbaseAtHeight(t, 2)
 
 	replicated := subtree.Duplicate()
@@ -709,14 +812,32 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	lanes.UtxoStore.LaneMigration = c.migration
 
 	counting := &minedWriteCountingStore{Store: realUtxoStore}
+	recording := &readRecordingStore{minedWriteCountingStore: counting}
+
+	if c.belowCheckpoint {
+		params := *tSettings.ChainCfgParams
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: 2, Hash: block.Hash()}}
+		lanes.ChainCfgParams = &params
+
+		_, _, err = blockChainStore.StoreBlock(ctx, block, "")
+		require.NoError(t, err)
+	}
+
+	validateCtx, cancelValidate := context.WithCancel(ctx)
+	defer cancelValidate()
+
+	positionsStore := &faultPositionsStore{Memory: subtreeStore, readErr: c.readErr, existsErr: c.existsErr}
+	if c.cancelRead {
+		positionsStore.readErr, positionsStore.onRead = context.Canceled, cancelValidate
+	}
 
 	bv := &BlockValidation{
 		logger:                        logger,
 		settings:                      &lanes,
 		blockchainClient:              blockchainClient,
-		subtreeStore:                  subtreeStore,
+		subtreeStore:                  positionsStore,
 		txStore:                       blobmemory.New(),
-		utxoStore:                     counting,
+		utxoStore:                     recording,
 		subtreeValidationClient:       subtreeValidationClient,
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](120 * time.Minute),
@@ -737,6 +858,11 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 		r, stop := startLaneReaderOn(t, tSettings, blockChainStore)
 		defer stop()
 
+		if c.forkTook {
+			// The index holds the fork's block, off the chain the block under test is on.
+			require.True(t, r.ParentJudge(ctx, *forkBlock.Hash()).Place(c.parentPos).Mined)
+		}
+
 		if c.rowsAfterLoad {
 			// The index holds the parent's block, with no rows yet, before its mined step finishes.
 			require.Eventually(t, func() bool {
@@ -748,9 +874,63 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 		}
 	}
 
-	err = bv.ValidateBlock(ctx, block, "test")
+	if c.rpc {
+		if c.cancelMetaRead {
+			positionsStore.onMetaRead = cancelValidate
+		}
 
-	if c.optimistic {
+		if c.cancelOldIDCheck || c.oldIDCheckErr != nil {
+			bv.blockchainClient = &oldIDCheckClient{ClientI: blockchainClient, err: c.oldIDCheckErr, cancel: cancelValidate}
+		}
+
+		server := &Server{logger: logger, settings: &lanes, blockValidation: bv, blockchainClient: blockchainClient, subtreeStore: positionsStore, utxoStore: recording, stats: gocore.NewStat("test")}
+
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+
+		_, rpcErr := server.ValidateBlock(validateCtx, &blockvalidation_api.ValidateBlockRequest{Block: blockBytes, Height: 2})
+		require.ErrorIs(t, errors.UnwrapGRPC(rpcErr), c.wantErr)
+		require.Equal(t, c.invalid, errors.Is(errors.UnwrapGRPC(rpcErr), errors.ErrBlockInvalid), "an invalid block: %v", rpcErr)
+
+		return
+	}
+
+	// requireReads is the store's reads: none of a record at lanes, and the parent's at off.
+	requireReads := func() {
+		if c.migration == settings.LaneMigrationLanes {
+			require.Empty(t, recording.seen(), "no record is read")
+		} else {
+			require.Contains(t, recording.seen(), *parentTx.TxIDChainHash())
+		}
+	}
+
+	if c.belowCheckpoint {
+		require.NoError(t, bv.reValidateBlock(ctx, revalidateBlockData{block: block, baseURL: "test"}))
+
+		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
+		require.NoError(t, metaErr)
+		require.False(t, meta.Invalid)
+		requireReads()
+
+		return
+	}
+
+	err = bv.ValidateBlock(validateCtx, block, "test")
+
+	if c.addedFirst && c.invalid {
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
+
+			return metaErr == nil && meta.Invalid
+		}, 10*time.Second, 10*time.Millisecond, "a parent on no block invalidates the added block")
+		requireReads()
+
+		return
+	}
+
+	if c.addedFirst {
 		require.NoError(t, err)
 
 		select {
@@ -765,11 +945,13 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 		require.False(t, meta.Invalid)
 		require.False(t, meta.MinedSet)
 		require.Zero(t, counting.writes.Load(), "no mined write")
+		requireReads()
 
 		return
 	}
 
 	require.Zero(t, counting.writes.Load(), "no mined write")
+	requireReads()
 
 	exists, existsErr := blockchainClient.GetBlockExists(ctx, block.Hash())
 	require.NoError(t, existsErr)
@@ -792,11 +974,154 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	worker.forkManager = NewForkManager(ulogger.TestLogger{}, worker.settings)
 	worker.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
 	worker.finishProcessedBlock(0, processBlockFound{hash: block.Hash(), baseURL: "http://peer", priority: PriorityNearFork}, err)
-	require.Equal(t, !c.invalid, worker.blockPriorityQueue.Contains(*block.Hash()), "the queue tries the block again: %v", err)
+	require.Equal(t, !c.invalid && !c.cancelRead, worker.blockPriorityQueue.Contains(*block.Hash()), "the queue tries the block again: %v", err)
+
+	if model.IsLaneParentUnjudged(err) {
+		requireCatchupChargesNoPeer(t, block, err)
+	}
+
+	// over RPC too, a cancelled check says nothing about the block
+	if c.cancelRead {
+		rpcCtx, cancelRPC := context.WithCancel(ctx)
+		defer cancelRPC()
+
+		positionsStore.onRead = cancelRPC
+		server := &Server{logger: logger, settings: &lanes, blockValidation: bv, blockchainClient: blockchainClient, subtreeStore: positionsStore, utxoStore: recording, stats: gocore.NewStat("test")}
+
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+
+		_, rpcErr := server.ValidateBlock(rpcCtx, &blockvalidation_api.ValidateBlockRequest{Block: blockBytes, Height: 2})
+		require.ErrorIs(t, errors.UnwrapGRPC(rpcErr), errors.ErrContextCanceled)
+		require.NotErrorIs(t, errors.UnwrapGRPC(rpcErr), errors.ErrBlockInvalid)
+	}
 
 	if c.invalid {
 		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
 		require.NoError(t, metaErr)
 		require.True(t, meta.Invalid)
 	}
+}
+
+// readRecordingStore records the transactions whose records are read.
+type readRecordingStore struct {
+	*minedWriteCountingStore
+	mu    sync.Mutex
+	reads []chainhash.Hash
+}
+
+func (s *readRecordingStore) record(hash chainhash.Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.reads = append(s.reads, hash)
+}
+
+func (s *readRecordingStore) seen() []chainhash.Hash {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.reads)
+}
+
+func (s *readRecordingStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	s.record(*hash)
+
+	return s.minedWriteCountingStore.Get(ctx, hash, f...)
+}
+
+func (s *readRecordingStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	s.record(*hash)
+
+	return s.minedWriteCountingStore.GetMeta(ctx, hash, data)
+}
+
+func (s *readRecordingStore) BatchDecorate(ctx context.Context, items []*utxostore.UnresolvedMetaData, f ...fields.FieldName) error {
+	for _, item := range items {
+		s.record(item.Hash)
+	}
+
+	return s.minedWriteCountingStore.BatchDecorate(ctx, items, f...)
+}
+
+// faultPositionsStore is a subtree store that fails the read, or the existence check, of a lane
+// positions file.
+type faultPositionsStore struct {
+	*blobmemory.Memory
+	readErr, existsErr error
+	// onRead, when set, runs at each read of the file
+	onRead func()
+	// onMetaRead, when set, runs at each read of a subtree meta file, which then fails as cancelled
+	onMetaRead func()
+}
+
+// oldIDCheckClient fails the check of a parent's old block IDs: with err, or, without one, by
+// cancelling the validation.
+type oldIDCheckClient struct {
+	blockchain.ClientI
+	err    error
+	cancel func()
+}
+
+func (c *oldIDCheckClient) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	if c.err != nil {
+		return false, c.err
+	}
+
+	c.cancel()
+
+	return false, context.Canceled
+}
+
+func (s *faultPositionsStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if fileType == fileformat.FileTypeSubtreeMeta && s.onMetaRead != nil {
+		s.onMetaRead()
+
+		return nil, context.Canceled
+	}
+
+	if fileType == fileformat.FileTypeSubtreeLanePositions && s.onRead != nil {
+		s.onRead()
+	}
+
+	if fileType == fileformat.FileTypeSubtreeLanePositions && s.readErr != nil {
+		return nil, s.readErr
+	}
+
+	return s.Memory.GetIoReader(ctx, key, fileType, opts...)
+}
+
+func (s *faultPositionsStore) Exists(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (bool, error) {
+	if fileType == fileformat.FileTypeSubtreeLanePositions && s.existsErr != nil {
+		return false, s.existsErr
+	}
+
+	return s.Memory.Exists(ctx, key, fileType, opts...)
+}
+
+// requireCatchupChargesNoPeer ends a catch-up with err and checks that it is labelled this node's
+// own fault, with nothing charged to or recorded against the peer.
+func requireCatchupChargesNoPeer(t *testing.T, block *model.Block, err error) {
+	t.Helper()
+
+	server, _, _, cleanup := setupTestCatchupServer(t)
+	defer cleanup()
+
+	recorder := newPeerFailureRecordingP2PClient()
+	server.p2pClient = recorder
+
+	catchupCtx := &CatchupContext{blockUpTo: block, baseURL: "http://peer:8000", peerID: "honest-primary", startTime: time.Now()}
+	require.NoError(t, server.acquireCatchupLock(catchupCtx))
+
+	require.True(t, isLocalCatchupFault(err), "the catch-up worker ends the cycle without charging a peer")
+
+	server.releaseCatchupLock(catchupCtx, &err)
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+
+	require.Empty(t, recorder.failuresByPeer)
+	require.Empty(t, recorder.errorMsgsByPeer)
+	require.Empty(t, recorder.maliciousByPeer)
+	require.Equal(t, "local_lane_parent_unjudged", server.getCatchupStatusInternal().PreviousAttempt.ErrorType)
 }

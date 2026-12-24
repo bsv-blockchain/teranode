@@ -65,6 +65,19 @@ const (
 	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked (INCOMPLETE)"
 )
 
+// What a parent copy stored in part records adds; one that is read whole is judged as above.
+const (
+	ParentsPartsBroken Count = "parent copy: a part record is missing or short (FAULT)"
+	ParentsPartsUnread Count = "parent copy: its part records could not be read, so it is not checked (INCOMPLETE)"
+)
+
+// Aerospike part records, which hold a parent copy too long for its master record.
+const (
+	PartRecords      Count = "part record: holds part of a parent copy"
+	PartOrphan       Count = "part record: orphan, its master record is gone or holds no list in parts"
+	PartMasterUnread Count = "part record: its master could not be read, so it is not compared (INCOMPLETE)"
+)
+
 // What the slot of a spent output holds: the spender's position.
 const (
 	SlotPosition         Count = "spent slot: spender position"
@@ -167,7 +180,7 @@ var faults = map[Count]bool{
 	NumberCopiesDisagree: true, NumberTwoPlaces: true, NumberUnplaced: true, NumberSeededPastTip: true, NumberBinsUnreadable: true, NumberCoinbaseOffMain: true,
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
-	BlockIDsUnreadable: true,
+	BlockIDsUnreadable: true, ParentsPartsBroken: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -636,6 +649,14 @@ func (t *Tally) ReadFailed(c Count, err error) {
 	t.noteReadFailure(err)
 }
 
+// ParentPartsUnread is the count of a parent copy whose part records could not be read; it keeps
+// the failed read's error as ReadFailed does.
+func (t *Tally) ParentPartsUnread(err error) Count {
+	t.noteReadFailure(err)
+
+	return ParentsPartsUnread
+}
+
 func (t *Tally) noteReadFailure(err error) {
 	if t.ReadFailure == "" {
 		t.ReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
@@ -643,7 +664,7 @@ func (t *Tally) noteReadFailure(err error) {
 }
 
 // readFailureCounts are the counts of reads that failed, so of pages and parent copies unchecked.
-var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread}
+var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread, ParentsPartsUnread, PartMasterUnread}
 
 // IsReadFailure reports whether c counts reads that failed (Incomplete), not records.
 func IsReadFailure(c Count) bool {
@@ -752,6 +773,7 @@ var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
 	ParentsNotNeededBodyless, ParentsNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	ParentsPartsBroken, ParentsPartsUnread, PartRecords, PartOrphan, PartMasterUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,

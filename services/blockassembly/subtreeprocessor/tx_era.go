@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // txEra is the inclusive range of block heights whose transactions are checked under the
@@ -107,7 +108,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.validatedHeights = nil
 		}
 
-		// one lane position per node, or none
+		// one lane positions entry per node, or none
 		if len(b.positions) != len(b.nodes) {
 			b.positions = nil
 		}
@@ -136,12 +137,12 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				continue
 			}
 
-			var position uint64
+			var positions lane.TxPositions
 			if b.positions != nil {
-				position = b.positions[i]
+				positions = b.positions[i]
 			}
 
-			if !stp.capAdmitLocked(capMode, capView, b.nodes[i], b.txInpoints[i], position) {
+			if !stp.capAdmitLocked(capMode, capView, b.nodes[i], b.txInpoints[i], positions) {
 				continue
 			}
 
@@ -152,7 +153,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				b.validatedHeights[kept] = b.validatedHeights[i]
 			}
 
-			// at utxostore_laneMigration shadow each kept tx keeps its own lane position
+			// each kept tx keeps its own lane positions
 			if b.positions != nil {
 				b.positions[kept] = b.positions[i]
 			}

@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -487,14 +488,35 @@ func (u *Server) readTxFromReader(body io.ReadCloser) (tx *bt.Tx, err error) {
 // before the already-mined check's lanes shadow. The position is only measured, so a failure to read it leaves it at zero, where the
 // transaction is counted as one without a position, and is not an error. Under strict lane input
 // it is: this is an authoritative read of a record this node stores, and the record must have one.
+//
+// At lanes the same read also gives the parents' positions when md lacks them.
 func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md *meta.Data) error {
-	if !u.laneShadow() || lane.Valid(md.LanePosition) {
+	if !u.laneShadow() {
 		return nil
 	}
 
-	withLane, err := u.utxoStore.Get(ctx, hash, fields.LanePosition)
+	needParents := u.laneParents() &&
+		!(lane.TxPositions{Parents: md.ParentLanePositions}).HasParents(len(md.TxInpoints.ParentTxHashes))
+
+	if lane.Valid(md.LanePosition) && !needParents {
+		return nil
+	}
+
+	read := []fields.FieldName{fields.LanePosition}
+	if u.laneParents() {
+		read = append(read, fields.ParentLanePositions)
+	}
+
+	withLane, err := u.utxoStore.Get(ctx, hash, read...)
 	if err == nil && withLane != nil {
-		md.LanePosition = withLane.LanePosition
+		// Only what md lacks: a value it already holds is not replaced.
+		if !lane.Valid(md.LanePosition) {
+			md.LanePosition = withLane.LanePosition
+		}
+
+		if needParents {
+			md.ParentLanePositions = withLane.ParentLanePositions
+		}
 	} else {
 		u.logger.Debugf("[fillLanePosition][%s] lane position not read: %v", hash.String(), err)
 	}
@@ -504,6 +526,12 @@ func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md 
 	}
 
 	return u.strictStorePosition(hash, md.LanePosition)
+}
+
+// laneParents reports whether this node runs at utxostore_laneMigration lanes, where each subtree's
+// lane positions file holds its nodes' parents' positions.
+func (u *Server) laneParents() bool {
+	return u.settings != nil && u.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
 // stopsMinedWrites reports whether this node runs at utxostore_laneMigration lanes, where the mined
@@ -823,14 +851,43 @@ type metaSliceItem struct {
 	conflicting bool
 	creating    bool
 	isSet       bool
-	txInpoints  subtreepkg.TxInpoints
+	// keptAside marks a tx of a peer subtree that conflicts with a tx this node accepted,
+	// or descends from one. It is not validated or stored until a block references it.
+	keptAside  bool
+	txInpoints subtreepkg.TxInpoints
 	// lanePosition is the transaction's own lane position, 0 when none was known: the txmeta
 	// cache keeps it at utxostore_laneMigration shadow, a store read asks for it then, and a
 	// create returns it. Only the subtree's lane bitmaps read it.
 	lanePosition uint64
-	// keptAside marks a tx of a peer subtree that conflicts with a tx this node accepted,
-	// or descends from one. It is not validated or stored until a block references it.
-	keptAside bool
+	// parentPositions is the lane position of each of its parents, in txInpoints parent order, at
+	// utxostore_laneMigration lanes: the txmeta cache keeps them then, a store read asks for them,
+	// and the validator's answer carries them. Only the subtree's lane positions file reads them.
+	// It is nil when unknown, and a pointer to keep the item, held once per transaction, one word
+	// here rather than the three of a slice. Read it with parents.
+	parentPositions *[]uint64
+}
+
+// parents returns the parents' lane positions, or nil when they are unknown.
+func (m *metaSliceItem) parents() []uint64 {
+	if m.parentPositions == nil {
+		return nil
+	}
+
+	return *m.parentPositions
+}
+
+// newParentPositions returns a metaSliceItem's parentPositions for positions read from a record or
+// its metadata, nil when there are none. The slice header is a new one: a pointer to the field the
+// positions came from would keep the whole of that metadata alive.
+func newParentPositions(positions []uint64) *[]uint64 {
+	if len(positions) == 0 {
+		return nil
+	}
+
+	// copied here, so nothing is allocated on the way out above
+	held := positions
+
+	return &held
 }
 
 // subtreeAlreadyHandled reports whether the subtree needs no validation: it is stored as
@@ -1147,12 +1204,23 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 		laneBits = lane.NewBitmapsBuilder()
 	}
 
+	// At lanes, the subtree's lane positions file: each node's own position, in node order, and
+	// then its parents' positions.
+	var lanePositions []uint64
+	if u.laneParents() {
+		lanePositions = make([]uint64, 0, len(txHashes))
+	}
+
 	for idx, txHash := range txHashes {
 		// if placeholder just add it and continue
 		if idx == 0 && txHash.Equal(*subtreepkg.CoinbasePlaceholderHash) {
 			err = subtree.AddCoinbaseNode()
 			if err != nil {
 				return nil, errors.NewProcessingError("[ValidateSubtreeInternal][%s] failed to add coinbase placeholder node to subtree", v.SubtreeHash.String(), err)
+			}
+
+			if lanePositions != nil {
+				lanePositions = append(lanePositions, lane.None)
 			}
 
 			continue
@@ -1188,6 +1256,10 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 			laneBits.Add(txMetaSlice[idx].lanePosition)
 		}
 
+		if lanePositions != nil {
+			lanePositions = append(lanePositions, txMetaSlice[idx].lanePosition)
+		}
+
 		// add the txMeta data we need for block validation
 		subtreeIdx := subtree.Length() - 1
 
@@ -1212,7 +1284,14 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 		laneBitmaps = &bitmaps
 	}
 
-	if err = u.storeSubtreeFiles(ctx, stat, &v.SubtreeHash, subtree, subtreeMeta, laneBitmaps); err != nil {
+	var parentPositions [][]uint64
+	if lanePositions != nil {
+		if parentPositions, err = subtreeParentPositions(v.SubtreeHash, txHashes, txMetaSlice); err != nil {
+			return nil, err
+		}
+	}
+
+	if err = u.storeSubtreeFiles(ctx, stat, &v.SubtreeHash, subtree, subtreeMeta, laneBitmaps, lanePositions, parentPositions); err != nil {
 		return nil, err
 	}
 
@@ -1255,11 +1334,35 @@ func (u *Server) waitForRetryOrPriority(ctx context.Context, subtreeHash string,
 	}
 }
 
+// subtreeParentPositions returns, for each node of a subtree at utxostore_laneMigration lanes, its
+// parents' lane positions, from txMetaSlice. A node without one valid position per parent is an
+// error: a stored subtree is not validated again, so it must not be stored without them.
+func subtreeParentPositions(subtreeHash chainhash.Hash, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem) ([][]uint64, error) {
+	parents := make([][]uint64, len(txHashes))
+
+	for idx := range txHashes {
+		count := len(txMetaSlice[idx].txInpoints.ParentTxHashes)
+		positions := txMetaSlice[idx].parents()
+
+		if !(lane.TxPositions{Parents: positions}).HasParents(count) {
+			lane.CountStrictRefusal("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return nil, errors.NewProcessingError("[ValidateSubtreeInternal][%s] %s has no valid lane position for each of its %d parents", subtreeHash.String(), txHashes[idx].String(), count)
+		}
+
+		parents[idx] = positions
+	}
+
+	return parents, nil
+}
+
 // storeSubtreeFiles writes a validated subtree's files, all with one expiry: its meta, and beside it
-// its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow), then the subtree
-// file once both are written. A failed lane bitmaps write fails the call as a failed meta write
-// does, so the subtree is not stored and its next validation writes both again.
-func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps) error {
+// its lane bitmaps when laneBitmaps is not nil (utxostore_laneMigration shadow) and its lane
+// positions file when lanePositions is not nil (utxostore_laneMigration lanes), holding them and
+// parentPositions, each node's parents' positions, then the subtree file once all are written. A
+// write the store refuses fails the call, so the subtree is not stored and its next validation
+// tries them all again.
+func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, subtreeMeta *subtreepkg.Meta, laneBitmaps *lane.SubtreeBitmaps, lanePositions []uint64, parentPositions [][]uint64) error {
 	ctx, _, deferFn := tracing.Tracer("subtreevalidation").Start(ctx, "storeSubtreeFiles",
 		tracing.WithParentStat(stat),
 		tracing.WithDebugLogMessage(u.logger, "[storeSubtreeFiles][%s] called", subtreeHash.String()),
@@ -1274,30 +1377,27 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 
 	dah := u.utxoStore.GetBlockHeight() + u.settings.GetSubtreeValidationBlockHeightRetention()
 
-	// The lane bitmaps file only has to exist before the subtree file, which the block gate reads
-	// as "this subtree is done", so it is written beside the meta rather than before it: at
-	// shadow a subtree waits for no extra write in turn. Every return waits for it, so no write
-	// outlives the call.
+	// The lane bitmaps file and the lane positions file only have to exist before the subtree
+	// file, which is read as "this subtree is done", so they are written beside the meta rather
+	// than before it: a subtree waits for no extra write in turn. Every return waits for them, so
+	// no write outlives the call.
 	waitForBitmaps := func() error { return nil }
+	waitForPositions := func() error { return nil }
 
 	if laneBitmaps != nil {
-		bitmapsWritten := make(chan struct{})
+		waitForBitmaps = writeBeside(func() error {
+			return u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
+		})
 
-		var bitmapsErr error
+		defer func() { _ = waitForBitmaps() }()
+	}
 
-		go func() {
-			defer close(bitmapsWritten)
+	if lanePositions != nil {
+		waitForPositions = writeBeside(func() error {
+			return u.storeSubtreeLanePositions(ctx, subtreeHash, subtree, lanePositions, parentPositions, dah)
+		})
 
-			bitmapsErr = u.storeSubtreeLaneBitmaps(ctx, subtreeHash, *laneBitmaps, dah)
-		}()
-
-		defer func() { <-bitmapsWritten }()
-
-		waitForBitmaps = func() error {
-			<-bitmapsWritten
-
-			return bitmapsErr
-		}
+		defer func() { _ = waitForPositions() }()
 	}
 
 	// The meta is written before the subtree, not beside it. The .subtree file is what
@@ -1326,6 +1426,10 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
 			u.logger.Warnf("[ValidateSubtreeInternal][%s] subtree meta already exists in store", subtreeHash.String())
 		} else {
+			if lanePositions != nil && ctx.Err() == nil {
+				lane.CountReorgFileFailure(lane.ReorgFileMeta, lane.ReorgFileWriteFailed)
+			}
+
 			return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree meta", subtreeHash.String(), err)
 		}
 	}
@@ -1338,6 +1442,10 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 	}
 
 	if err = waitForBitmaps(); err != nil {
+		return err
+	}
+
+	if err = waitForPositions(); err != nil {
 		return err
 	}
 
@@ -1359,6 +1467,26 @@ func (u *Server) storeSubtreeFiles(ctx context.Context, stat *gocore.Stat, subtr
 	_ = u.SetSubtreeExists(subtreeHash)
 
 	return nil
+}
+
+// writeBeside runs write on its own goroutine. The function returned waits for it to finish and
+// returns its error.
+func writeBeside(write func() error) (wait func() error) {
+	done := make(chan struct{})
+
+	var writeErr error
+
+	go func() {
+		defer close(done)
+
+		writeErr = write()
+	}()
+
+	return func() error {
+		<-done
+
+		return writeErr
+	}
 }
 
 // laneBitmapsService labels the transactions this service leaves out of a subtree's lane bitmaps.
@@ -1390,6 +1518,38 @@ func (u *Server) storeSubtreeLaneBitmaps(ctx context.Context, subtreeHash *chain
 	lane.CountMissingBitmaps(lane.BlockPeer, lane.MissingBitmapsWriteFailed, 1)
 
 	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane bitmaps", subtreeHash.String(), err)
+}
+
+// storeSubtreeLanePositions writes a subtree's lane positions file, holding each node's own
+// position and its parents', before its subtree file and with its expiry. A write the store refuses
+// returns a storage error, and positions that cannot make a file, such as a node without one, a
+// processing error: either way the subtree is not stored without the file, and its next validation
+// tries again. A file already there is kept.
+func (u *Server) storeSubtreeLanePositions(ctx context.Context, subtreeHash *chainhash.Hash, subtree *subtreepkg.Subtree, positions []uint64, parentPositions [][]uint64, dah uint32) error {
+	data, err := lane.EncodeSubtreeLanes(subtree, positions, slices.Concat(parentPositions...), func(node int) int {
+		if node >= len(parentPositions) {
+			return 0
+		}
+
+		return len(parentPositions[node])
+	})
+	if err != nil {
+		lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileBuildFailed)
+
+		return errors.NewProcessingError("[ValidateSubtreeInternal][%s] failed to build the subtree lane positions file", subtreeHash.String(), err)
+	}
+
+	err = u.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLanePositions, data, options.WithDeleteAt(dah))
+	if err == nil || errors.Is(err, errors.ErrBlobAlreadyExists) {
+		return nil
+	}
+
+	// a write cut short by a shutdown is not a store failure
+	if ctx.Err() == nil {
+		lane.CountReorgFileFailure(lane.ReorgFilePositions, lane.ReorgFileWriteFailed)
+	}
+
+	return errors.NewStorageError("[ValidateSubtreeInternal][%s] failed to store subtree lane positions", subtreeHash.String(), err)
 }
 
 // getSubtreeTxHashes retrieves transaction hashes for a subtree from a remote source.
@@ -1803,14 +1963,15 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 					}
 
 					txMetaSlice[txIdx] = metaSliceItem{
-						fee:          txMeta.Fee,
-						sizeInBytes:  txMeta.SizeInBytes,
-						coinbase:     txMeta.IsCoinbase,
-						conflicting:  txMeta.Conflicting,
-						creating:     txMeta.Creating,
-						isSet:        true,
-						txInpoints:   txMeta.TxInpoints,
-						lanePosition: txMeta.LanePosition,
+						fee:             txMeta.Fee,
+						sizeInBytes:     txMeta.SizeInBytes,
+						coinbase:        txMeta.IsCoinbase,
+						conflicting:     txMeta.Conflicting,
+						creating:        txMeta.Creating,
+						isSet:           true,
+						txInpoints:      txMeta.TxInpoints,
+						lanePosition:    txMeta.LanePosition,
+						parentPositions: newParentPositions(txMeta.ParentLanePositions),
 					}
 				}
 

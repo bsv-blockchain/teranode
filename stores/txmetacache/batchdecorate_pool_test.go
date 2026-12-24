@@ -208,7 +208,22 @@ func (s *lanePositionStore) BatchDecorate(ctx context.Context, items []*utxo.Unr
 		}
 	}
 
+	if slices.Contains(f, fields.ParentLanePositions) {
+		for _, it := range items {
+			it.Data.ParentLanePositions = []uint64{lane.Pack(6, 1)}
+		}
+	}
+
 	return nil
+}
+
+func (s *lanePositionStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	items := []*utxo.UnresolvedMetaData{{Hash: *hash}}
+	if err := s.BatchDecorate(ctx, items, f...); err != nil {
+		return nil, err
+	}
+
+	return items[0].Data, nil
 }
 
 // A read that asks for the lane position writes it back into the cache with the record.
@@ -235,5 +250,17 @@ func Test_TxMetaCache_BatchDecorate_WritesBackTheLanePosition(t *testing.T) {
 		require.True(t, found[0] && found[1], "bucket %v", bucket)
 		require.Equal(t, lane.Pack(5, 1), out[0].LanePosition, "bucket %v", bucket)
 		require.Equal(t, lane.Pack(5, 2), out[1].LanePosition, "bucket %v", bucket)
+
+		// The cache holds no parent positions, so a read naming them is answered by the store even
+		// for a record the cache has.
+		want := []uint64{lane.Pack(6, 1)}
+
+		again := []*utxo.UnresolvedMetaData{{Hash: hashes[0]}}
+		require.NoError(t, cache.BatchDecorate(ctx, again, fields.TxInpoints, fields.ParentLanePositions))
+		require.Equal(t, want, again[0].Data.ParentLanePositions, "bucket %v", bucket)
+
+		got, err := cache.Get(ctx, &hashes[0], fields.ParentLanePositions)
+		require.NoError(t, err)
+		require.Equal(t, want, got.ParentLanePositions, "bucket %v", bucket)
 	}
 }

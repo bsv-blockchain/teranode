@@ -190,6 +190,63 @@ func TestSubtreeMetaRegenerator_RegenerateMeta_FromLocal(t *testing.T) {
 	require.Len(t, mockStore.storedMeta, 1)
 }
 
+// The parents' lane positions in a subtree's positions file follow the order the stored meta lists
+// the distinct parents in, so a rebuilt meta must list them in that order too.
+func TestSubtreeMetaRegenerator_RegeneratedParentsKeepTheStoredOrder(t *testing.T) {
+	parentA := chainhash.Hash{0xc3}
+	parentB := chainhash.Hash{0xa1}
+	parentC := chainhash.Hash{0xb2}
+
+	// repeated and interleaved parents, in an order that is not their sorted order
+	spends := []chainhash.Hash{parentA, parentB, parentA, parentC, parentB}
+
+	tx := bt.NewTx()
+	for vout := range spends {
+		input := &bt.Input{UnlockingScript: &bscript.Script{}, PreviousTxOutIndex: uint32(vout)} //nolint:gosec // a handful of inputs
+		require.NoError(t, input.PreviousTxIDAdd(&spends[vout]))
+		tx.Inputs = append(tx.Inputs, input)
+	}
+
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+	subtree := createTestSubtree([]chainhash.Hash{*tx.TxIDChainHash()})
+	subtreeHash := subtree.RootHash()
+
+	// the stored meta, written from the inputs and read back from its bytes
+	inpoints, err := subtreepkg.NewTxInpointsFromInputs(tx.Inputs)
+	require.NoError(t, err)
+
+	written := subtreepkg.NewSubtreeMeta(subtree)
+	require.NoError(t, written.SetTxInpoints(1, inpoints))
+
+	metaBytes, err := written.Serialize()
+	require.NoError(t, err)
+
+	stored, err := subtreepkg.NewSubtreeMetaFromBytes(subtree, metaBytes)
+	require.NoError(t, err)
+
+	subtreeData := subtreepkg.NewSubtreeData(subtree)
+	subtreeData.Txs[1] = tx
+	subtreeDataBytes, err := subtreeData.Serialize()
+	require.NoError(t, err)
+
+	mockStore := newMockSubtreeStoreWriter()
+	mockStore.subtreeData[string(subtreeHash[:])+"."+string(fileformat.FileTypeSubtreeData)] = subtreeDataBytes
+
+	regenerator := NewSubtreeMetaRegenerator(ulogger.TestLogger{}, mockStore, nil, func() uint32 { return 100 }, 288, 0)
+
+	regenerated, err := regenerator.RegenerateMeta(context.Background(), subtreeHash, subtree, true)
+	require.NoError(t, err)
+
+	want := []chainhash.Hash{parentA, parentB, parentC}
+
+	for name, meta := range map[string]*subtreepkg.Meta{"stored": stored, "regenerated": regenerated} {
+		got, err := meta.GetParentTxHashes(1)
+		require.NoError(t, err)
+		require.Equal(t, want, got, name)
+	}
+}
+
 // TestSubtreeMetaRegenerator_RegenerateMeta_FromPeer also pins the peer URL
 // contract: the URL handed to the regenerator is the announcing peer's DataHub
 // URL, which already ends in the API prefix (every asset_httpAddress /

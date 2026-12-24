@@ -276,8 +276,9 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 		case txmetacache.WireActionADDLane:
 			// The lane encoding, sent at utxostore_laneMigration shadow. The cache keeps the
 			// MetaBytes it always kept, which the lane encoding holds whole, and at shadow the
-			// own position after it, which the block gate reads when the subtree is validated;
-			// the parents' positions stop here. An entry that does not decode is dropped and
+			// own position after it, which the block gate reads when the subtree is validated.
+			// At lanes it keeps the parents' positions too, for the subtree's lane positions
+			// file; below lanes they stop here. An entry that does not decode is dropped and
 			// counted, and the transaction is read from the store if it is asked for.
 			laneTxMetaReceived.Count(true)
 
@@ -300,7 +301,7 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 				}
 
 				start := len(laneCacheValues)
-				if laneCacheValues, err = appendCache(laneCacheValues, data[offset:end:end]); err == nil {
+				if laneCacheValues, err = appendCache(laneCacheValues, data[offset:end:end], u.settings.UtxoStore.LaneMigration.StoresReorgFiles()); err == nil {
 					value = laneCacheValues[start:len(laneCacheValues):len(laneCacheValues)]
 				}
 			} else {

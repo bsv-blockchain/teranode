@@ -11,6 +11,8 @@ type lockFreeBackend struct {
 	// positions is set with lane positions on (shadow or later), when Get reads an entry's own
 	// lane position.
 	positions bool
+	// parents is set at utxostore_laneMigration lanes, when Set also writes the parents' positions.
+	parents bool
 }
 
 var _ cacheBackend = (*lockFreeBackend)(nil)
@@ -45,7 +47,7 @@ func (b *lockFreeBackend) Set(hash *chainhash.Hash, data *meta.Data) error {
 	bufPtr := metaBytesBufPool.Get().(*[]byte)
 	defer putMetaBytesBuf(bufPtr)
 
-	bts, err := data.CacheBytesInto((*bufPtr)[:0])
+	bts, err := cacheFormInto(data, b.parents, (*bufPtr)[:0])
 	if err != nil {
 		return err
 	}
@@ -84,10 +86,10 @@ func (b *lockFreeBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool, err
 		return nil, false, err
 	}
 
-	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
-	// does not read.
+	// The cache form carries lane positions after MetaBytes, which NewMetaDataFromBytes does not
+	// read.
 	if b.positions {
-		data.LanePosition = meta.CachedPositionOf(scratch)
+		data.LanePosition, data.ParentLanePositions = meta.CachedPositionOf(scratch)
 	}
 
 	return data, true, nil

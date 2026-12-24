@@ -20,8 +20,8 @@ var emptySegmentAccepts = map[Count]bool{
 	// was written only by the process that created the record while it held the transaction; the
 	// fill and the converters never write one there (orchestrator, 2026-12-09).
 	ParentsUncounted: true,
-	// A record stored without its inputs was mined below the checkpoint, and no check at lanes
-	// reads a copy: the parent check reads each parent's own record.
+	// A record stored without its inputs was mined below the checkpoint. Block validation's parent
+	// check reads the subtree's lane positions file, not this record's copy.
 	ParentsNotNeededBodyless: true,
 	// The fill writes this marker for a parent pruned before the conversion; its caller checks the
 	// genesis row that covers it, as for SlotConversionMarker.
@@ -31,7 +31,10 @@ var emptySegmentAccepts = map[Count]bool{
 	// The conversion's fill writes this marker; its caller checks the genesis row that covers it.
 	SlotConversionMarker: true,
 	PageWithOwn:          true, PageWithoutOwn: true,
-	PageNoMaster:     true,
+	PageNoMaster: true,
+	// The parts of a parent copy too long for its record. A master that holds a marker has the list
+	// judged from them as an inline one is; one with no such master is left over and nothing reads it.
+	PartRecords: true, PartOrphan: true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
 	CoverCoinQueued: true, CoverCoinSkipped: true,

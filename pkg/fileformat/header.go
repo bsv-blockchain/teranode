@@ -49,6 +49,10 @@ const (
 	// written before the subtree file with the same expiry.
 	FileTypeSubtreeLaneBitmaps FileType = "subtreeLaneBitmaps"
 
+	// FileTypeSubtreeLanePositions holds the lane position of each node of a subtree, in node order,
+	// and then of each node's parents (util/lane EncodeSubtreeLanes), keyed by the subtree's hash.
+	FileTypeSubtreeLanePositions FileType = "subtreeLanePositions"
+
 	// FileTypeLaneProof is a block's proof file: its subtrees in block order, each with the lane
 	// positions it took, one Roaring bitmap per lane (util/lane EncodeProofFile), keyed by the
 	// block's hash and kept as long as the block's subtree files.
@@ -96,6 +100,8 @@ var (
 	magicReorgDeletedTxs    = [8]byte{'R', 'D', 'T', '-', '1', '.', '0', ' '} // RDT-1.0
 	magicSubtreeLaneBitmaps = [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '} // SLB-1.0
 	magicLaneProof          = [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '} // LPF-1.0
+
+	magicSubtreeLanePositions = [8]byte{'S', 'L', 'P', '-', '1', '.', '0', ' '} // SLP-1.0
 )
 
 var fileTypeToMagic = map[FileType][8]byte{
@@ -127,6 +133,8 @@ var fileTypeToMagic = map[FileType][8]byte{
 	FileTypeReorgDeletedTxs:    magicReorgDeletedTxs,
 	FileTypeSubtreeLaneBitmaps: magicSubtreeLaneBitmaps,
 	FileTypeLaneProof:          magicLaneProof,
+
+	FileTypeSubtreeLanePositions: magicSubtreeLanePositions,
 }
 
 var magicToFileType = map[[8]byte]FileType{
@@ -161,6 +169,8 @@ var magicToFileType = map[[8]byte]FileType{
 	magicReorgDeletedTxs:    FileTypeReorgDeletedTxs,
 	magicSubtreeLaneBitmaps: FileTypeSubtreeLaneBitmaps,
 	magicLaneProof:          FileTypeLaneProof,
+
+	magicSubtreeLanePositions: FileTypeSubtreeLanePositions,
 }
 
 // fileTypeToMagicV2 holds the file types that have a version 2.0. A tx or outputs file at 2.0 has

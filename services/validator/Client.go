@@ -383,7 +383,9 @@ type validateBatchResponse struct {
 	metaData []byte
 	// lanePosition is the created record's own lane position, which metaData does not carry.
 	lanePosition uint64
-	err          error
+	// parentPositions is each distinct parent's lane position, which metaData does not carry either.
+	parentPositions []uint64
+	err             error
 }
 
 // ValidateWithOptions validates a transaction against the remote validator service.
@@ -406,8 +408,9 @@ func (c *Client) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHeight
 			return nil, err
 		}
 
-		// The metadata encoding has no lane position; the response carries it beside it.
+		// The metadata encoding has no lane positions; the response carries them beside it.
 		result.LanePosition = response.GetLanePosition()
+		result.ParentLanePositions = response.GetParentLanePositions()
 
 		return result, nil
 	}
@@ -457,6 +460,7 @@ func (c *Client) ValidateWithOptions(ctx context.Context, tx *bt.Tx, blockHeight
 	}
 
 	result.LanePosition = r.lanePosition
+	result.ParentLanePositions = r.parentPositions
 
 	return result, nil
 }
@@ -611,7 +615,7 @@ func (c *Client) retryBatchItemsIndividually(ctx context.Context, batch []*batch
 		// delivered — and it returns real metadata, which the HTTP route cannot.
 		response, err := c.client.ValidateTransaction(ctx, txReq)
 		if err == nil {
-			item.complete(validateBatchResponse{metaData: response.Metadata, lanePosition: response.GetLanePosition()})
+			item.complete(validateBatchResponse{metaData: response.Metadata, lanePosition: response.GetLanePosition(), parentPositions: response.GetParentLanePositions()})
 			continue
 		}
 
@@ -684,6 +688,8 @@ func (c *Client) processBatchResponse(batch []*batchItem, resp *validator_api.Va
 		return
 	}
 
+	parentPositions := splitParentPositions(resp.ParentLanePositions, resp.ParentLanePositionCounts, len(batch))
+
 	for i, item := range batch {
 		if !resp.Errors[i].IsNil() {
 			// Converted here, like UnwrapGRPC converts the unary path's status, so a
@@ -700,9 +706,36 @@ func (c *Client) processBatchResponse(batch []*batchItem, resp *validator_api.Va
 				lanePosition = resp.LanePositions[i]
 			}
 
-			item.complete(validateBatchResponse{metaData: resp.Metadata[i], lanePosition: lanePosition, err: nil})
+			item.complete(validateBatchResponse{metaData: resp.Metadata[i], lanePosition: lanePosition, parentPositions: parentPositions[i], err: nil})
 		}
 	}
+}
+
+// splitParentPositions returns each of n transactions' parents' lane positions from a batch
+// response's one list of them, nil for a transaction with none. A response whose counts are not one
+// per transaction, adding up to the list, gives none.
+func splitParentPositions(positions []uint64, counts []uint32, n int) [][]uint64 {
+	split := make([][]uint64, n)
+
+	total := 0
+	for _, count := range counts {
+		total += int(count)
+	}
+
+	if len(counts) != n || total != len(positions) {
+		return split
+	}
+
+	offset := 0
+
+	for i, count := range counts {
+		if count > 0 {
+			split[i] = positions[offset : offset+int(count) : offset+int(count)]
+			offset += int(count)
+		}
+	}
+
+	return split
 }
 
 // notifyAllBatchItems notifies all items in a batch with the same response

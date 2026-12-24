@@ -84,7 +84,7 @@ func BenchmarkDequeueThroughput(b *testing.B) {
 
 					for j := range nodes {
 						if positions != nil {
-							stp.queue.enqueuePositionedBatchBounded(nodes[j], inpoints[j], false, nil, positions[j])
+							stp.queue.enqueuePositionedBatchBounded(nodes[j], inpoints[j], false, nil, ownOnly(positions[j]))
 							continue
 						}
 
