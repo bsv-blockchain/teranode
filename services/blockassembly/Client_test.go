@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -19,9 +20,11 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -1605,6 +1608,55 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 			for i, position := range positions {
 				require.Equal(t, position, byTx[byte(i)], "tx %d", i)
 			}
+		})
+	}
+}
+
+// validateInputsServer answers CheckBlockAssemblyValidateInputs with err, or OK when err is nil.
+type validateInputsServer struct {
+	blockassembly_api.UnimplementedBlockAssemblyAPIServer
+	err error
+}
+
+func (s *validateInputsServer) CheckBlockAssemblyValidateInputs(context.Context, *blockassembly_api.EmptyMessage) (*blockassembly_api.EmptyMessage, error) {
+	return &blockassembly_api.EmptyMessage{}, s.err
+}
+
+// Over a real connection an OK answer must reach the caller as a nil error, and a failure as its code.
+func TestClient_CheckBlockAssemblyValidateInputs(t *testing.T) {
+	tests := []struct {
+		name      string
+		serverErr error
+		want      error
+	}{
+		{name: "OK"},
+		{name: "processing error", serverErr: errors.WrapGRPC(errors.NewProcessingError("bad inputs")), want: errors.ErrProcessing},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			srv := grpc.NewServer()
+			blockassembly_api.RegisterBlockAssemblyAPIServer(srv, &validateInputsServer{err: tc.serverErr})
+
+			go func() { _ = srv.Serve(lis) }()
+
+			t.Cleanup(srv.Stop)
+
+			client, err := NewClientWithAddress(context.Background(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), lis.Addr().String())
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = client.Close() })
+
+			err = client.CheckBlockAssemblyValidateInputs(context.Background())
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }

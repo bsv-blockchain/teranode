@@ -231,19 +231,10 @@ type FSMClient struct {
 func (c FSMClient) GetFSMCurrentState(ctx context.Context) (*blockchain.FSMStateType, error) {
 	resp, err := c.FSM.GetFSMCurrentState(ctx, &emptypb.Empty{})
 	if err != nil {
-		return nil, unwrapGRPC(err)
+		return nil, errors.UnwrapGRPC(err)
 	}
 
 	return &resp.State, nil
-}
-
-// unwrapGRPC returns a nil error for nil; errors.UnwrapGRPC returns a typed nil pointer.
-func unwrapGRPC(err error) error {
-	if err == nil {
-		return nil
-	}
-
-	return errors.UnwrapGRPC(err)
 }
 
 // IsFSMCurrentState reports whether the service is in state.
@@ -288,7 +279,7 @@ func (c FSMClient) WaitForFSMtoTransitionToGivenState(ctx context.Context, state
 // WaitUntilFSMTransitionFromIdleState blocks until the service has left IDLE.
 func (c FSMClient) WaitUntilFSMTransitionFromIdleState(ctx context.Context) error {
 	_, err := c.FSM.WaitUntilFSMTransitionFromIdleState(ctx, &emptypb.Empty{})
-	return unwrapGRPC(err)
+	return errors.UnwrapGRPC(err)
 }
 
 // IsFullyReady reports whether the service has left IDLE with subscriptions ready.
@@ -299,25 +290,25 @@ func (c FSMClient) IsFullyReady(ctx context.Context) (bool, error) {
 // Run is the automatic promotion to RUNNING, refused from IDLE.
 func (c FSMClient) Run(ctx context.Context, _ string) error {
 	_, err := c.FSM.Run(ctx, &emptypb.Empty{})
-	return unwrapGRPC(err)
+	return errors.UnwrapGRPC(err)
 }
 
 // CatchUpBlocks is the automatic entry to CATCHINGBLOCKS, refused from IDLE.
 func (c FSMClient) CatchUpBlocks(ctx context.Context) error {
 	_, err := c.FSM.CatchUpBlocks(ctx, &emptypb.Empty{})
-	return unwrapGRPC(err)
+	return errors.UnwrapGRPC(err)
 }
 
 // Idle moves the service to IDLE, as an operator stop does.
 func (c FSMClient) Idle(ctx context.Context) error {
 	_, err := c.FSM.Idle(ctx, &emptypb.Empty{})
-	return unwrapGRPC(err)
+	return errors.UnwrapGRPC(err)
 }
 
 // SendFSMEvent sends an explicit event, as an operator does.
 func (c FSMClient) SendFSMEvent(ctx context.Context, event blockchain.FSMEventType) error {
 	_, err := c.FSM.SendFSMEvent(ctx, &blockchain_api.SendFSMEventRequest{Event: event})
-	return unwrapGRPC(err)
+	return errors.UnwrapGRPC(err)
 }
 
 // NotifyingClient sends the notifications the blockchain service's gRPC server sends and a

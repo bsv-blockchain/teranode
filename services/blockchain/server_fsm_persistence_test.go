@@ -80,7 +80,9 @@ func TestSendFSMEvent_PersistenceFailureDoesNotTransition(t *testing.T) {
 			resp, err := b.SendFSMEvent(context.Background(), req)
 			require.Error(t, err)
 			require.ErrorContains(t, teranodeerrors.UnwrapGRPC(err), "injected FSM write failure")
-			require.Equal(t, teranodeerrors.ERR_STORAGE_ERROR, teranodeerrors.UnwrapGRPC(err).Code())
+			var storageErr *teranodeerrors.Error
+			require.True(t, teranodeerrors.As(teranodeerrors.UnwrapGRPC(err), &storageErr))
+			require.Equal(t, teranodeerrors.ERR_STORAGE_ERROR, storageErr.Code())
 			require.Nil(t, resp)
 			require.Equal(t, tt.from.String(), b.finiteStateMachine.Current())
 			persisted, err := store.GetFSMState(context.Background())

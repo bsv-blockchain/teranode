@@ -70,7 +70,7 @@ func TestStackTraceInformation(t *testing.T) {
 		require.NotNil(t, grpcErr)
 
 		// Unwrap the gRPC error
-		unwrappedErr := UnwrapGRPC(grpcErr)
+		unwrappedErr := asConcreteError(t, UnwrapGRPC(grpcErr))
 		require.NotNil(t, unwrappedErr)
 
 		// Verify stack information is preserved
@@ -91,7 +91,7 @@ func TestStackTraceInformation(t *testing.T) {
 		grpcNestedErr := WrapGRPC(nestedErr)
 		require.NotNil(t, grpcNestedErr)
 
-		unwrappedNestedErr := UnwrapGRPC(grpcNestedErr)
+		unwrappedNestedErr := asConcreteError(t, UnwrapGRPC(grpcNestedErr))
 		require.NotNil(t, unwrappedNestedErr)
 
 		// Verify nested error stack information is preserved
@@ -116,7 +116,7 @@ func TestStackTraceInformation(t *testing.T) {
 
 		// Wrap and unwrap
 		grpcErr := WrapGRPC(err)
-		unwrappedErr := UnwrapGRPC(grpcErr)
+		unwrappedErr := asConcreteError(t, UnwrapGRPC(grpcErr))
 
 		// Verify stack information and data are preserved
 		assert.Equal(t, err.file, unwrappedErr.file)

@@ -1287,8 +1287,6 @@ func subtreeDataWriteFailure(peerID, baseURL string, subtreeHash *chainhash.Hash
 		return nil
 	}
 
-	// The nil guard is not redundant: errors.Is normalises its argument through the gRPC
-	// unwrapper, which turns a nil error into a typed-nil *Error.
 	if writeErr != nil && errors.Is(writeErr, io.ErrClosedPipe) {
 		if storeErr != nil {
 			return errors.NewStorageError("[catchup:fetchAndStoreSubtreeData] Failed to store subtreeData for %s", subtreeHash.String(), storeErr)

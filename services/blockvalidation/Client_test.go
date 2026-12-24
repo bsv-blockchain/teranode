@@ -219,7 +219,7 @@ func TestClient_Health(t *testing.T) {
 			},
 			wantCode:    http.StatusFailedDependency,
 			wantMessage: "unhealthy",
-			wantErr:     true,
+			wantErr:     false,
 		},
 	}
 
@@ -235,7 +235,7 @@ func TestClient_Health(t *testing.T) {
 			if tt.wantErr {
 				assert.Error(t, err)
 			} else {
-				assert.NoError(t, err)
+				require.NoError(t, err)
 			}
 
 			mockClient.AssertExpectations(t)
