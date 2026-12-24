@@ -40,10 +40,16 @@ func parentLaneMarkerBin(entries, side int) *aerospike.Bin {
 	return aerospike.NewBin(fields.ParentLanePositions.String(), []interface{}{0, parentLanePartCount(entries), entries, side})
 }
 
+// creationLockLife is how long a creation lock for records records lasts. A variable so a test can
+// shorten it.
+var creationLockLife = func(records int) time.Duration {
+	return time.Duration(calculateLockTTL(records)) * time.Second
+}
+
 // lockBoundContext is ctx ended no later than a creation lock taken, at or after locked, for
 // records records runs out.
 func lockBoundContext(ctx context.Context, locked time.Time, records int) (context.Context, context.CancelFunc) {
-	return context.WithDeadline(ctx, locked.Add(time.Duration(calculateLockTTL(records))*time.Second))
+	return context.WithDeadline(ctx, locked.Add(creationLockLife(records)))
 }
 
 // writeParentLaneParts writes the part records of positions on side, replacing whatever holds their

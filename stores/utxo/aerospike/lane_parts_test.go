@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -290,6 +291,55 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 		requireLaneParts(t, client, store, child, limit, 0, want)
 	})
 
+	// The delete paths take no creation lock, so one can remove a master a create is completing.
+	for _, outputs := range []int{1, 2*batch + 3} {
+		t.Run(fmt.Sprintf("a master deleted while a repeat completes it is not written without its list, %d outputs", outputs), func(t *testing.T) {
+			createFirst := tSettings.UtxoStore.UseCreateFirstOrder
+			tSettings.UtxoStore.UseCreateFirstOrder = false
+			t.Cleanup(func() { tSettings.UtxoStore.UseCreateFirstOrder = createFirst })
+
+			seed += 10
+			child, _, want := wideChild(t, ctx, client, store, seed, 5, outputs)
+			opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed))), utxo.WithParentLanePositions(want)}
+			master := masterRecordKey(t, store, child.TxIDChainHash())
+
+			_, err := store.Create(ctx, child, 101, opts...)
+			require.NoError(t, err)
+
+			var deleteErr aerospike.Error
+
+			deleted := false
+
+			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if !deleted && slices.Equal(records[0].BatchRec().Key.Digest(), master.Digest()) {
+					deleted, deleteErr = client.Delete(nil, master)
+				}
+
+				return client.BatchOperate(policy, records)
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			_, err = store.Create(ctx, child, 101, opts...)
+			require.Nil(t, deleteErr)
+			require.True(t, deleted, "the master was deleted ahead of the batch that names it")
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.True(t, utxo.IsCreateOutcomeUnknown(err), "the caller keeps its spends: %v", err)
+			require.True(t, errors.IsRetryableError(err), "%v", err)
+
+			exists, err := client.Exists(nil, master)
+			require.NoError(t, err)
+			require.False(t, exists)
+
+			store.SetBatchOperateFn(nil)
+
+			_, err = store.Create(ctx, child, 101, opts...)
+			require.True(t, err == nil || errors.Is(err, errors.ErrTxExists), "%v", err)
+
+			requireFinished(t, client, store, child, (outputs+batch-1)/batch)
+			requireLaneParts(t, client, store, child, limit, 0, want)
+		})
+	}
+
 	t.Run("a tentative create stays creating, with its parts written", func(t *testing.T) {
 		child, _, want := wideChild(t, ctx, client, store, 2_000, 3, 1)
 
@@ -310,12 +360,45 @@ func TestCreateStoresALongParentListInParts(t *testing.T) {
 
 		_, err := store.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, 2_500)), utxo.WithParentLanePositions(want))
 		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.True(t, utxo.IsCreateOutcomeUnknown(err), "the caller keeps its spends: %v", err)
 
 		exists, err := client.Exists(nil, masterRecordKey(t, store, child.TxIDChainHash()))
 		require.NoError(t, err)
 		require.False(t, exists)
 		requireNoLaneParts(t, client, store, child.TxIDChainHash(), 0, 2)
 	})
+
+	// The stored transaction may be finished, so its inputs stay spent whatever the read's error.
+	for _, whole := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a repeat whose read of the master fails keeps its spends, whole batch %v", whole), func(t *testing.T) {
+			seed += 10
+			child, _, want := wideChild(t, ctx, client, store, seed, 5, 1)
+			opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed))), utxo.WithParentLanePositions(want)}
+
+			_, err := store.Create(ctx, child, 101, opts...)
+			require.NoError(t, err)
+
+			store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				refused := &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}
+				if whole {
+					return refused
+				}
+
+				records[0].BatchRec().Err = refused
+
+				return nil
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			_, err = store.Create(ctx, child, 101, opts...)
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.True(t, utxo.IsCreateOutcomeUnknown(err), "%v", err)
+
+			store.SetBatchOperateFn(nil)
+			requireFinished(t, client, store, child, 1)
+			requireLaneParts(t, client, store, child, limit, 0, want)
+		})
+	}
 
 	t.Run("a list at the limit is inline, with no part", func(t *testing.T) {
 		tSettings.UtxoStore.UseCreateFirstOrder = false
@@ -921,6 +1004,54 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 		requireLaneParts(t, client, store, child, limit, 0, reversed)
 	})
 
+	for i, tentative := range []bool{false, true} {
+		t.Run(fmt.Sprintf("no write of a replacement starts after the lock's life, tentative %v", tentative), func(t *testing.T) {
+			var (
+				child          *bt.Tx
+				want, reversed []uint64
+				replace        func() error
+			)
+
+			seed := uint32(0x8200 + 0x10*i)
+
+			if tentative {
+				var attempt []byte
+
+				child, attempt, want, reversed = stopped(t, seed)
+				replace = func() error {
+					return store.WriteCreatingParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, [][]byte{attempt}, [][]uint64{want})[0]
+				}
+			} else {
+				var own uint64
+
+				child, own, want, reversed = finished(t, seed)
+				replace = func() error { return repair(ctx, child, own, want, reversed) }
+			}
+
+			restore := teranodeaerospike.SetCreationLockLife(0)
+			t.Cleanup(restore)
+
+			writes := 0
+
+			store.SetBatchOperateFn(func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, ok := records[0].(*aerospike.BatchWrite); ok {
+					writes++
+				}
+
+				return send(records)
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			require.ErrorIs(t, replace(), errors.ErrStorageError)
+			require.Zero(t, writes)
+
+			restore()
+
+			requireLaneList(t, client, store, child, limit, 0, reversed)
+			requireNoLaneSide(t, client, store, child.TxIDChainHash(), 1, 0, 3)
+		})
+	}
+
 	// Quick validation and a netted list read ErrTxExists as a record that is already stored.
 	t.Run("a held creation lock is a storage error, not an existing transaction", func(t *testing.T) {
 		child, attempt, want, reversed := stopped(t, 0x8100)
@@ -1006,6 +1137,70 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 
 					_, _, err = store.SpendAndCreate(ctx, child, 101, opts...)
 					require.True(t, err == nil || errors.Is(err, errors.ErrTxExists), "%v", err)
+
+					requireFinished(t, client, store, child, (outputs+batch-1)/batch)
+					requireLaneParts(t, client, store, child, limit, 0, want)
+				})
+			}
+		}
+	}
+
+	// The life leaves room for the lock, the body and the parts, and the hook outlasts it.
+	const shortLife = 3 * time.Second
+
+	for _, lapse := range []struct {
+		name       string
+		life       time.Duration
+		afterParts bool
+	}{
+		{name: "the lock runs out before the parts"},
+		{name: "the lock runs out after the parts", life: shortLife, afterParts: true},
+	} {
+		for _, createFirst := range []bool{false, true} {
+			for _, outputs := range []int{1, 2*batch + 3} {
+				t.Run(fmt.Sprintf("%s, create-first %v, %d outputs", lapse.name, createFirst, outputs), func(t *testing.T) {
+					tSettings.UtxoStore.UseCreateFirstOrder = createFirst
+					seed += 10
+
+					child, _, want := wideChild(t, ctx, client, store, seed, 5, outputs)
+					opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed))), utxo.WithParentLanePositions(want)}
+
+					restore := teranodeaerospike.SetCreationLockLife(lapse.life)
+					t.Cleanup(restore)
+
+					if lapse.afterParts {
+						teranodeaerospike.SetAfterParentLanePartsWritten(func() error {
+							time.Sleep(lapse.life)
+
+							return nil
+						})
+						t.Cleanup(func() { teranodeaerospike.SetAfterParentLanePartsWritten(nil) })
+					}
+
+					_, _, err := store.SpendAndCreate(ctx, child, 101, opts...)
+					require.Error(t, err)
+					require.True(t, utxo.IsCreateOutcomeUnknown(err), "%v", err)
+					require.True(t, errors.IsRetryableError(err), "%v", err)
+
+					exists, existsErr := client.Exists(nil, masterRecordKey(t, store, child.TxIDChainHash()))
+					require.NoError(t, existsErr)
+					require.False(t, exists, "no master")
+
+					if lapse.afterParts {
+						for k := range 3 {
+							exists, existsErr = client.Exists(nil, lanePartKey(t, store, child.TxIDChainHash(), 0, k))
+							require.NoError(t, existsErr)
+							require.True(t, exists, "part %d", k)
+						}
+					} else {
+						requireNoLaneParts(t, client, store, child.TxIDChainHash(), 0, 3)
+					}
+
+					restore()
+					teranodeaerospike.SetAfterParentLanePartsWritten(nil)
+
+					_, _, err = store.SpendAndCreate(ctx, child, 101, opts...)
+					require.NoError(t, err)
 
 					requireFinished(t, client, store, child, (outputs+batch-1)/batch)
 					requireLaneParts(t, client, store, child, limit, 0, want)
