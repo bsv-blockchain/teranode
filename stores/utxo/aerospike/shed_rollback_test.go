@@ -455,6 +455,10 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		attempt, _ := fx.bins(t)[fields.Attempt.String()].([]byte)
 		takes := 0
 
+		policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+		policy.Expiration = 30
+		require.NoError(t, store.GetClient().Touch(policy, fx.key(t)))
+
 		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
 			if at == "take" {
 				takes++
@@ -473,6 +477,10 @@ func TestShedRollbackLostAnswers(t *testing.T) {
 		require.Equal(t, utxo.ShedRollbackFreed, step)
 		require.Equal(t, 2, takes)
 		fx.requireHold(t)
+
+		rec, err := store.GetClient().Get(nil, fx.key(t))
+		require.NoError(t, err)
+		require.LessOrEqual(t, rec.Expiration, uint32(30), "the second take asks for no time to live")
 	})
 
 	t.Run("claim write lost", func(t *testing.T) {
@@ -835,6 +843,34 @@ func TestShedRollbackExpiredHolder(t *testing.T) {
 		require.Greater(t, renewed-claimed, int(bound/time.Second)-20, "the claim is renewed from now")
 	})
 
+	// holdUntil names the holder, so the marker moves it on even when the claim already ends later.
+	t.Run("the reversed marker never keeps the end it finds", func(t *testing.T) {
+		fx := newShedFixture(t, store, ctx)
+
+		bound := tSettings.UtxoStore.SpendRollbackTimeout
+		t.Cleanup(func() { tSettings.UtxoStore.SpendRollbackTimeout = bound })
+
+		var claimed, renewed any
+
+		store.SetShedWriteFn(func(at string, write func() as.Error) as.Error {
+			err := write()
+
+			switch at {
+			case "claim":
+				tSettings.UtxoStore.SpendRollbackTimeout = bound / 2
+				claimed = fx.bins(t)[fields.HoldUntil.String()]
+			case "reversed":
+				renewed = fx.bins(t)[fields.HoldUntil.String()]
+			}
+
+			return err
+		})
+		t.Cleanup(func() { store.SetShedWriteFn(nil) })
+
+		require.NoError(t, fx.unwind())
+		require.Greater(t, renewed, claimed)
+	})
+
 	// A record that changed while its files were removed is an error, not a rollback that ended.
 	t.Run("the record changes while the files are removed", func(t *testing.T) {
 		fx := newShedFixture(t, store, ctx)
@@ -953,6 +989,7 @@ func TestShedRollbackTakesOnlyTheStateItRead(t *testing.T) {
 		{name: "a hold became an open rollback", spends: true, bin: fields.Hold},
 		{name: "a reversed rollback was opened again", failed: "del", bin: fields.Reversed},
 		{name: "an open rollback was reversed", failed: "free", spends: true, bin: fields.Reversed, value: true},
+		{name: "an open rollback became a hold", failed: "free", spends: true, bin: fields.Hold, value: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newShedFixture(t, store, ctx)
@@ -1238,7 +1275,8 @@ func TestShedRollbackSendsNoWriteAfterACancel(t *testing.T) {
 	t.Cleanup(cleanup)
 
 	for _, tc := range []struct {
-		// after is the step whose write lands before the cancel; files cancels after the removal.
+		// after is the step whose write lands before the cancel; first file and files cancel after the
+		// removal of the first and of the last file.
 		after string
 		// takeOver runs FinishShedRollback on a hold whose input has been spent again.
 		takeOver  bool
@@ -1247,6 +1285,7 @@ func TestShedRollbackSendsNoWriteAfterACancel(t *testing.T) {
 		{after: "claim", unchanged: func(t *testing.T, fx *shedFixture) { fx.requireInput(t, true) }},
 		{after: "free", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Reversed.String()]) }},
 		{after: "reversed", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Hold.String()]) }},
+		{after: "first file", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Hold.String()]) }},
 		{after: "files", unchanged: func(t *testing.T, fx *shedFixture) { require.Nil(t, fx.bins(t)[fields.Hold.String()]) }},
 		{after: "take", takeOver: true, unchanged: func(t *testing.T, fx *shedFixture) { fx.requireInput(t, true) }},
 		{after: "free", takeOver: true, unchanged: func(t *testing.T, fx *shedFixture) { require.Equal(t, true, fx.bins(t)[fields.Busy.String()]) }},
@@ -1290,8 +1329,12 @@ func TestShedRollbackSendsNoWriteAfterACancel(t *testing.T) {
 
 			healthy := store.GetExternalStore()
 			files := &cancellingBlobStore{Store: healthy, ctx: callCtx}
-			if tc.after == "files" {
-				files.cancel = cancel
+
+			switch tc.after {
+			case "first file":
+				files.cancel, files.cancelAfter = cancel, fileformat.FileTypeTx
+			case "files":
+				files.cancel, files.cancelAfter = cancel, fileformat.FileTypeOutputs
 			}
 
 			store.SetExternalStore(files)
@@ -1313,12 +1356,13 @@ func TestShedRollbackSendsNoWriteAfterACancel(t *testing.T) {
 }
 
 // cancellingBlobStore counts the removals asked for once ctx has ended, and calls cancel, when set,
-// after the removal of the outputs file, the second and last of a record.
+// after the removal of the cancelAfter file. A record's transaction file goes first, its outputs last.
 type cancellingBlobStore struct {
 	blob.Store
 
 	ctx          context.Context
 	cancel       context.CancelFunc
+	cancelAfter  fileformat.FileType
 	removedAfter int
 }
 
@@ -1329,7 +1373,7 @@ func (s *cancellingBlobStore) Del(ctx context.Context, key []byte, fileType file
 
 	err := s.Store.Del(ctx, key, fileType, opts...)
 
-	if s.cancel != nil && fileType == fileformat.FileTypeOutputs {
+	if s.cancel != nil && fileType == s.cancelAfter {
 		s.cancel()
 	}
 
