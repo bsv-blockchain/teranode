@@ -81,7 +81,8 @@ func DeleteAndClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Ha
 // fields.ConflictingChildren: its conflicting children, then the spenders of its outputs.
 func KnownSpenders(txMeta *meta.Data) []chainhash.Hash {
 	return slices.DeleteFunc(conflictingWalkChildren(txMeta), func(hash chainhash.Hash) bool {
-		return hash.Equal(subtree.FrozenBytesTxHash) || hash.Equal(subtree.CoinbasePlaceholderHashValue)
+		// The coinbase placeholder is the same 32 bytes, so this leaves it out too.
+		return hash.Equal(subtree.FrozenBytesTxHash)
 	})
 }
 
