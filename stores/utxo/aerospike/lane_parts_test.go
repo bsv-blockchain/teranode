@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,9 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	apruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
@@ -1076,6 +1080,17 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 	})
 }
 
+// setFailingBlobStore fails every write.
+type setFailingBlobStore struct{ blob.Store }
+
+func (setFailingBlobStore) Set(context.Context, []byte, fileformat.FileType, []byte, ...options.FileOption) error {
+	return errors.NewStorageError("blob store unavailable")
+}
+
+func (setFailingBlobStore) SetFromReader(context.Context, []byte, fileformat.FileType, io.ReadCloser, ...options.FileOption) error {
+	return errors.NewStorageError("blob store unavailable")
+}
+
 // A create stopped after its parts, or after its master record, is finished by the same call, with
 // the whole list.
 func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
@@ -1152,8 +1167,10 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 		name       string
 		life       time.Duration
 		afterParts bool
+		failBody   bool
 	}{
 		{name: "the lock runs out before the parts"},
+		{name: "the lock runs out and the external body cannot be written", failBody: true},
 		{name: "the lock runs out after the parts", life: shortLife, afterParts: true},
 	} {
 		for _, createFirst := range []bool{false, true} {
@@ -1167,6 +1184,11 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 
 					restore := teranodeaerospike.SetCreationLockLife(lapse.life)
 					t.Cleanup(restore)
+
+					if lapse.failBody {
+						store.SetExternalStore(setFailingBlobStore{Store: memory.New()})
+						t.Cleanup(func() { store.SetExternalStore(memory.New()) })
+					}
 
 					if lapse.afterParts {
 						teranodeaerospike.SetAfterParentLanePartsWritten(func() error {
@@ -1198,6 +1220,10 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 
 					restore()
 					teranodeaerospike.SetAfterParentLanePartsWritten(nil)
+
+					if lapse.failBody {
+						store.SetExternalStore(memory.New())
+					}
 
 					_, _, err = store.SpendAndCreate(ctx, child, 101, opts...)
 					require.NoError(t, err)
