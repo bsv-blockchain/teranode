@@ -410,10 +410,6 @@ func (m *modelMachine) recordSpend(x *modelTx, inputs []modelInput, height uint3
 
 	for _, in := range inputs {
 		o := in.p.outputs[in.vout]
-		if o.spender != nil && *o.spender == h {
-			continue
-		}
-
 		o.spender = &h
 		o.spentAt = height
 	}
@@ -812,7 +808,6 @@ func (m *modelMachine) respend() {
 	// Repeating a spend succeeds and changes nothing (tests.SpendIdempotent).
 	_, err := m.spendAndCreate("SpendAndCreate", m.ctx, x.tx, m.height+1, utxostore.WithSpendOnly())
 	require.NoError(m.r, err, "repeating the spend of %s was refused", x.name)
-	m.recordSpend(x, inputs, m.height+1)
 }
 
 // respendBesideThief repeats a spend while a second transaction claims one of the same outputs.
@@ -862,7 +857,6 @@ func (m *modelMachine) respendBesideThief() {
 		thiefErr := m.await("the second spender's SpendAndCreate", thiefDone)
 
 		require.NoError(m.r, ownerErr, "the owner's repeated spend was refused beside a double spend")
-		m.recordSpend(x, inputs, height)
 		m.requireRefused(thief, []modelInput{stolen}, thiefSpends, thiefErr)
 	}
 }
