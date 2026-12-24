@@ -1406,7 +1406,7 @@ func (x *GetLaneFloorResponse) GetFloor() *LaneFloor {
 	return nil
 }
 
-// GetLaneCapGrantsRequest names the cap height and the reload's target. The cap time is when the blockchain database first stored a block at or above the cap height, on any chain. Where a lane's cap grant exists, it is two before the lane's first hand-out at or after the cap time, or its second-newest when every hand-out is before it. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
+// GetLaneCapGrantsRequest names the cap height and the reload's target. The cap time is when the blockchain database first stored a block at or above the cap height, on any chain. Where a lane's cap grant exists, it is two before the lane's first hand-out at or after the cap time, or its second-newest when every hand-out is before it. A lease that closed before the cap time, holding that hand-out or a newer one, cuts higher: the cap then starts at the first position of the lane's newer leases, or, when that lease is the lane's newest, one above the last position it can have given out, but never above the lane's last position, which is then kept. A lane whose hand-outs cap nothing is returned with first 1, the lowest position; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
 type GetLaneCapGrantsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"`
@@ -1463,9 +1463,9 @@ func (x *GetLaneCapGrantsRequest) GetTarget() []byte {
 type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
-	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, when the lane has no cap grant, which caps nothing
-	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
-	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
+	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, caps nothing
+	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs from first's up, never a seed's or one of a lease closed before the cap time or older; a lane whose newest lease closed before the cap time has its newest hand-out's
+	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock; 0 when the lane is capped whole
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
