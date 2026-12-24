@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,6 +65,14 @@ func TestUnminedIteratorReturnsEveryTransactionWaitingToBeMined(t *testing.T) {
 		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 700_000, OnLongestChain: true}))
 	require.NoError(t, err)
 
+	coinbase := mkCoinbase(t, 3_000)
+	_, err = s.Create(ctx, coinbase, 700_000)
+	require.NoError(t, err)
+
+	record, err := s.Get(ctx, coinbase.TxIDChainHash(), fields.UnminedSince)
+	require.NoError(t, err)
+	require.NotZero(t, record.UnminedSince, "the coinbase carries the marker the query reads")
+
 	it, err := s.GetUnminedTxIterator()
 	require.NoError(t, err)
 
@@ -71,6 +80,7 @@ func TestUnminedIteratorReturnsEveryTransactionWaitingToBeMined(t *testing.T) {
 
 	require.Contains(t, got, waiting.TxID(), "a transaction nobody has mined must be offered to block assembly")
 	require.NotContains(t, got, mined.TxID(), "one already on the longest chain must not be")
+	require.NotContains(t, got, coinbase.TxID(), "a coinbase is never offered to block assembly")
 }
 
 // TestUnminedIteratorReturnsAForkMinedTransaction is the case the whole predicate rests on,
@@ -192,6 +202,10 @@ func TestPrunableUnminedIteratorBoundsByAge(t *testing.T) {
 	_, err = s.Create(ctx, recent, 700_900)
 	require.NoError(t, err)
 
+	coinbase := mkCoinbase(t, 3_000)
+	_, err = s.Create(ctx, coinbase, 700_000)
+	require.NoError(t, err)
+
 	// Cutoff sits between the two.
 	it, err := s.GetPrunableUnminedTxIterator(700_500)
 	require.NoError(t, err)
@@ -200,6 +214,7 @@ func TestPrunableUnminedIteratorBoundsByAge(t *testing.T) {
 
 	require.Contains(t, got, old.TxID(), "waiting since before the cutoff")
 	require.NotContains(t, got, recent.TxID(), "still inside the window")
+	require.NotContains(t, got, coinbase.TxID(), "a coinbase has no parents to preserve")
 }
 
 // TestUnminedIteratorIsEmptyWhenNothingIsWaiting, which must be an empty answer rather than

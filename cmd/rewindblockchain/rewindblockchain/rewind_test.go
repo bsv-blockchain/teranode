@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -28,14 +31,21 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	utxofields "github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2191,129 +2201,280 @@ func TestDeleteTxWithParents_RefusesATransactionWithoutRecordedInputs(t *testing
 	e := &env{logger: logger(), settings: tSettings, utxoStore: inputsNotRecorded{Store: utxoStore, target: *tx.TxIDChainHash()}, stats: &Stats{}}
 	pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
-	_, err = e.deleteTxWithParents(ctx, tx.TxIDChainHash(), pf, newRemovalCollector())
+	_, err = e.deleteTxWithParents(ctx, tx.TxIDChainHash(), pf, newRemovalCollector(), false)
 	require.ErrorIs(t, err, errors.ErrProcessing)
 
 	_, err = utxoStore.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err, "the record must not be deleted")
 }
 
-// Deleting a transaction must free every parent output it spent, even when one parent is already gone,
-// and must clear its parents' conflicting-children entries before the record goes, so a stop between
-// the two leaves no parent naming a deleted child.
+// countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.
+type countingLaneSource struct{ taken uint64 }
+
+func (s *countingLaneSource) Next(context.Context) (uint64, error) {
+	s.taken++
+
+	return lane.Pack(3, s.taken), nil
+}
+
+// newUtxosetStore is a utxoset store on its own database at mode, and that database's address. At
+// lanes it opens at shadow, which turns lane positions on in the store, installs the lane schema as
+// prepare-lane-schema does, and reopens with tSettings, which the store keeps.
+func newUtxosetStore(t *testing.T, ctx context.Context, tSettings *settings.Settings, mode settings.LaneMigration) (utxo.Store, string) {
+	t.Helper()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	// One create or read at a time would otherwise wait out the batch window each time.
+	tSettings.UtxoStore.StoreBatcherSize = 1
+	tSettings.UtxoStore.GetBatcherSize = 1
+	tSettings.UtxoStore.LaneMigration = mode
+
+	if mode == settings.LaneMigrationLanes {
+		shadow := *tSettings
+		shadow.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		s, err := utxoset.New(ctx, logger(), &shadow, u)
+		require.NoError(t, err)
+		require.NoError(t, s.PrepareLaneSchema(ctx))
+		require.NoError(t, s.Close(ctx))
+	}
+
+	s, err := utxoset.New(ctx, logger(), tSettings, u)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	if mode == settings.LaneMigrationLanes {
+		// Strict lane input refuses a spend of a parent without a lane position.
+		s.SetLanePositionSource(&countingLaneSource{})
+		requireLanePositions(t, ctx, s)
+	}
+
+	return s, dsn
+}
+
+// requireLanePositions creates and deletes one transaction to require that s records a lane position.
+// The unmined iterator reads it only from a store opened at shadow or later.
+func requireLanePositions(t *testing.T, ctx context.Context, s *utxoset.Store) {
+	t.Helper()
+
+	probe := makeRegularTx(t, 0xEE)
+	_, _, err := s.SpendAndCreate(ctx, probe, 1, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	it, err := s.GetUnminedTxIterator()
+	require.NoError(t, err)
+
+	batch, err := it.Next(ctx)
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+	require.True(t, lane.Valid(batch[0].LanePosition), "the store records no lane position")
+	require.NoError(t, it.Close())
+	require.NoError(t, s.Delete(ctx, probe.TxIDChainHash()))
+}
+
+type rewindBackend struct {
+	name string
+	// atomic is whether the store deletes a transaction and restores its parents in one transaction.
+	atomic bool
+	// open returns the store, its settings and, for utxoset, its database's address.
+	open func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string)
+}
+
+// rewindBackends are the UTXO stores the deleting code of the rewind is tested on.
+var rewindBackends = []rewindBackend{
+	{name: "sqlite", open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string) {
+		_, s, _, tSettings := newTestStores(t, ctx)
+
+		return s, tSettings, ""
+	}},
+	{name: "utxoset", atomic: true, open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string) {
+		tSettings := test.CreateBaseTestSettings(t)
+		s, dsn := newUtxosetStore(t, ctx, tSettings, settings.LaneMigrationOff)
+
+		return s, tSettings, dsn
+	}},
+	{name: "utxoset at lanes", atomic: true, open: func(t *testing.T, ctx context.Context) (utxo.Store, *settings.Settings, string) {
+		tSettings := test.CreateBaseTestSettings(t)
+		s, dsn := newUtxosetStore(t, ctx, tSettings, settings.LaneMigrationLanes)
+
+		return s, tSettings, dsn
+	}},
+}
+
+// Deleting a transaction must free every parent output it spent and must clear its parents'
+// conflicting-children entries with the delete, so no stop leaves a parent naming a deleted child. A
+// parent already gone is tolerated, but not by a store that deletes and restores in one transaction.
 func TestDeleteTxWithParents_ClearsEveryParentBeforeTheDelete(t *testing.T) {
-	for _, tc := range []struct {
+	cases := []struct {
 		name          string
 		conflicting   bool
 		parentTwoGone bool
 		removeFails   bool
 		hashMismatch  bool
 	}{
+		{name: "a plain child"},
 		{name: "one parent already gone", parentTwoGone: true},
 		{name: "conflicting, collector never flushed", conflicting: true},
 		{name: "conflicting, the removal fails", conflicting: true, removeFails: true},
 		{name: "a parent's UTXO hash does not match", hashMismatch: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			_, utxoStore, _, tSettings := newTestStores(t, ctx)
+	}
 
-			parents := []*bt.Tx{makeRegularTx(t, 0x41), makeRegularTx(t, 0x42)}
-			for _, p := range parents {
-				_, _, err := utxoStore.SpendAndCreate(ctx, p, 1, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 1}))
+	for _, backend := range rewindBackends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				utxoStore, tSettings, _ := backend.open(t, ctx)
+
+				parents := []*bt.Tx{makeRegularTx(t, 0x41), makeRegularTx(t, 0x42)}
+				for _, p := range parents {
+					_, _, err := utxoStore.SpendAndCreate(ctx, p, 1, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 1}))
+					require.NoError(t, err)
+				}
+
+				child := bt.NewTx()
+				for _, p := range parents {
+					require.NoError(t, child.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+				}
+
+				for _, in := range child.Inputs {
+					in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+				}
+
+				child.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: parents[0].Outputs[0].LockingScript})
+
+				_, _, err := utxoStore.SpendAndCreate(ctx, child, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}), utxo.WithConflicting(tc.conflicting))
 				require.NoError(t, err)
-			}
 
-			child := bt.NewTx()
-			for _, p := range parents {
-				require.NoError(t, child.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
-			}
+				if tc.parentTwoGone {
+					require.NoError(t, utxoStore.Delete(ctx, parents[1].TxIDChainHash()))
+				}
 
-			for _, in := range child.Inputs {
-				in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
-			}
+				if tc.conflicting {
+					data, getErr := utxoStore.Get(ctx, parents[0].TxIDChainHash(), utxofields.ConflictingChildren)
+					require.NoError(t, getErr)
+					require.Contains(t, data.ConflictingChildren, *child.TxIDChainHash(), "setup: the parent names the conflicting child")
+				}
 
-			child.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: parents[0].Outputs[0].LockingScript})
+				recorder := &callOrder{Store: utxoStore}
+				if tc.removeFails {
+					recorder.removeErr = errors.NewStorageError("removal refused")
+				}
 
-			_, _, err := utxoStore.SpendAndCreate(ctx, child, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}), utxo.WithConflicting(tc.conflicting))
-			require.NoError(t, err)
+				if tc.hashMismatch {
+					recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
+				}
 
-			if tc.parentTwoGone {
-				require.NoError(t, utxoStore.Delete(ctx, parents[1].TxIDChainHash()))
-			}
+				if tc.conflicting {
+					// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
+					recorder.beforeDelete = func() {
+						for _, p := range parents {
+							data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
+							require.NoError(t, getErr)
+							require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+						}
+					}
+				}
+				var recorded utxo.Store = recorder
 
-			if tc.conflicting {
-				data, getErr := utxoStore.Get(ctx, parents[0].TxIDChainHash(), utxofields.ConflictingChildren)
-				require.NoError(t, getErr)
-				require.Contains(t, data.ConflictingChildren, *child.TxIDChainHash(), "setup: the parent names the conflicting child")
-			}
+				atomic := backend.atomic
+				if atomic {
+					recorded = &atomicCallOrder{callOrder: recorder}
+				}
 
-			recorder := &callOrder{Store: utxoStore}
-			if tc.removeFails {
-				recorder.removeErr = errors.NewStorageError("removal refused")
-			}
+				e := &env{logger: logger(), settings: tSettings, utxoStore: recorded, stats: &Stats{}}
+				pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
 
-			if tc.hashMismatch {
-				recorder.unspendErr = errors.NewUtxoHashMismatchError("parent record damaged")
-			}
+				deleted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector(), false)
 
-			if tc.conflicting {
-				// Read while the child still exists: the sql store's read hides an entry naming a deleted child.
-				recorder.beforeDelete = func() {
+				if atomic && tc.parentTwoGone {
+					var shortfall *utxo.SpendRestoreShortfallError
+
+					require.True(t, errors.As(err, &shortfall), "%v", err)
+					require.NotErrorIs(t, err, errors.ErrTxNotFound)
+					require.NotErrorIs(t, err, errors.ErrNotFound)
+
+					_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+					require.NoError(t, err, "the child stays for an operator to look at")
+
+					return
+				}
+
+				if tc.hashMismatch {
+					require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
+
+					if atomic {
+						require.Equal(t, []string{"DeleteWithParentRefs"}, recorder.calls)
+					} else {
+						require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
+					}
+
+					_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+					require.NoError(t, err, "the child stays for an operator to look at")
+
+					return
+				}
+
+				if tc.removeFails {
+					require.ErrorIs(t, err, errors.ErrStorageError)
+
+					if atomic {
+						require.Equal(t, []string{"DeleteWithParentRefs"}, recorder.calls)
+					} else {
+						require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
+					}
+
+					_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+					require.NoError(t, err, "the child stays for a re-run")
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, 1, deleted)
+
+				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
+				require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must be deleted")
+
+				for i, parent := range parents {
+					if i == 1 && tc.parentTwoGone {
+						continue
+					}
+
+					utxoHash, hashErr := util.UTXOHashFromInput(child.Inputs[i])
+					require.NoError(t, hashErr)
+
+					res, spendErr := utxoStore.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+					require.NoError(t, spendErr)
+					require.Equal(t, int(utxo.Status_OK), res.Status, "the surviving parent's output must be free")
+				}
+
+				switch {
+				case atomic:
+					require.Equal(t, []string{"DeleteWithParentRefs"}, recorder.calls, "one call deletes, restores and removes")
+				case tc.conflicting:
+					require.Equal(t, []string{"RemoveFromConflictingChildren", "Delete"}, recorder.calls, "the parents' entries must go before the record, with no flush")
+				default:
+					require.Equal(t, []string{"Delete"}, recorder.calls)
+				}
+
+				if tc.conflicting {
+					require.Equal(t, 2, e.stats.ParentConflictsCleaned)
+
 					for _, p := range parents {
 						data, getErr := utxoStore.Get(ctx, p.TxIDChainHash(), utxofields.ConflictingChildren)
 						require.NoError(t, getErr)
-						require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash(), "a parent still names the child when it is deleted")
+						require.NotContains(t, data.ConflictingChildren, *child.TxIDChainHash())
 					}
 				}
-			}
-			e := &env{logger: logger(), settings: tSettings, utxoStore: recorder, stats: &Stats{}}
-			pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
-
-			acted, err := e.deleteTxWithParents(ctx, child.TxIDChainHash(), pf, newRemovalCollector())
-
-			if tc.hashMismatch {
-				require.ErrorIs(t, err, errors.ErrUtxoHashMismatch)
-				require.Empty(t, recorder.calls, "a hash mismatch must stop the delete")
-
-				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-				require.NoError(t, err, "the child stays for an operator to look at")
-
-				return
-			}
-
-			if tc.removeFails {
-				require.ErrorIs(t, err, errors.ErrStorageError)
-				require.Equal(t, []string{"RemoveFromConflictingChildren"}, recorder.calls, "a failed removal must stop the delete")
-
-				_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-				require.NoError(t, err, "the child stays for a re-run")
-
-				return
-			}
-
-			require.NoError(t, err)
-			require.True(t, acted)
-
-			_, err = utxoStore.Get(ctx, child.TxIDChainHash())
-			require.ErrorIs(t, err, errors.ErrTxNotFound, "the child must be deleted")
-
-			if tc.parentTwoGone {
-				utxoHash, hashErr := util.UTXOHashFromInput(child.Inputs[0])
-				require.NoError(t, hashErr)
-
-				res, spendErr := utxoStore.GetSpend(ctx, &utxo.Spend{TxID: parents[0].TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
-				require.NoError(t, spendErr)
-				require.Equal(t, int(utxo.Status_OK), res.Status, "the surviving parent's output must be free")
-			}
-
-			if tc.conflicting {
-				require.Equal(t, []string{"RemoveFromConflictingChildren", "Delete"}, recorder.calls, "the parents' entries must go before the record, with no flush")
-				require.Equal(t, 2, e.stats.ParentConflictsCleaned)
-			} else {
-				require.Equal(t, []string{"Delete"}, recorder.calls)
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -2327,6 +2488,9 @@ type callOrder struct {
 	removeErr    error
 	unspendErr   error
 }
+
+// Unwrap lets utxo.As see what the wrapped store can do, as it does through the node's wrappers.
+func (c *callOrder) Unwrap() utxo.Store { return c.Store }
 
 func (c *callOrder) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
 	if c.unspendErr != nil {
@@ -2346,6 +2510,29 @@ func (c *callOrder) Delete(ctx context.Context, hash *chainhash.Hash) error {
 	return c.Store.Delete(ctx, hash)
 }
 
+// atomicCallOrder is callOrder over a store that deletes and restores in one call: it records and
+// faults that call with the same settings.
+type atomicCallOrder struct{ *callOrder }
+
+func (c *atomicCallOrder) DeleteWithParentRefs(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, removals []utxo.ConflictingChildRemoval) error {
+	c.calls = append(c.calls, "DeleteWithParentRefs")
+
+	if c.unspendErr != nil {
+		return c.unspendErr
+	}
+
+	if c.removeErr != nil && len(removals) > 0 {
+		return c.removeErr
+	}
+
+	deleter, ok := utxo.As[utxo.ParentRefsDeleter](c.Store)
+	if !ok {
+		return errors.NewProcessingError("store cannot delete with parent refs")
+	}
+
+	return deleter.DeleteWithParentRefs(ctx, hash, spends, removals)
+}
+
 func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
 	c.calls = append(c.calls, "RemoveFromConflictingChildren")
 
@@ -2354,4 +2541,1724 @@ func (c *callOrder) RemoveFromConflictingChildren(ctx context.Context, removals 
 	}
 
 	return c.Store.RemoveFromConflictingChildren(ctx, removals)
+}
+
+// The lane reader rewindblockchain builds reads the SQL store itself, not a blockchain client.
+var _ lanereader.Source = (*blockchainsql.SQL)(nil)
+
+// At lanes no mined write runs, so a rewind keeps a transaction only if the lane rows of a chain it
+// keeps list its position, the target's or a surviving valid fork's, and unspends the rest.
+func TestRewind_AtLanesJudgesByTheLaneRows(t *testing.T) {
+	for _, backend := range []struct {
+		name string
+		open func(t *testing.T, tSettings *settings.Settings) utxo.Store
+	}{
+		{"utxoset", func(t *testing.T, tSettings *settings.Settings) utxo.Store {
+			s, _ := newUtxosetStore(t, t.Context(), tSettings, settings.LaneMigrationLanes)
+
+			return s
+		}},
+		{"aerospike", openLanesAerospikeStore},
+	} {
+		for _, tc := range []string{"uncut", "cut after the first block", "refused", "no lane rows at the target", "no lane rows at a fork tip", "99 blocks below the highest block is accepted", "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "the lane depth is accepted", "past the lane depth is refused", "a block above the tip counts towards the depth", "a fork that joins below the window", "a two-block fork inside the window", "a kept block holds a spender of a rewound transaction", "a second rewind cannot reach below what the pruner worked at", "a target below the newest floor anchor is refused", "a floor less than the lane depth below the tip does not refuse", "an unreadable lane floor stops the rewind", "a record from before the switch loses its deleted block ID"} {
+			t.Run(backend.name+" "+tc, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+				t.Cleanup(cancel)
+
+				shape := map[string]lanesRewindShape{
+					"no lane rows at the target": {noRows: 2},
+					"no lane rows at a fork tip": {noRows: 6},
+					// Tips at heights 101, 102 and 103: 99, 100 and 101 blocks above height 2.
+					"99 blocks below the highest block is accepted":              {emptyBlocks: 97},
+					"deeper than 99 blocks is refused":                           {emptyBlocks: 98},
+					"deeper than 100 blocks gets the lanes refusal":              {emptyBlocks: 99},
+					"a block above the tip counts towards the depth":             {invalidAbove: true},
+					"a fork that joins below the window":                         {noRows: 9, deepFork: true, shortTip: true},
+					"a two-block fork inside the window":                         {deepFork: true},
+					"a kept block holds a spender of a rewound transaction":      {keptSpender: true},
+					"a record from before the switch loses its deleted block ID": {beforeSwitch: true},
+				}[tc]
+
+				if shape.keptSpender && backend.name == "aerospike" {
+					t.Skip("aerospike has no ParentRefsDeleter, so the rewind does not walk spenders")
+				}
+
+				f := newLanesRewindFixture(t, ctx, backend.open, shape)
+
+				// The retention, and so the lane depth, the rewind runs with where the store's 10 would
+				// not do. At 288 the lane depth is above 99.
+				if retention, ok := map[string]uint32{
+					"99 blocks below the highest block is accepted":                  288,
+					"deeper than 99 blocks is refused":                               288,
+					"deeper than 100 blocks gets the lanes refusal":                  288,
+					"the lane depth is accepted":                                     2,
+					"past the lane depth is refused":                                 1,
+					"a block above the tip counts towards the depth":                 2,
+					"a fork that joins below the window":                             1,
+					"a second rewind cannot reach below what the pruner worked at":   1,
+					"a floor less than the lane depth below the tip does not refuse": 288,
+				}[tc]; ok {
+					f.settings.GlobalBlockHeightRetention = retention
+					require.Equal(t, retention, f.settings.LaneDepth())
+				}
+
+				// Every record is present and spends its output, as before the rewind.
+				untouched := map[string]string{
+					"A": "present, spends its output", "B": "present, spends its output",
+					"C": "present, spends its output", "D": "present, spends its output",
+					"E": "present, spends its output", "F": "present, spends its output",
+					"G": "present, spends its output",
+				}
+
+				requireNothingChanged := func(tipHeight uint32) {
+					require.Equal(t, uint32(10), f.store.GetBlockHeight(), "phase 0 did not run")
+					require.Equal(t, untouched, f.state(t, ctx))
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, tipHeight, tip.Height)
+				}
+
+				switch tc {
+				case "uncut":
+					coinbases := append(append([]*chainhash.Hash{}, f.keptCoinbases...), f.rewoundCoinbases...)
+
+					stats, err := f.rewind(t, ctx, f.chain, handsOutCoinbases{Store: f.store, coinbases: coinbases})
+					require.NoError(t, err)
+					require.Equal(t, 4, stats.UnminedPurged, "phase 1 purges B, C, E and G and leaves the coinbases to phase 2")
+
+				case "cut after the first block":
+					stats, err := f.rewind(t, ctx, &cutAfterFirstDelete{SQL: f.chain}, f.store)
+					require.ErrorContains(t, err, "cut after the first delete")
+					require.Equal(t, 1, stats.BlocksDeleted)
+
+					// An operator's rerun is a new process, which opens the blockchain store again.
+					require.NoError(t, f.chain.Close(ctx))
+					f.openChain(t)
+
+					_, err = f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "refused":
+					// D survives, so only B, which does not, is refused for its missing inputs.
+					_, err := f.rewind(t, ctx, f.chain, inputsNotRecorded{
+						Store:  inputsNotRecorded{Store: f.store, target: *f.txs["B"].TxIDChainHash()},
+						target: *f.txs["D"].TxIDChainHash(),
+					})
+					require.ErrorContains(t, err, "no recorded inputs")
+					require.ErrorContains(t, err, f.txs["B"].TxID())
+					require.NotContains(t, err.Error(), f.txs["D"].TxID())
+
+					// A record the index cannot judge stops the rewind rather than being deleted.
+					_, err = f.rewind(t, ctx, f.chain, noLanePosition{Store: f.store, target: *f.txs["B"].TxIDChainHash()})
+					require.ErrorContains(t, err, "no_position")
+					require.ErrorContains(t, err, f.txs["B"].TxID())
+
+					require.Equal(t, untouched, f.state(t, ctx))
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(4), tip.Height)
+
+					return
+
+				case "no lane rows at the target", "no lane rows at a fork tip":
+					// No checkpoint, so only the lane index's own check can stop the run in preflight.
+					f.settings.ChainCfgParams.Checkpoints = nil
+
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.ErrorContains(t, err, "nothing was changed")
+					require.ErrorContains(t, err, lanereader.KindNoRows)
+
+					refusedAt := "at the target block"
+					if tc == "no lane rows at a fork tip" {
+						refusedAt = "at the fork block " + f.forkTip.String()
+					}
+
+					require.ErrorContains(t, err, refusedAt)
+					requireNothingChanged(4)
+
+					return
+
+				case "a second rewind cannot reach below what the pruner worked at":
+					// The pruner's floors are anchored at height 3, the lane depth below the tip of 4.
+					f.storeFloor(t, ctx, lane.CoinbaseLane, 3)
+					f.storeFloor(t, ctx, 1, 3)
+
+					// A target at the anchor is allowed.
+					f.target = 3
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+					// The pruner has deleted E, fully spent, which block 3 holds.
+					require.NoError(t, f.store.Delete(ctx, f.txs["E"].TxIDChainHash()))
+					before, height := f.state(t, ctx), f.store.GetBlockHeight()
+
+					f.target = 2
+					for _, dryRun := range []bool{true, false} {
+						for _, forceDeep := range []bool{false, true} {
+							f.dryRun, f.forceDeep = dryRun, forceDeep
+
+							_, err = f.rewind(t, ctx, f.chain, f.store)
+							require.ErrorContains(t, err, "target 2 is below the newest lane floor anchor 3 at utxostore_laneMigration lanes",
+								"dry run %t, force deep %t", dryRun, forceDeep)
+							require.ErrorContains(t, err, "nothing was changed")
+						}
+					}
+
+					require.Equal(t, before, f.state(t, ctx))
+					require.Equal(t, height, f.store.GetBlockHeight())
+
+					_, tip, err := f.chain.GetBestBlockHeader(ctx)
+					require.NoError(t, err)
+					require.Equal(t, uint32(3), tip.Height)
+
+					return
+
+				case "an unreadable lane floor stops the rewind":
+					_, err := f.rewind(t, ctx, unreadableFloors{f.chain}, f.store)
+					require.ErrorIs(t, err, errors.ErrStorageError)
+					require.ErrorContains(t, err, "could not read the newest lane floors; nothing was changed")
+					requireNothingChanged(4)
+
+					return
+
+				case "deeper than 99 blocks is refused", "deeper than 100 blocks gets the lanes refusal", "past the lane depth is refused", "a block above the tip counts towards the depth", "a target below the newest floor anchor is refused":
+					want := map[string]struct {
+						refusal string
+						tip     uint32
+					}{
+						"deeper than 99 blocks is refused":               {"rewind depth 100 (highest stored block 102, target 2) exceeds the limit of 99 blocks", 102},
+						"deeper than 100 blocks gets the lanes refusal":  {"rewind depth 101 (highest stored block 103, target 2) exceeds the limit of 99 blocks", 103},
+						"past the lane depth is refused":                 {"rewind depth 2 (highest stored block 4, target 2) exceeds the limit of 1 blocks", 4},
+						"a block above the tip counts towards the depth": {"rewind depth 3 (highest stored block 5, target 2) exceeds the limit of 2 blocks", 4},
+						// Within the depth limit: only the floor anchored at height 3 refuses it.
+						"a target below the newest floor anchor is refused": {"target 2 is below the newest lane floor anchor 3 at utxostore_laneMigration lanes", 4},
+					}[tc]
+
+					if tc == "a target below the newest floor anchor is refused" {
+						f.storeFloor(t, ctx, lane.CoinbaseLane, 1)
+						f.storeFloor(t, ctx, 1, 3)
+					}
+
+					// No --force-deep lifts it, and a dry run is refused too.
+					for _, dryRun := range []bool{true, false} {
+						for _, forceDeep := range []bool{false, true} {
+							f.dryRun, f.forceDeep = dryRun, forceDeep
+
+							_, err := f.rewind(t, ctx, f.chain, f.store)
+							require.ErrorContains(t, err, want.refusal, "dry run %t, force deep %t", dryRun, forceDeep)
+							require.ErrorContains(t, err, "nothing was changed; --force-deep does not apply at lanes")
+						}
+					}
+
+					requireNothingChanged(want.tip)
+
+					return
+
+				case "99 blocks below the highest block is accepted", "the lane depth is accepted", "a record from before the switch loses its deleted block ID":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a floor less than the lane depth below the tip does not refuse":
+					// As a floor writer that anchored closer to the tip than the lane depth leaves it: the
+					// anchor plus the lane depth is above every stored block. A target at the anchor is allowed.
+					f.storeFloor(t, ctx, lane.CoinbaseLane, 1)
+					f.storeFloor(t, ctx, 1, 2)
+
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a fork that joins below the window":
+					// At lane depth 1 the window is height 2 alone, and the fork's first block, at
+					// height 1, is outside it. The tip is at height 3, as deep as lane depth 1 rewinds.
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a two-block fork inside the window":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+					require.NoError(t, err)
+
+				case "a kept block holds a spender of a rewound transaction":
+					_, err := f.rewind(t, ctx, f.chain, f.store)
+
+					for _, name := range []string{"S", "B"} {
+						_, getErr := f.store.Get(ctx, f.txs[name].TxIDChainHash())
+						require.NoError(t, getErr, "%s must still be stored", name)
+					}
+
+					require.ErrorContains(t, err, "is in a block the rewind keeps")
+
+					return
+				}
+
+				want := map[string]string{
+					"A": "present, spends its output", // mined at the target
+					"B": "gone, output unspent",       // mined only above the target
+					"C": "gone, output unspent",       // never mined
+					"D": "present, spends its output", // mined at the target and in a fork block above it
+					"E": "gone, output unspent",       // mined only above the target
+					"F": "present, spends its output", // mined only in a fork block at the target
+					"G": "gone, output unspent",       // mined only in an invalid fork block at the target
+				}
+				switch tc {
+				case "a fork that joins below the window":
+					want["H"] = "gone, output unspent" // only in the fork that leaves the window
+				case "a two-block fork inside the window":
+					want["H"] = "present, spends its output" // mined only in the fork's second block
+				}
+
+				require.Equal(t, want, f.state(t, ctx))
+
+				if shape.beforeSwitch {
+					data, err := f.store.Get(ctx, f.txs["D"].TxIDChainHash(), utxofields.BlockIDs)
+					require.NoError(t, err)
+					require.Equal(t, []uint32{f.keptBlockID}, data.BlockIDs, "D names no deleted block")
+				}
+
+				for _, coinbase := range f.keptCoinbases {
+					_, err := f.store.Get(ctx, coinbase)
+					require.NoError(t, err)
+				}
+
+				for _, coinbase := range f.rewoundCoinbases {
+					_, err := f.store.Get(ctx, coinbase)
+					require.ErrorIs(t, err, errors.ErrTxNotFound)
+				}
+
+				_, tip, err := f.chain.GetBestBlockHeader(ctx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(2), tip.Height)
+			})
+		}
+	}
+}
+
+// Pins that the lane index is built at the target: built at the tip, it cannot judge the fork block
+// at height 2, which the rewind keeps, and the rewind is refused.
+func TestRewind_AtLanesReadsAForkFarBelowTheTip(t *testing.T) {
+	backend := rewindBackends[2]
+	require.Equal(t, "utxoset at lanes", backend.name)
+
+	c := newRewindChain(t, t.Context(), backend)
+	c.settings.GlobalBlockHeightRetention = 288
+	require.Equal(t, uint32(288), c.settings.LaneDepth())
+
+	list := func(blockID uint32, position uint64) {
+		laneNumber, inLane := lane.Unpack(position)
+		rows, err := lane.BuildMapRows(laneNumber, roaring64.BitmapOf(inLane))
+		require.NoError(t, err)
+		require.NoError(t, c.bc.InsertLaneMapRows(c.ctx, blockID, rows))
+	}
+
+	root, err := c.utxoStore.Get(c.ctx, c.root.TxIDChainHash(), utxofields.LanePosition)
+	require.NoError(t, err)
+	list(c.id1, root.LanePosition)
+
+	forkTx := spender(t, 1, outpoint{c.root, 0})
+	c.create(forkTx, 2, utxo.WithLanePosition(lane.Pack(1, 5)))
+	_, forkID := c.block(c.block1, forkTx)
+	list(forkID, lane.Pack(1, 5))
+
+	// The tip is at height 299, so the target is 99 below it and the fork block, at height 2, 297.
+	tip, anchorID := c.block1, c.id1
+	for height := 2; height <= 299; height++ {
+		var id uint32
+
+		tip, id = c.block(tip)
+		if height == 11 {
+			anchorID = id
+		}
+	}
+
+	// Floors above every row's position, so a walk from the tip stops at them and not at an older row.
+	lateRows, err := c.bc.LaneLateRows(c.ctx)
+	require.NoError(t, err)
+
+	rootLane, _ := lane.Unpack(root.LanePosition)
+	require.NoError(t, c.bc.InsertLaneFloors(c.ctx, anchorID, lateRows, []lane.Floor{
+		{Lane: lane.CoinbaseLane, Position: 10_000}, {Lane: 1, Position: 10_000}, {Lane: rootLane, Position: 10_000},
+	}))
+
+	c.target = 200
+	stats, err := c.rewind(c.utxoStore)
+	require.NoError(t, err)
+	require.Equal(t, 99, stats.BlocksDeleted)
+
+	data, err := c.utxoStore.Get(c.ctx, c.root.TxIDChainHash(), utxofields.Utxos)
+	require.NoError(t, err)
+	require.NotNil(t, data.SpendingDatas[0])
+	require.Equal(t, forkTx.TxIDChainHash(), data.SpendingDatas[0].TxID)
+	c.requireStored(forkTx)
+}
+
+// outpoint names one output a test transaction spends.
+type outpoint struct {
+	tx   *bt.Tx
+	vout uint32
+}
+
+// spender builds a transaction that spends from and has nOut outputs.
+func spender(t *testing.T, nOut int, from ...outpoint) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	for _, o := range from {
+		require.NoError(t, tx.From(o.tx.TxIDChainHash().String(), o.vout, o.tx.Outputs[o.vout].LockingScript.String(), o.tx.Outputs[o.vout].Satoshis))
+	}
+
+	for _, in := range tx.Inputs {
+		in.UnlockingScript = bscript.NewFromBytes([]byte{0x51})
+	}
+
+	for range nOut {
+		tx.AddOutput(&bt.Output{Satoshis: 1000, LockingScript: from[0].tx.Outputs[from[0].vout].LockingScript})
+	}
+
+	return tx
+}
+
+// rewindChain is a chain and a UTXO store for runs of Rewind. Block 1 holds root, a mined
+// transaction with two unspent outputs, and a run rewinds to target.
+type rewindChain struct {
+	t         *testing.T
+	ctx       context.Context
+	bc        blockchain_store.Store
+	utxoStore utxo.Store
+	subtrees  *memory.Memory
+	settings  *settings.Settings
+	blocks    int
+	dsn       string
+	// target is the height a run rewinds to.
+	target uint32
+
+	block1 *model.Block
+	id1    uint32
+	root   *bt.Tx
+}
+
+func newRewindChain(t *testing.T, ctx context.Context, backend rewindBackend) *rewindChain {
+	t.Helper()
+
+	utxoStore, tSettings, dsn := backend.open(t, ctx)
+
+	bcURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+	bc, err := blockchainsql.New(logger(), bcURL, tSettings)
+	require.NoError(t, err)
+	require.NoError(t, bc.SetFSMState(ctx, "IDLE"))
+
+	c := &rewindChain{t: t, ctx: ctx, bc: bc, utxoStore: utxoStore, subtrees: memory.New(), settings: tSettings, dsn: dsn, target: 1, root: makeRegularTx(t, 0x51)}
+	c.block1, c.id1 = c.block(nil)
+	c.create(c.root, 1, utxo.WithCreateOnly(), c.minedIn(c.id1, 1))
+
+	return c
+}
+
+// block stores a block on parent, or on genesis when parent is nil, listing txs.
+func (c *rewindChain) block(parent *model.Block, txs ...*bt.Tx) (*model.Block, uint32) {
+	c.t.Helper()
+	c.blocks++
+
+	nodes := make([]subtreeNode, len(txs))
+	for i, tx := range txs {
+		nodes[i] = subtreeNode{hash: *tx.TxIDChainHash(), fee: 1, size: uint64(tx.Size())} //nolint:gosec // size is non-negative
+	}
+
+	coinbase := makeCoinbaseTx(c.t, byte(c.blocks), byte(c.blocks>>8))
+	root := coinbase.TxIDChainHash()
+
+	var subtrees []*chainhash.Hash
+
+	// A block of the coinbase alone has no subtree.
+	if len(txs) > 0 {
+		root = makeSubtreeAndStore(c.t, c.ctx, blobStoreSet{store: c.subtrees}, nodes)
+		subtrees = []*chainhash.Hash{root}
+	}
+
+	previous := c.settings.ChainCfgParams.GenesisHash
+
+	if parent != nil {
+		previous = parent.Hash()
+	}
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(c.t, err)
+
+	block := &model.Block{
+		Header:           &model.BlockHeader{Version: 1, Timestamp: 1700000000 + uint32(c.blocks), Nonce: uint32(c.blocks), HashPrevBlock: previous, HashMerkleRoot: root, Bits: *bits}, //nolint:gosec // a small count
+		CoinbaseTx:       coinbase,
+		TransactionCount: uint64(len(txs)) + 1,
+		Subtrees:         subtrees,
+	}
+
+	id, _, err := c.bc.StoreBlock(c.ctx, block, "peer", blockchainoptions.WithMinedSet(true))
+	require.NoError(c.t, err)
+
+	return block, uint32(id) //nolint:gosec // test block id
+}
+
+func (c *rewindChain) minedIn(blockID, height uint32) utxo.CreateOption {
+	return utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: height})
+}
+
+// create stores tx, spending its inputs unless an option says otherwise.
+func (c *rewindChain) create(tx *bt.Tx, height uint32, opts ...utxo.CreateOption) {
+	c.t.Helper()
+
+	_, _, err := c.utxoStore.SpendAndCreate(c.ctx, tx, height, opts...)
+	require.NoError(c.t, err)
+}
+
+// expireSpends drops the undo rows of every spend made so far by a transaction no longer recently
+// mined or waiting, as the pruner does in time.
+func (c *rewindChain) expireSpends() {
+	c.t.Helper()
+
+	store, ok := utxo.As[*utxoset.Store](c.utxoStore)
+	require.True(c.t, ok)
+	require.NoError(c.t, store.SetBlockHeight(2_000))
+
+	_, err := store.DropSpendJournalPartitionsBelow(c.ctx, 1_000)
+	require.NoError(c.t, err)
+}
+
+// pruneBodies runs the pruner at a height where the bodies of transactions stored so far are past
+// their retention, which keeps only those of transactions marked as waiting.
+func (c *rewindChain) pruneBodies() {
+	c.t.Helper()
+
+	store, ok := utxo.As[*utxoset.Store](c.utxoStore)
+	require.True(c.t, ok)
+	require.NoError(c.t, store.SetBlockHeight(4_000))
+
+	service, err := store.GetPrunerService()
+	require.NoError(c.t, err)
+
+	_, err = service.Prune(c.ctx, 4_000, "")
+	require.NoError(c.t, err)
+}
+
+// rewind runs Rewind down to target over store.
+func (c *rewindChain) rewind(store utxo.Store) (*Stats, error) {
+	return Rewind(c.ctx, logger(), c.settings, Options{
+		TargetHeight: int64(c.target),
+		AssumeYes:    true,
+		Stores:       &Stores{Blockchain: c.bc, UTXO: store, Subtree: c.subtrees},
+	})
+}
+
+func (c *rewindChain) requireGone(txs ...*bt.Tx) {
+	c.t.Helper()
+
+	for _, tx := range txs {
+		_, err := c.utxoStore.Get(c.ctx, tx.TxIDChainHash())
+		require.ErrorIs(c.t, err, errors.ErrTxNotFound, "%s must be deleted", tx.TxIDChainHash())
+	}
+}
+
+func (c *rewindChain) requireStored(txs ...*bt.Tx) {
+	c.t.Helper()
+
+	for _, tx := range txs {
+		_, err := c.utxoStore.Get(c.ctx, tx.TxIDChainHash())
+		require.NoError(c.t, err, "%s must still be stored", tx.TxIDChainHash())
+	}
+}
+
+// requireRootFree requires that nothing is recorded as spending root and that its first output can be
+// spent.
+func (c *rewindChain) requireRootFree() {
+	c.t.Helper()
+
+	data, err := c.utxoStore.Get(c.ctx, c.root.TxIDChainHash(), utxofields.Utxos)
+	require.NoError(c.t, err)
+
+	for _, spending := range data.SpendingDatas {
+		require.Nil(c.t, spending, "a spend of root was left behind")
+	}
+
+	c.create(spender(c.t, 3, outpoint{c.root, 0}), c.target+1)
+}
+
+// requireNoUndoRows requires that the undo journal is empty, on a store that keeps one.
+func (c *rewindChain) requireNoUndoRows() {
+	c.t.Helper()
+
+	if c.dsn == "" {
+		return
+	}
+
+	conn, err := pgx.Connect(c.ctx, c.dsn)
+	require.NoError(c.t, err)
+
+	defer func() { require.NoError(c.t, conn.Close(c.ctx)) }()
+
+	var rows int
+
+	require.NoError(c.t, conn.QueryRow(c.ctx, "SELECT count(*) FROM spend_journal").Scan(&rows))
+	require.Zero(c.t, rows, "undo rows were left behind")
+}
+
+// offeringStore offers phase 1 the listed transactions, in that order, in place of the store's own
+// iterators, whose order is not defined.
+type offeringStore struct {
+	utxo.Store
+	unmined, conflicting []*bt.Tx
+	markNamesUnknown     bool
+	markErr              error
+}
+
+func (s *offeringStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *offeringStore) MarkTransactionsOnLongestChain(ctx context.Context, hashes []chainhash.Hash, onLongestChain bool) error {
+	if s.markErr != nil {
+		return s.markErr
+	}
+
+	if s.markNamesUnknown {
+		hashes = append(hashes, chainhash.Hash{0x01})
+	}
+
+	return s.Store.MarkTransactionsOnLongestChain(ctx, hashes, onLongestChain)
+}
+
+func (s *offeringStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	return &offered{txs: s.unmined}, nil
+}
+
+func (s *offeringStore) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
+	return &offered{txs: s.conflicting}, nil
+}
+
+// offered is a UnminedTxIterator over one batch of transactions.
+type offered struct{ txs []*bt.Tx }
+
+func (o *offered) Next(context.Context) ([]*utxo.UnminedTransaction, error) {
+	batch := make([]*utxo.UnminedTransaction, 0, len(o.txs))
+	for _, tx := range o.txs {
+		batch = append(batch, &utxo.UnminedTransaction{Node: &gosubtree.Node{Hash: *tx.TxIDChainHash()}})
+	}
+
+	o.txs = nil
+
+	return batch, nil
+}
+
+func (o *offered) Err() error   { return nil }
+func (o *offered) Close() error { return nil }
+
+// deleteFaults fails the delete of the transactions fault names an error for.
+type deleteFaults struct {
+	utxo.Store
+	fault func(hash chainhash.Hash) error
+}
+
+func (s *deleteFaults) Unwrap() utxo.Store { return s.Store }
+
+func (s *deleteFaults) Delete(ctx context.Context, hash *chainhash.Hash) error {
+	if err := s.fault(*hash); err != nil {
+		return err
+	}
+
+	return s.Store.Delete(ctx, hash)
+}
+
+// atomicDeleteFaults is deleteFaults over a store that deletes and restores in one call.
+type atomicDeleteFaults struct{ *deleteFaults }
+
+func (s atomicDeleteFaults) DeleteWithParentRefs(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, removals []utxo.ConflictingChildRemoval) error {
+	if err := s.fault(*hash); err != nil {
+		return err
+	}
+
+	deleter, ok := utxo.As[utxo.ParentRefsDeleter](s.Store)
+	if !ok {
+		return errors.NewProcessingError("store cannot delete with parent refs")
+	}
+
+	return deleter.DeleteWithParentRefs(ctx, hash, spends, removals)
+}
+
+func failDeleteOf(store utxo.Store, target *bt.Tx, err error) utxo.Store {
+	faults := &deleteFaults{Store: store, fault: func(hash chainhash.Hash) error {
+		if hash == *target.TxIDChainHash() {
+			return err
+		}
+
+		return nil
+	}}
+
+	if _, ok := utxo.As[utxo.ParentRefsDeleter](store); ok {
+		return atomicDeleteFaults{faults}
+	}
+
+	return faults
+}
+
+// Delete removes the undo rows of the deleted transaction's outputs, so the rewind must delete the
+// spenders of a transaction before it, whichever phase or block offers it first.
+func TestRewind_DeletesSpendersBeforeTheTransactionTheySpend(t *testing.T) {
+	const longChain = 3_000
+
+	cases := []struct {
+		name string
+		// walked limits the case to the stores that walk a transaction's spenders.
+		walked bool
+		// setup stores the transactions and the blocks above block 1. gone are the transactions the
+		// rewind must delete, and unmined and conflicting what phase 1 is offered.
+		setup func(c *rewindChain) (gone, unmined, conflicting []*bt.Tx)
+		// inPhase1 is how many of gone phase 1 deletes.
+		inPhase1 int
+	}{
+		{name: "a parent offered before its child", inPhase1: 2, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			c.create(child, 2)
+			c.block(c.block1)
+
+			return []*bt.Tx{parent, child}, []*bt.Tx{parent, child}, nil
+		}},
+		{name: "an unmined parent with a conflicting child, which the other pass offers", inPhase1: 2, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			loser := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			c.create(loser, 2, utxo.WithCreateOnly(), utxo.WithConflicting(true))
+			c.block(c.block1)
+
+			return []*bt.Tx{parent, loser}, []*bt.Tx{parent}, []*bt.Tx{loser}
+		}},
+		{name: "a diamond", inPhase1: 4, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			top := spender(c.t, 2, outpoint{c.root, 0})
+			left := spender(c.t, 1, outpoint{top, 0})
+			right := spender(c.t, 1, outpoint{top, 1})
+			bottom := spender(c.t, 1, outpoint{left, 0}, outpoint{right, 0})
+
+			all := []*bt.Tx{top, left, right, bottom}
+			for _, tx := range all {
+				c.create(tx, 2)
+			}
+
+			c.block(c.block1)
+
+			return all, all, nil
+		}},
+		{name: "a child that also spends its sibling", walked: true, inPhase1: 3, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			top := spender(c.t, 2, outpoint{c.root, 0})
+			first := spender(c.t, 1, outpoint{top, 1})
+			second := spender(c.t, 1, outpoint{top, 0}, outpoint{first, 0})
+
+			all := []*bt.Tx{top, first, second}
+			for _, tx := range all {
+				c.create(tx, 2)
+			}
+
+			c.block(c.block1)
+
+			return all, []*bt.Tx{top}, nil
+		}},
+		{name: "a fork block at the tip holds the parent, the main block below it the child too", setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+
+			block2, id2 := c.block(c.block1, parent, child)
+			c.block(block2)
+			_, forkID := c.block(block2, parent)
+
+			c.create(parent, 2, c.minedIn(id2, 2), c.minedIn(forkID, 3))
+			c.create(child, 2, c.minedIn(id2, 2))
+
+			return []*bt.Tx{parent, child}, nil, nil
+		}},
+		// Waiting at 400, so the drop below 864 carries their undo rows; mined at 1,005 afterwards, in a
+		// main block holding both and a fork block holding the parent alone.
+		{name: "carried undo rows, then a fork block at the tip holds the parent", walked: true, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			store, ok := utxo.As[*utxoset.Store](c.utxoStore)
+			require.True(c.t, ok)
+
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+
+			require.NoError(c.t, store.SetBlockHeight(400))
+			c.create(parent, 400)
+			c.create(child, 400)
+
+			require.NoError(c.t, store.SetBlockHeight(1_005))
+			dropped, err := store.DropSpendJournalPartitionsBelow(c.ctx, 864)
+			require.NoError(c.t, err)
+			require.Positive(c.t, dropped)
+
+			tip := c.block1
+			for range 1_003 {
+				tip, _ = c.block(tip)
+			}
+
+			c.target = 1_004
+			main, mainID := c.block(tip, parent, child)
+			fork, forkID := c.block(tip, parent)
+
+			refs, err := c.bc.ListBlockRefsAboveHeight(c.ctx, c.target)
+			require.NoError(c.t, err)
+			require.Len(c.t, refs, 2)
+			require.Equal(c.t, []chainhash.Hash{*fork.Hash(), *main.Hash()}, []chainhash.Hash{*refs[0].Hash, *refs[1].Hash}, "the rewind takes the fork block first")
+
+			// At lanes the store refuses the mined write, so the blocks are recorded as a node did before
+			// it moved to lanes.
+			mode := c.settings.UtxoStore.LaneMigration
+			if mode.StopsMinedWrites() {
+				c.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+
+			_, err = c.utxoStore.SetMinedMulti(c.ctx, []*chainhash.Hash{parent.TxIDChainHash(), child.TxIDChainHash()},
+				utxo.MinedBlockInfo{BlockID: mainID, BlockHeight: 1_005, OnLongestChain: true})
+			require.NoError(c.t, err)
+			_, err = c.utxoStore.SetMinedMulti(c.ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+				utxo.MinedBlockInfo{BlockID: forkID, BlockHeight: 1_005})
+			require.NoError(c.t, err)
+
+			c.settings.UtxoStore.LaneMigration = mode
+
+			return []*bt.Tx{parent, child}, nil, nil
+		}},
+		// A coinbase is deleted without looking for its spenders: blocks are rewound from the tip down.
+		{name: "a rewound coinbase spent in a higher rewound block", setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			block2, id2 := c.block(c.block1)
+			coinbase := block2.CoinbaseTx
+			c.create(coinbase, 2, utxo.WithCreateOnly(), c.minedIn(id2, 2))
+
+			child := spender(c.t, 1, outpoint{coinbase, 0})
+			_, id3 := c.block(block2, child)
+			c.create(child, 200, c.minedIn(id3, 3))
+
+			return []*bt.Tx{child, coinbase}, nil, nil
+		}},
+		{name: "a long unmined chain offered root first", walked: true, inPhase1: longChain, setup: func(c *rewindChain) ([]*bt.Tx, []*bt.Tx, []*bt.Tx) {
+			chain := make([]*bt.Tx, 0, longChain)
+			from := outpoint{c.root, 0}
+
+			for range longChain {
+				tx := spender(c.t, 1, from)
+				c.create(tx, 2)
+				chain = append(chain, tx)
+				from = outpoint{tx, 0}
+			}
+
+			c.block(c.block1)
+
+			return chain, chain, nil
+		}},
+	}
+
+	for _, backend := range rewindBackends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				c := newRewindChain(t, context.Background(), backend)
+
+				if tc.walked && !backend.atomic {
+					t.Skip("the store does not walk a transaction's spenders")
+				}
+
+				gone, unmined, conflicting := tc.setup(c)
+
+				stats, err := c.rewind(&offeringStore{Store: c.utxoStore, unmined: unmined, conflicting: conflicting})
+				require.NoError(t, err)
+				require.Equal(t, len(gone), stats.TxsDeleted, "each transaction is counted once")
+				require.Equal(t, tc.inPhase1, stats.UnminedPurged+stats.ConflictingPurged)
+
+				c.requireGone(gone...)
+				c.requireNoUndoRows()
+
+				again, err := c.rewind(c.utxoStore)
+				require.NoError(t, err)
+				require.Zero(t, again.TxsDeleted+again.BlocksDeleted, "a rerun finds nothing to do")
+
+				c.requireRootFree()
+			})
+		}
+	}
+}
+
+// lanesRewindShape is how a fixture's chain differs from the plain one.
+type lanesRewindShape struct {
+	noRows      byte   // no lane rows for the block whose coinbase has this salt
+	emptyBlocks uint32 // coinbase-only blocks above block 4
+	deepFork    bool   // a two-block fork from genesis whose second block alone holds H
+	keptSpender bool   // block 2 also holds S, which spends B
+	shortTip    bool   // no block 4, so the tip is at height 3 and B is in no block
+	// invalidAbove is an invalid block at height 5, above the best tip.
+	invalidAbove bool
+	// beforeSwitch gives D the block IDs of block 2 and of the fork block above it.
+	beforeSwitch bool
+}
+
+// lanesRewindFixture is a chain at lanes to rewind to height 2. Block 1's coinbase funds A to H,
+// each spending the output of its letter's index.
+type lanesRewindFixture struct {
+	settings         *settings.Settings
+	chainSettings    *settings.Settings
+	chainURL         *url.URL
+	chain            *blockchainsql.SQL
+	store            utxo.Store
+	subtrees         *memory.Memory
+	funding          *bt.Tx
+	txs              map[string]*bt.Tx
+	keptCoinbases    []*chainhash.Hash
+	rewoundCoinbases []*chainhash.Hash
+	// forkTip is the valid fork block at height 2, off the target's chain.
+	forkTip *chainhash.Hash
+	// keptBlockID is block 2's ID.
+	keptBlockID uint32
+	// forceDeep and dryRun are the rewind's options; a chain with empty blocks starts with forceDeep.
+	forceDeep bool
+	dryRun    bool
+	// target is the height the rewind goes down to, 2 unless a case moves it.
+	target uint32
+}
+
+// openChain opens the blockchain store on the fixture's database file.
+func (f *lanesRewindFixture) openChain(t *testing.T) {
+	t.Helper()
+
+	chain, err := blockchainsql.New(logger(), f.chainURL, f.chainSettings)
+	require.NoError(t, err)
+
+	// A write right after New can meet the write lock of the rebuild New starts.
+	require.NoError(t, chain.WaitForMainChainRebuild(t.Context()))
+
+	// A test that closed this store and opened another must not close it twice.
+	t.Cleanup(func() {
+		if f.chain == chain {
+			_ = chain.Close(context.Background())
+		}
+	})
+
+	f.chain = chain
+}
+
+func newLanesRewindFixture(t *testing.T, ctx context.Context,
+	open func(t *testing.T, tSettings *settings.Settings) utxo.Store, shape lanesRewindShape) *lanesRewindFixture {
+	t.Helper()
+
+	off := test.CreateBaseTestSettings(t)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, off, nil) })
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.BatcherDrainMode = true
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	tSettings.DataFolder = t.TempDir()
+
+	f := &lanesRewindFixture{store: open(t, tSettings), subtrees: memory.New(), txs: map[string]*bt.Tx{}, target: 2}
+
+	// A checkpoint above the chain makes the rewind check recorded inputs. Only the rewind's copy of
+	// the settings has it, not the store's.
+	rewindSettings := *tSettings
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: 10, Hash: &chainhash.Hash{1}}}
+	rewindSettings.ChainCfgParams = &params
+	f.settings = &rewindSettings
+
+	bcURL, err := url.Parse("sqlite:///lanesrewind")
+	require.NoError(t, err)
+
+	f.chainURL, f.chainSettings = bcURL, tSettings
+	f.openChain(t)
+
+	coinbase := func(salt byte, outputs int) *bt.Tx {
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(strings.Repeat("0", 64), 0xffffffff, "", 0))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, salt, 0x00, 0x00, salt})
+
+		for range outputs {
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000))
+		}
+
+		require.True(t, tx.IsCoinbase())
+
+		return tx
+	}
+
+	f.funding = coinbase(1, 8)
+
+	names := []string{"A", "B", "C", "D", "E", "F", "G"}
+	if shape.deepFork {
+		names = append(names, "H")
+	}
+
+	for vout, name := range names {
+		tx := bt.NewTx()
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+			TxIDHash:      f.funding.TxIDChainHash(),
+			Vout:          uint32(vout),
+			LockingScript: f.funding.Outputs[vout].LockingScript,
+			Satoshis:      f.funding.Outputs[vout].Satoshis,
+		}))
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+		f.txs[name] = tx
+	}
+
+	if shape.keptSpender {
+		f.txs["S"] = spender(t, 1, outpoint{f.txs["B"], 0})
+	}
+
+	positions := map[string]uint64{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8, "S": 9}
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	// block stores a block above parent with the named transactions, its lane map rows, and its
+	// coinbase's record, with no mined write, as at lanes.
+	block := func(parent *chainhash.Hash, height uint32, cb *bt.Tx, names ...string) *model.Block {
+		b := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1700000000 + height,
+				Nonce:          uint32(cb.Inputs[0].UnlockingScript.Bytes()[1]),
+				HashPrevBlock:  parent,
+				HashMerkleRoot: cb.TxIDChainHash(),
+				Bits:           *bits,
+			},
+			CoinbaseTx:       cb,
+			TransactionCount: uint64(len(names) + 1),
+		}
+
+		var taken []uint64
+
+		if len(names) > 0 {
+			nodes := make([]subtreeNode, 0, len(names))
+			for _, name := range names {
+				nodes = append(nodes, subtreeNode{hash: *f.txs[name].TxIDChainHash(), fee: 1, size: uint64(f.txs[name].Size())})
+				taken = append(taken, positions[name])
+			}
+
+			root := makeSubtreeAndStore(t, ctx, blobStoreSet{store: f.subtrees}, nodes)
+			b.Header.HashMerkleRoot = root
+			b.Subtrees = []*chainhash.Hash{root}
+		}
+
+		id, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
+		require.NoError(t, err)
+
+		b.ID = uint32(id) //nolint:gosec // a block id fits uint32
+
+		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(id))
+		require.NoError(t, err)
+
+		if len(taken) > 0 {
+			txRows, err := lane.BuildMapRows(1, roaring64.BitmapOf(taken...))
+			require.NoError(t, err)
+
+			rows = append(txRows, rows...)
+		}
+
+		if cb.Inputs[0].UnlockingScript.Bytes()[1] != shape.noRows {
+			require.NoError(t, f.chain.InsertLaneMapRows(ctx, uint32(id), rows))
+		}
+
+		_, _, err = f.store.SpendAndCreate(ctx, cb, height, utxo.WithCreateOnly(),
+			utxo.WithCaller(utxo.CallerBlockAssembly), utxo.WithLanePosition(lane.CoinbasePosition(uint32(id))))
+		require.NoError(t, err)
+
+		record, err := f.store.Get(ctx, cb.TxIDChainHash(), utxofields.UnminedSince)
+		require.NoError(t, err)
+		require.NotZero(t, record.UnminedSince, "no mined write clears a coinbase's unmined marker at lanes")
+
+		return b
+	}
+
+	cb2, cb3, cb4, cbFork := coinbase(2, 1), coinbase(3, 1), coinbase(4, 1), coinbase(5, 1)
+
+	block1 := block(tSettings.ChainCfgParams.GenesisHash, 1, f.funding)
+	inBlock2 := []string{"A", "D"}
+	if shape.keptSpender {
+		inBlock2 = append(inBlock2, "S")
+	}
+
+	block2 := block(block1.Hash(), 2, cb2, inBlock2...)
+	block3 := block(block2.Hash(), 3, cb3, "E")
+
+	var block4 *model.Block
+	if !shape.shortTip {
+		block4 = block(block3.Hash(), 4, cb4, "B")
+	}
+
+	if shape.invalidAbove {
+		_, err = f.chain.InvalidateBlock(ctx, block(block4.Hash(), 5, coinbase(10, 1)).Hash())
+		require.NoError(t, err)
+	}
+
+	forkAbove := block(block2.Hash(), 3, cbFork, "D")
+	f.keptBlockID = block2.ID
+
+	cbF, cbG := coinbase(6, 1), coinbase(7, 1)
+	f.forkTip = block(block1.Hash(), 2, cbF, "F").Hash()
+
+	_, err = f.chain.InvalidateBlock(ctx, block(block1.Hash(), 2, cbG, "G").Hash())
+	require.NoError(t, err)
+
+	f.keptCoinbases = []*chainhash.Hash{f.funding.TxIDChainHash(), cb2.TxIDChainHash(), cbF.TxIDChainHash(), cbG.TxIDChainHash()}
+	f.rewoundCoinbases = []*chainhash.Hash{cb3.TxIDChainHash(), cb4.TxIDChainHash(), cbFork.TxIDChainHash()}
+
+	if shape.deepFork {
+		cbDeep, cbDeepTip := coinbase(8, 1), coinbase(9, 1)
+		deep := block(tSettings.ChainCfgParams.GenesisHash, 1, cbDeep)
+		block(deep.Hash(), 2, cbDeepTip, "H")
+
+		f.keptCoinbases = append(f.keptCoinbases, cbDeep.TxIDChainHash(), cbDeepTip.TxIDChainHash())
+	}
+
+	if shape.emptyBlocks > 0 {
+		f.forceDeep = true
+		f.extend(t, ctx, block4, shape.emptyBlocks, *bits)
+	}
+
+	require.NoError(t, f.store.SetBlockHeight(10))
+
+	create := func(name string) {
+		_, _, err := f.store.SpendAndCreate(ctx, f.txs[name], 3, utxo.WithLanePosition(lane.Pack(1, positions[name])))
+		require.NoError(t, err, name)
+	}
+
+	for name := range f.txs {
+		if name != "S" {
+			create(name)
+		}
+	}
+
+	// S spends B, so B's record comes first.
+	if shape.keptSpender {
+		create("S")
+	}
+
+	if shape.beforeSwitch {
+		// utxoset refuses the mined write at lanes, so the write is made at shadow, as a node did before it moved.
+		dHash := f.txs["D"].TxIDChainHash()
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		for _, info := range []utxo.MinedBlockInfo{
+			{BlockID: block2.ID, BlockHeight: 2, OnLongestChain: true},
+			{BlockID: forkAbove.ID, BlockHeight: 3},
+		} {
+			_, err = f.store.SetMinedMulti(ctx, []*chainhash.Hash{dHash}, info)
+			require.NoError(t, err)
+		}
+
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		data, err := f.store.Get(ctx, dHash, utxofields.BlockIDs)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []uint32{block2.ID, forkAbove.ID}, data.BlockIDs)
+	}
+
+	require.NoError(t, f.chain.SetFSMState(ctx, "IDLE"))
+
+	return f
+}
+
+// rewind runs the CLI's entry point down to target, and fails the test if it does not return.
+func (f *lanesRewindFixture) rewind(t *testing.T, ctx context.Context, chain blockchain_store.Store, store utxo.Store) (*Stats, error) {
+	t.Helper()
+
+	var (
+		stats *Stats
+		err   error
+	)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		stats, err = Rewind(ctx, logger(), f.settings, Options{
+			TargetHeight: int64(f.target),
+			AssumeYes:    true,
+			Verify:       true,
+			ForceDeep:    f.forceDeep,
+			DryRun:       f.dryRun,
+			Stores:       &Stores{Blockchain: chain, UTXO: store, Subtree: f.subtrees},
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the rewind did not return")
+	}
+
+	return stats, err
+}
+
+// extend stores count coinbase-only blocks above parent, at height 4, with no records.
+func (f *lanesRewindFixture) extend(t *testing.T, ctx context.Context, parent *model.Block, count uint32, bits model.NBit) {
+	t.Helper()
+
+	for i := range count {
+		height := 5 + i
+
+		cb := f.funding.Clone()
+		cb.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x03, byte(height), byte(height >> 8), 0x00, 0x0a})
+
+		b := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1700000000 + height,
+				HashPrevBlock:  parent.Hash(),
+				HashMerkleRoot: cb.TxIDChainHash(),
+				Bits:           bits,
+			},
+			CoinbaseTx:       cb,
+			TransactionCount: 1,
+		}
+
+		_, _, err := f.chain.StoreBlock(ctx, b, "peer", blockchainoptions.WithMinedSet(true))
+		require.NoError(t, err)
+
+		parent = b
+	}
+}
+
+// storeFloor stores a lane's floor anchored at the main-chain block at height, settling no position,
+// as the pruner's floor writer anchors one the lane depth below its tip.
+func (f *lanesRewindFixture) storeFloor(t *testing.T, ctx context.Context, laneNumber uint8, height uint32) {
+	t.Helper()
+
+	block, err := f.chain.GetBlockByHeight(ctx, height)
+	require.NoError(t, err)
+
+	_, meta, err := f.chain.GetBlockHeader(ctx, block.Hash())
+	require.NoError(t, err)
+
+	lateRows, err := f.chain.LaneLateRows(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.chain.InsertLaneFloors(ctx, meta.ID, lateRows, []lane.Floor{{Lane: laneNumber, Position: 1}}))
+}
+
+// unreadableFloors is the SQL store with the read of the newest lane floors failing.
+type unreadableFloors struct{ *blockchainsql.SQL }
+
+func (unreadableFloors) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, errors.NewStorageError("floors unreadable")
+}
+
+// state is each transaction's record and what holds the output it spends.
+func (f *lanesRewindFixture) state(t *testing.T, ctx context.Context) map[string]string {
+	t.Helper()
+
+	state := map[string]string{}
+
+	for vout, name := range []string{"A", "B", "C", "D", "E", "F", "G", "H"} {
+		if f.txs[name] == nil {
+			continue
+		}
+
+		hash := f.txs[name].TxIDChainHash()
+
+		record := "present"
+		if _, err := f.store.Get(ctx, hash); err != nil {
+			require.ErrorIs(t, err, errors.ErrTxNotFound, name)
+
+			record = "gone"
+		}
+
+		utxoHash, err := util.UTXOHashFromOutput(f.funding.TxIDChainHash(), f.funding.Outputs[vout], uint32(vout))
+		require.NoError(t, err)
+
+		spend, err := f.store.GetSpend(ctx, &utxo.Spend{TxID: f.funding.TxIDChainHash(), Vout: uint32(vout), UTXOHash: utxoHash})
+		require.NoError(t, err, name)
+
+		switch {
+		case spend.SpendingData == nil:
+			state[name] = record + ", output unspent"
+		case spend.SpendingData.TxID.IsEqual(hash):
+			state[name] = record + ", spends its output"
+		default:
+			state[name] = record + ", output spent by another"
+		}
+	}
+
+	return state
+}
+
+func openLanesAerospikeStore(t *testing.T, tSettings *settings.Settings) utxo.Store {
+	t.Helper()
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	s, err := utxoaerospike.New(context.Background(), logger(), tSettings, u)
+	require.NoError(t, err)
+
+	return s
+}
+
+// cutAfterFirstDelete is the SQL store with GetBlock failing once a block has been deleted, so a
+// rewind stops before it reaches the second block's subtree files.
+type cutAfterFirstDelete struct {
+	*blockchainsql.SQL
+
+	deletes int
+}
+
+func (s *cutAfterFirstDelete) DeleteBlock(ctx context.Context, hash *chainhash.Hash) error {
+	err := s.SQL.DeleteBlock(ctx, hash)
+	if err == nil {
+		s.deletes++
+	}
+
+	return err
+}
+
+func (s *cutAfterFirstDelete) GetBlock(ctx context.Context, hash *chainhash.Hash) (*model.Block, uint32, error) {
+	if s.deletes > 0 {
+		return nil, 0, errors.NewStorageError("cut after the first delete")
+	}
+
+	return s.SQL.GetBlock(ctx, hash)
+}
+
+// noLanePosition reads target's record without its lane position.
+type noLanePosition struct {
+	utxo.Store
+
+	target chainhash.Hash
+}
+
+func (s noLanePosition) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && *hash == s.target {
+		copied := *data
+		copied.LanePosition = lane.None
+		data = &copied
+	}
+
+	return data, err
+}
+
+// handsOutCoinbases is a store whose unmined iterator returns the coinbases too, and which reads
+// them without their body, so only the record's coinbase flag says what they are.
+type handsOutCoinbases struct {
+	utxo.Store
+
+	coinbases []*chainhash.Hash
+}
+
+func (s handsOutCoinbases) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && data.Tx != nil && data.Tx.IsCoinbase() {
+		copied := *data
+		copied.Tx = nil
+		data = &copied
+	}
+
+	return data, err
+}
+
+func (s handsOutCoinbases) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	inner, err := s.Store.GetUnminedTxIterator()
+	if err != nil {
+		return nil, err
+	}
+
+	batch := make([]*utxo.UnminedTransaction, 0, len(s.coinbases))
+	for _, hash := range s.coinbases {
+		batch = append(batch, &utxo.UnminedTransaction{Node: &gosubtree.Node{Hash: *hash}})
+	}
+
+	return &firstBatchIterator{UnminedTxIterator: inner, first: batch}, nil
+}
+
+// firstBatchIterator returns first before the batches of the iterator it wraps.
+type firstBatchIterator struct {
+	utxo.UnminedTxIterator
+
+	first []*utxo.UnminedTransaction
+}
+
+func (it *firstBatchIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+	if batch := it.first; len(batch) > 0 {
+		it.first = nil
+
+		return batch, nil
+	}
+
+	return it.UnminedTxIterator.Next(ctx)
+}
+
+// A rewind stopped by a failed delete leaves a state a rerun completes from, and a rerun under the
+// same fault leaves it as it was.
+func TestRewind_RerunAfterAFailedDeleteCompletes(t *testing.T) {
+	for _, backend := range rewindBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			c := newRewindChain(t, context.Background(), backend)
+
+			parent := spender(t, 2, outpoint{c.root, 0})
+			child := spender(t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			c.create(child, 2)
+			c.block(c.block1)
+
+			offering := &offeringStore{Store: c.utxoStore, unmined: []*bt.Tx{parent, child}}
+			faulty := failDeleteOf(offering, parent, errors.NewStorageError("injected"))
+
+			for range 2 {
+				_, err := c.rewind(faulty)
+				require.ErrorContains(t, err, "injected")
+
+				c.requireStored(parent)
+
+				if backend.atomic {
+					c.requireGone(child)
+				} else {
+					c.requireStored(child)
+				}
+			}
+
+			_, err := c.rewind(offering)
+			require.NoError(t, err)
+
+			c.requireGone(parent, child)
+			c.requireRootFree()
+		})
+	}
+}
+
+// A store that deletes and restores in one transaction stops the rewind on a spend it cannot account
+// for. It keeps a conflicting transaction instead, met in the conflicting pass or as a spender of one
+// being deleted: an old loser's coin was taken by another so long ago that nothing records it.
+func TestRewind_ASpendThatCannotBeAccountedFor(t *testing.T) {
+	// takeRootLongAgo mines a spender of root's first output and lets its undo row expire.
+	takeRootLongAgo := func(c *rewindChain) *bt.Tx {
+		winner := spender(c.t, 1, outpoint{c.root, 0})
+		c.create(winner, 1, c.minedIn(c.id1, 1))
+		c.expireSpends()
+
+		return winner
+	}
+
+	createLoser := func(c *rewindChain, loser *bt.Tx, opts ...utxo.CreateOption) {
+		c.create(loser, 2_000, append(opts, utxo.WithCreateOnly(), utxo.WithConflicting(true))...)
+	}
+
+	shortfall := &utxo.SpendRestoreShortfallError{Err: errors.NewProcessingError("injected shortfall")}
+
+	type expected struct {
+		unmined, conflicting []*bt.Tx
+		// fail, when set, is the transaction whose delete returns failWith.
+		fail     *bt.Tx
+		failWith error
+		stored   []*bt.Tx
+		gone     []*bt.Tx
+		// parent, when set, is a deleted transaction that the kept one spends output 0 of.
+		parent *bt.Tx
+		// markNamesUnknown makes a mark call also name a transaction the store does not hold.
+		markNamesUnknown bool
+		// markErr, when set, is what a mark call returns.
+		markErr error
+	}
+
+	// minedLoser is an old loser mined in a block that the rewind deletes.
+	minedLoser := func(c *rewindChain) expected {
+		winner := takeRootLongAgo(c)
+		loser := spender(c.t, 2, outpoint{c.root, 0})
+		_, id2 := c.block(c.block1, loser)
+
+		// At lanes a block writes no block ID on its transactions.
+		if c.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			createLoser(c, loser)
+		} else {
+			createLoser(c, loser, c.minedIn(id2, 2))
+		}
+
+		return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
+	}
+
+	cases := []struct {
+		name  string
+		setup func(c *rewindChain) expected
+		// stops is true when the rewind must fail, with message in its error.
+		stops   bool
+		message string
+		// kept, deleted (TxsDeleted) and purged (by phase 1) are checked for a run that completes.
+		kept, deleted, purged int
+		// firstRunOnly skips the reruns: at lanes the unmined mark does nothing, so a loser mined before
+		// the switch loses its body to the pruner and the next rewind stops (a stated limit).
+		firstRunOnly bool
+	}{
+		{name: "an old loser is kept", kept: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			createLoser(c, loser)
+			c.block(c.block1)
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
+		}},
+		{name: "a loser whose child holds its output loses the child and is kept", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{loser, 0})
+			c.create(loser, 2_000, utxo.WithCreateOnly())
+			c.create(child, 2_000)
+
+			_, _, err := c.utxoStore.SetConflicting(c.ctx, []chainhash.Hash{*loser.TxIDChainHash(), *child.TxIDChainHash()}, true)
+			require.NoError(c.t, err)
+			c.block(c.block1)
+
+			return expected{conflicting: []*bt.Tx{loser, child}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{child}}
+		}},
+		{name: "a rewound transaction whose undo row expired", stops: true, setup: func(c *rewindChain) expected {
+			mined := spender(c.t, 1, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, mined)
+			c.create(mined, 2, c.minedIn(id2, 2))
+			c.expireSpends()
+
+			return expected{stored: []*bt.Tx{mined}}
+		}},
+		{name: "a shortfall of an unmined transaction", stops: true, setup: func(c *rewindChain) expected {
+			waiting := spender(c.t, 1, outpoint{c.root, 0})
+			c.create(waiting, 2)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{waiting}, fail: waiting, failWith: shortfall, stored: []*bt.Tx{waiting}}
+		}},
+		{name: "another error of a loser", stops: true, setup: func(c *rewindChain) expected {
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			createLoser(c, loser)
+			c.block(c.block1)
+
+			return expected{conflicting: []*bt.Tx{loser}, fail: loser, failWith: errors.NewStorageError("injected"), stored: []*bt.Tx{loser}}
+		}},
+		{name: "a spender that a surviving block holds", stops: true, message: "in a block the rewind keeps", setup: func(c *rewindChain) expected {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			_, id2 := c.block(c.block1, parent)
+			c.create(parent, 2, c.minedIn(id2, 2))
+			c.create(child, 2, c.minedIn(c.id1, 1), utxo.WithLanePosition(lane.Pack(1, 1)))
+
+			// At lanes block 1 holds child by its lane rows, not by child's block IDs.
+			rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1))
+			require.NoError(c.t, err)
+			require.NoError(c.t, c.bc.InsertLaneMapRows(c.ctx, c.id1, rows))
+
+			return expected{stored: []*bt.Tx{parent, child}}
+		}},
+		{name: "a loser reached from the transaction it spends", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			c.create(parent, 2_000)
+			createLoser(c, loser)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
+		}},
+		{name: "a loser reached from a conflicting transaction it spends", kept: 1, deleted: 1, purged: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			createLoser(c, parent)
+			createLoser(c, loser)
+			c.block(c.block1)
+
+			return expected{conflicting: []*bt.Tx{parent, loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
+		}},
+		{name: "a loser kept in phase 1 whose parent is in a rewound block", kept: 1, deleted: 1, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, parent)
+			c.create(parent, 2_000, c.minedIn(id2, 2))
+			createLoser(c, loser)
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{parent}, parent: parent}
+		}},
+		{name: "a loser mined in a rewound block", kept: 1, setup: minedLoser},
+		{name: "a loser mined in a rewound block, when the mark reports a missing transaction", kept: 1, setup: func(c *rewindChain) expected {
+			want := minedLoser(c)
+			want.markNamesUnknown = true
+
+			return want
+		}},
+		{name: "a loser that names a rewound block's ID, at lanes from before the switch", kept: 1, firstRunOnly: true, setup: func(c *rewindChain) expected {
+			if !c.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+				c.t.Skip("below lanes this is the row above")
+			}
+
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}}
+		}},
+		{name: "a loser mined in a rewound block that cannot be marked", stops: true, message: "injected mark failure", setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			loser := spender(c.t, 2, outpoint{c.root, 0})
+			_, id2 := c.block(c.block1, loser)
+			createLoser(c, loser, c.minedIn(id2, 2))
+
+			return expected{conflicting: []*bt.Tx{loser}, markErr: errors.NewStorageError("injected mark failure"), stored: []*bt.Tx{loser, winner}}
+		}},
+		{name: "a loser with a conflicting child, reached from the transaction it spends", kept: 1, deleted: 2, purged: 2, setup: func(c *rewindChain) expected {
+			winner := takeRootLongAgo(c)
+			parent := spender(c.t, 2, outpoint{c.root, 1})
+			loser := spender(c.t, 2, outpoint{parent, 0}, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{loser, 0})
+			c.create(parent, 2_000)
+			createLoser(c, loser)
+			createLoser(c, child)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, conflicting: []*bt.Tx{loser}, stored: []*bt.Tx{loser, winner}, gone: []*bt.Tx{child, parent}, parent: parent}
+		}},
+		{name: "a shortfall of a spender that is not conflicting", stops: true, message: "injected shortfall", setup: func(c *rewindChain) expected {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			c.create(child, 2)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, fail: child, failWith: shortfall, stored: []*bt.Tx{parent, child}}
+		}},
+		{name: "another error of a conflicting spender", stops: true, message: "injected failure", setup: func(c *rewindChain) expected {
+			parent := spender(c.t, 2, outpoint{c.root, 0})
+			child := spender(c.t, 1, outpoint{parent, 0})
+			c.create(parent, 2)
+			createLoser(c, child)
+			c.block(c.block1)
+
+			return expected{unmined: []*bt.Tx{parent}, fail: child, failWith: errors.NewStorageError("injected failure"), stored: []*bt.Tx{parent, child}}
+		}},
+	}
+
+	for _, backend := range rewindBackends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				c := newRewindChain(t, context.Background(), backend)
+
+				if !backend.atomic {
+					t.Skip("the store does not delete and restore in one transaction")
+				}
+
+				want := tc.setup(c)
+
+				run := func() (*Stats, error) {
+					offering := &offeringStore{Store: c.utxoStore, unmined: want.unmined, conflicting: want.conflicting, markNamesUnknown: want.markNamesUnknown, markErr: want.markErr}
+
+					var store utxo.Store = offering
+
+					if want.fail != nil {
+						store = failDeleteOf(offering, want.fail, want.failWith)
+					}
+
+					return c.rewind(store)
+				}
+
+				stats, err := run()
+				if tc.stops {
+					require.ErrorContains(t, err, tc.message)
+					require.Zero(t, stats.ConflictingKept)
+					c.requireStored(want.stored...)
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, tc.kept, stats.ConflictingKept)
+				require.Equal(t, tc.deleted, stats.TxsDeleted)
+				require.Equal(t, tc.purged, stats.UnminedPurged+stats.ConflictingPurged)
+
+				// A rerun over the store's own iterators meets the kept transaction again, keeps it and completes.
+				for range 2 {
+					c.requireStored(want.stored...)
+					c.requireGone(want.gone...)
+
+					data, getErr := c.utxoStore.Get(c.ctx, want.stored[0].TxIDChainHash(), utxofields.Conflicting, utxofields.BlockIDs)
+					require.NoError(t, getErr)
+					require.True(t, data.Conflicting, "the kept transaction stays conflicting")
+					require.Empty(t, data.BlockIDs, "the kept transaction must not name a deleted block")
+
+					_, _, spendErr := c.utxoStore.SpendAndCreate(c.ctx, spender(t, 3, outpoint{c.root, 0}), 2_000)
+					require.Error(t, spendErr, "the coin another transaction took must not be live")
+
+					if tc.firstRunOnly {
+						break
+					}
+
+					stats, err = c.rewind(c.utxoStore)
+					require.NoError(t, err)
+					require.Equal(t, tc.kept, stats.ConflictingKept)
+					require.Zero(t, stats.TxsDeleted)
+
+					// The next rewind still needs the body of what this one kept.
+					c.pruneBodies()
+				}
+
+				// A deleted parent can be stored again, and its output spent.
+				if want.parent != nil {
+					c.create(want.parent, c.target+1)
+					c.create(spender(t, 3, outpoint{want.parent, 0}), c.target+1)
+				}
+			})
+		}
+	}
+}
+
+// trimCallStore records each RemoveBlockIDs call, and fails the call numbered failOn (from 1).
+type trimCallStore struct {
+	utxo.Store
+	calls  [][]utxo.BlockIDsRemoval
+	failOn int
+}
+
+func (s *trimCallStore) RemoveBlockIDs(_ context.Context, removals []utxo.BlockIDsRemoval) error {
+	s.calls = append(s.calls, slices.Clone(removals))
+	if len(s.calls) == s.failOn {
+		return errors.NewStorageError("injected trim failure")
+	}
+
+	return nil
+}
+
+// A block that shares thousands of transactions with a kept block must not reach the store as one
+// batch, which Aerospike refuses past 5,000 keys a node; every trim is sent once, and a failed call stops the flush.
+func TestFlushCollector_SplitsTheTrimsIntoBoundedCalls(t *testing.T) {
+	trims := func() *removalCollector {
+		c := newRemovalCollector()
+		for i := range 2_001 {
+			hash := chainhash.Hash{byte(i), byte(i >> 8)}
+			c.blockIDTrims = append(c.blockIDTrims, utxo.BlockIDsRemoval{TxHash: &hash, BlockIDs: []uint32{1}})
+		}
+
+		return c
+	}
+
+	store := &trimCallStore{}
+	e := &env{utxoStore: store, stats: &Stats{}}
+	c := trims()
+	want := slices.Clone(c.blockIDTrims)
+
+	require.NoError(t, e.flushCollector(t.Context(), c))
+	require.Len(t, store.calls, 3)
+
+	var sent []utxo.BlockIDsRemoval
+	for _, call := range store.calls {
+		require.LessOrEqual(t, len(call), 1_000)
+		sent = append(sent, call...)
+	}
+
+	require.Equal(t, want, sent, "every trim reaches the store once, in order")
+	require.Equal(t, 2_001, e.stats.TxsBlockIDsTrimmed)
+	require.Empty(t, c.blockIDTrims)
+
+	failing := &trimCallStore{failOn: 2}
+	e = &env{utxoStore: failing, stats: &Stats{}}
+
+	require.ErrorContains(t, e.flushCollector(t.Context(), trims()), "injected trim failure")
+	require.Len(t, failing.calls, 2, "no call follows a failed one")
+	require.Equal(t, len(failing.calls[0]), e.stats.TxsBlockIDsTrimmed)
 }

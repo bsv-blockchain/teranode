@@ -1217,6 +1217,7 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(8, 30), false), "taken by no block")
 		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoPosition}, judge.JudgeParent(h, 0, false))
 		require.Equal(t, model.LaneParentVerdict{ByRecord: true}, judge.JudgeParent(h, lane.Pack(8, 30), true), "a coinbase outside the coinbase lane")
+		require.Empty(t, judge.Unjudgeable())
 
 		// The duplicate check counts the positions of a block's rows its parent's chain took.
 		taken, unjudged, err := r.BlockRepeats(ctx, b2.hash, takes(t, 8, 10, 11))
@@ -1239,6 +1240,7 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, unjudged)
 		require.NotEmpty(t, r.ParentJudge(ctx, chainhash.Hash{9}).JudgeParent(h, lane.Pack(8, 9), false).Unjudged)
+		require.NotEmpty(t, r.ParentJudge(ctx, chainhash.Hash{9}).Unjudgeable(), "a chain that does not load")
 
 		// b3 is loaded before its mined step inserted its rows: an answer that needs them is not
 		// given, a mined one still is.
@@ -1248,6 +1250,7 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		judge = r.ParentJudge(ctx, b3.hash)
 		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, judge.JudgeParent(h, lane.Pack(8, 40), false))
 		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9), false))
+		require.Equal(t, KindNoRows, judge.Unjudgeable())
 
 		_, unjudged, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 41))
 		require.NoError(t, err)
@@ -1557,6 +1560,7 @@ func TestReaderCountsMissesOnADisconnectedForkNotLoaded(t *testing.T) {
 		judge := &ParentJudge{r: r, view: s}
 		judge.once.Do(func() {})
 		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(2, 99), false))
+		require.Equal(t, KindNotLoaded, judge.Unjudgeable(), "the floors do not hold on the disconnected view")
 	})
 }
 
@@ -3061,16 +3065,18 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 
 // TestUnreadRowCannotJudge: a spilled row whose hole data is not in memory, because the store refuses
 // or its read has not landed yet, makes the pruner, the shadow comparisons and the stuck-flag check
-// answer "cannot judge", never mined or unmined.
+// answer "cannot judge", never mined or unmined. A parent judge that waits answers once it lands.
 func TestUnreadRowCannotJudge(t *testing.T) {
 	t.Cleanup(func() { current.Store(nil) })
 
 	for _, tc := range []struct {
-		name    string
-		refuses bool
+		name     string
+		refuses  bool
+		viaJudge bool
 	}{
 		{name: "the store refuses the read", refuses: true},
 		{name: "the read has not landed yet"},
+		{name: "the read lands while a parent judge waits", viaJudge: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			release := make(chan struct{})
@@ -3140,6 +3146,21 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 
 				mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
 				require.Equal(t, []any{false, "not_loaded"}, []any{mined, reason}, "a caller that waits still cannot judge a row the store refuses")
+
+				place := r.ParentJudge(t.Context(), pruneBlockHash(300)).PlaceWait(t.Context(), lane.Pack(9, 41))
+				require.Equal(t, Placement{Unjudged: KindNotLoaded}, place, "a parent judge that waits cannot either")
+
+				return
+			}
+
+			if tc.viaJudge {
+				parents := r.ParentJudge(t.Context(), pruneBlockHash(300))
+				require.Equal(t, Placement{Unjudged: KindNotLoaded}, parents.Place(lane.Pack(9, 41)))
+
+				time.AfterFunc(10*time.Millisecond, func() { close(release) })
+
+				require.Equal(t, Placement{Mined: true, BlockID: 250, Height: 250}, parents.PlaceWait(t.Context(), lane.Pack(9, 41)),
+					"a caller that waits is judged once the read lands")
 
 				return
 			}

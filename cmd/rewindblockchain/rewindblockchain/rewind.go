@@ -26,7 +26,10 @@ type Stats struct {
 	UnminedPurged          int
 	ConflictingPurged      int
 	ParentConflictsCleaned int
-	Duration               time.Duration
+	// ConflictingKept counts the conflicting transactions phase 1 kept because a coin they spent
+	// could not be accounted for.
+	ConflictingKept int
+	Duration        time.Duration
 }
 
 // Stores bundles the three backend stores used by Rewind. Tests can pass
@@ -48,6 +51,10 @@ func Rewind(ctx context.Context, logger ulogger.Logger, s *settings.Settings, op
 		return stats, err
 	}
 	_ = ownedByUs // currently unused; would drive Close() calls once the store interfaces expose them.
+
+	// Preflight starts a lane reader on this context at lanes, so cancelling it on return stops it.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	concurrency := opts.Concurrency
 	if concurrency <= 0 {
@@ -239,7 +246,7 @@ type env struct {
 // logStats prints the summary at the end of a run.
 func (e *env) logStats(d time.Duration) {
 	e.stats.Duration = d
-	e.logger.Infof("rewind summary: blocks_deleted=%d txs_deleted=%d blockids_trimmed=%d subtrees_deleted=%d subtrees_skipped_shared=%d unmined_purged=%d conflicting_purged=%d parent_conflicts_cleaned=%d duration=%s",
+	e.logger.Infof("rewind summary: blocks_deleted=%d txs_deleted=%d blockids_trimmed=%d subtrees_deleted=%d subtrees_skipped_shared=%d unmined_purged=%d conflicting_purged=%d conflicting_kept=%d parent_conflicts_cleaned=%d duration=%s",
 		e.stats.BlocksDeleted,
 		e.stats.TxsDeleted,
 		e.stats.TxsBlockIDsTrimmed,
@@ -247,6 +254,7 @@ func (e *env) logStats(d time.Duration) {
 		e.stats.SubtreesSkippedShared,
 		e.stats.UnminedPurged,
 		e.stats.ConflictingPurged,
+		e.stats.ConflictingKept,
 		e.stats.ParentConflictsCleaned,
 		d,
 	)

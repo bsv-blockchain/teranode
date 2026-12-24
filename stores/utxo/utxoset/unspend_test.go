@@ -932,3 +932,73 @@ func crossedLockChangeOnce(t *testing.T, holdFirst int) bool {
 
 	return true
 }
+
+// A spend Unspend cannot account for is a processing error and never not found, which the tolerant
+// unspend helpers skip: the coin would be lost without a word.
+func TestUnspendFailsClosedOnEverySpendItCannotAccountFor(t *testing.T) {
+	const (
+		parentHeight = uint32(100)
+		spendHeight  = uint32(400)
+		laterHeight  = uint32(1_000)
+	)
+
+	mined := func(blockID, height uint32) utxo.CreateOption {
+		return utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: height, OnLongestChain: true})
+	}
+
+	dropJournal := func(t *testing.T, s *Store, ctx context.Context) {
+		t.Helper()
+
+		require.NoError(t, s.ensureSpendJournalPartition(ctx, laterHeight))
+		_, err := s.DropSpendJournalPartitionsBelow(ctx, laterHeight)
+		require.NoError(t, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// setup leaves one spend of child that nothing records. parent is mined with two outputs.
+		setup func(t *testing.T, s *Store, ctx context.Context, parent, child *bt.Tx)
+	}{
+		{name: "the parent was deleted", setup: func(t *testing.T, s *Store, ctx context.Context, parent, _ *bt.Tx) {
+			require.NoError(t, s.Delete(ctx, parent.TxIDChainHash()))
+		}},
+		{name: "the undo row expired and the parent is still held", setup: func(t *testing.T, s *Store, ctx context.Context, parent, child *bt.Tx) {
+			require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true))
+			dropJournal(t, s, ctx)
+
+			_, err := s.Get(ctx, parent.TxIDChainHash())
+			require.NoError(t, err, "the parent is still held")
+		}},
+		// The stamp judges a spender that left the waiting set with no containment row, and deletes its
+		// identity row, so the store no longer holds anything that dates the spend.
+		{name: "the undo row expired, then the stamp judged the spender and the parent was deleted", setup: func(t *testing.T, s *Store, ctx context.Context, parent, child *bt.Tx) {
+			require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true))
+			_, err := s.Create(ctx, mkTx(t, 1, 7_000), 600, mined(9, 600))
+			require.NoError(t, err)
+			dropJournal(t, s, ctx)
+			stampThrough(t, s, ctx, 2, map[uint32]uint32{parentHeight: 6, 600: 9})
+			require.NoError(t, s.Delete(ctx, parent.TxIDChainHash()))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parallelOnOwnDatabase(t)
+
+			s, ctx := newTestStore(t)
+
+			parent := mkTx(t, 2, 5_000)
+			_, err := s.Create(ctx, parent, parentHeight, mined(6, parentHeight))
+			require.NoError(t, err)
+
+			child := spendOneOutput(t, s, ctx, parent, 0, spendHeight)
+			tc.setup(t, s, ctx, parent, child)
+
+			spends, err := utxo.GetSpendsOutpointOnly(child)
+			require.NoError(t, err)
+
+			err = s.Unspend(ctx, spends)
+			require.ErrorIs(t, err, errors.ErrProcessing)
+			require.NotErrorIs(t, err, errors.ErrTxNotFound)
+			require.NotErrorIs(t, err, errors.ErrNotFound)
+		})
+	}
+}

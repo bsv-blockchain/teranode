@@ -2885,6 +2885,15 @@ func TestLanePositionInUnminedIteratorUtxoset(t *testing.T) {
 		s, ctx := newUncheckpointedLaneStore(t)
 		tests.LanePositionInUnminedIterator(t, s, true)
 
+		// The reload's query leaves a coinbase with its marker set out, as the one without the column does.
+		coinbase := mkCoinbase(t, 3_000)
+		_, err := s.Create(ctx, coinbase, 900)
+		require.NoError(t, err)
+
+		reload, err := s.GetUnminedTxIterator()
+		require.NoError(t, err)
+		require.NotContains(t, hashesOf(drain(t, reload, ctx)), coinbase.TxID())
+
 		// The column outlives the flag, and at off the reload's query stays the one without it.
 		off := reopenWithFlag(t, s, false)
 		require.True(t, off.laneColumn)
