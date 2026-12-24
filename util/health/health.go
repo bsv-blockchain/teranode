@@ -34,8 +34,8 @@ func CheckAll(ctx context.Context, checkLiveness bool, checks []Check) (int, str
 		resource := jsontext.Quote(check.Name)
 		errText := jsontext.Quote(fmt.Sprintf("%v", err))
 
-		// A message is nested only when it is one or more comma-separated JSON objects, such as
-		// another CheckAll report.
+		// A message is nested only when it starts and ends with a brace and is valid as the contents
+		// of a JSON array, such as one or more comma-separated CheckAll reports.
 		if len(message) > 0 && message[0] == '{' && message[len(message)-1] == '}' && json.Valid([]byte("["+message+"]")) {
 			msg = fmt.Sprintf(`{"resource": %s, "status": "%d", "error": %s, "dependencies": [%s]}`, resource, status, errText, message)
 		} else {

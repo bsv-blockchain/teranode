@@ -1073,7 +1073,7 @@ func UnwrapGRPC(err error) error {
 		}
 
 		customDetails := &TError{}
-		if unmarshalErr := anypb.UnmarshalTo(detailAny, customDetails, proto.UnmarshalOptions{}); unmarshalErr == nil {
+		if anypb.UnmarshalTo(detailAny, customDetails, proto.UnmarshalOptions{}) == nil {
 			links = append(links, customDetails)
 		}
 	}
