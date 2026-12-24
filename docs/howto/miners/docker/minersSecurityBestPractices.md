@@ -120,7 +120,9 @@ and restrict source networks.
 
 Quickstart defaults `p2p_dht_mode=off`. Only use `server` mode if the node is
 intended to act as a reachable DHT participant and the hosting provider allows
-the peer probing behavior required for DHT routing.
+the connections to other DHT peers that it makes. The DHT is the message bus
+library's own, not the public IPFS one, and a `server` node limits how many
+records it stores for other peers.
 
 ## Host Maintenance
 

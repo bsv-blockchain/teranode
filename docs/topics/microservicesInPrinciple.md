@@ -270,16 +270,15 @@ answer where a node finds anyone to call in the first place. On a fresh node the
 a short list of meeting points published as DNS records at a domain run by the BSV
 Association, which resolve into the addresses of running peers. How hard a node then looks
 for further neighbours is a setting with three positions — off, meaning it only ever
-contacts peers it was handed; query-only, meaning it asks the address book but is not listed
-in it; and full participant, meaning it advertises itself and helps route other people's
-lookups. The Docker stack defaults to off. The Kubernetes settings context defaults to full
+contacts peers it was handed; light participant, meaning it asks the address book and is
+listed in it, but keeps no part of the book for others; and full participant, meaning it
+also stores entries and answers other people's lookups. The Docker stack defaults to off. The Kubernetes settings context defaults to full
 participant, which is only a live question in the development example, because the
-production-shaped file switches this service off entirely. That combination is worth
-knowing twice over: the fullest mode opens a hundred or more connections, and the operator
-guide warns that some hosting providers read that as port scanning and complain.
+production-shaped file switches this service off entirely. The choice matters on rented
+servers: the operator guide advises off where a hosting provider flags network scanning.
 
 Peer discovery runs through a distributed address book, with three levels of
-involvement — full participant, query-only, or off entirely, where the node only ever
+involvement — full participant, light participant, or off entirely, where the node only ever
 calls people it was given a name for. Mining nodes generally run the fuller modes so
 other people can find them; development machines generally run the quieter ones.
 

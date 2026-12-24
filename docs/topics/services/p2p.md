@@ -38,7 +38,7 @@ The p2p package implements a peer-to-peer (P2P) server using `libp2p` (`github.c
 
 The p2p service allows peers to subscribe and receive blockchain notifications, effectively allowing nodes to receive notifications about new blocks and subtrees in the network.
 
-The p2p peers can form a private network. Network bootstrapping is a configuration option, not a separate service: the P2P service reads the `p2p_bootstrap_peers` setting at startup to obtain initial DHT and relay entry points for peer discovery. Blanking it does not isolate the node — the client then falls back to the default public IPFS bootstrap peers — so a private network should point it at its own bootstrap servers, alongside `p2p_static_peers` and `p2p_dht_mode = off`. Regtest is the exception: it never falls back to the IPFS peers, and it drops the BSVA-managed `*.bootstrap.teranode.bsvb.tech` entries (BSVA runs no public regtest network), keeping any other bootstrap peers.
+The p2p peers can form a private network. Network bootstrapping is a configuration option, not a separate service: the P2P service reads the `p2p_bootstrap_peers` setting at startup to obtain initial DHT and relay entry points for peer discovery. Blanking it does not isolate the node — the client then falls back to dialling and relaying through the default public IPFS bootstrap peers, although they are not on the DHT it uses — so a private network should point it at its own bootstrap servers, alongside `p2p_static_peers` and `p2p_dht_mode = off`. Regtest is the exception: it never falls back to the IPFS peers, and it drops the BSVA-managed `*.bootstrap.teranode.bsvb.tech` entries (BSVA runs no public regtest network), keeping any other bootstrap peers.
 
 1. **Initialization and Configuration**:
 
@@ -54,7 +54,7 @@ The p2p peers can form a private network. Network bootstrapping is a configurati
 3. **Networking and Communication**:
 
     - The server uses `libp2p` for network communication. It sets up a host with given IP and port and handles different topics for publishing and subscribing to messages.
-    - The server uses Kademlia for peer discovery, implementing both standard and private DHT (Distributed Hash Table) modes based on configuration.
+    - The server uses a Kademlia DHT (Distributed Hash Table) for peer discovery when `p2p_dht_mode` is `server` or `client`. The DHT is the message bus library's own, `/p2p-msg-bus/kad/1.0.0`, not the public IPFS DHT.
     - The server uses GossipSub for PubSub messaging, with automated topic subscription and management.
     - Peers identify themselves using a user agent string in format `teranode/bitcoin/{version}` where the version is dynamically determined at build time from Git tags (e.g., "v1.2.3") or generated as a pseudo-version (e.g., "v0.0.0-20250731141601-18714b9").
     - The server implements topic handlers `handleBlockTopic()`, `handleSubtreeTopic()`, `handleRejectedTxTopic()`, and `handleNodeStatusTopic()` in `server_helpers.go` and `Server.go` to process incoming messages for different topics.
@@ -62,7 +62,7 @@ The p2p peers can form a private network. Network bootstrapping is a configurati
 
 4. **Peer Discovery and Connection**:
 
-    - The server discovers peers in the network through DHT routing discovery and attempts to establish connections with them.
+    - When the DHT is on, the server discovers peers in the network through DHT routing discovery and attempts to establish connections with them.
     - The system implements an intelligent retry mechanism that tracks failed connection attempts and manages reconnection policies based on error types.
     - A dedicated mechanism for connecting to static peers runs in a separate goroutine, ensuring that mission-critical peers are always connected when available.
 
@@ -207,19 +207,19 @@ In the previous section, the P2P Service created a `P2PClient as part of the ini
 
 1. **Initialization of DHT and libp2p Host**:
 
-    - The `P2PClient` struct, upon invocation of its `Start` method, initializes the DHT using either `initDHT` or `initPrivateDHT` methods depending on the configuration. This step sets up the DHT for the libp2p host (`s.host`), which allows for peer discovery and content routing within the P2P network. The DHT is bootstrapped with default or configured peers to integrate the client into the existing network.
+    - When the P2P Service creates the client, `p2pMessageBus.NewClient` creates the libp2p host and initializes the DHT with `initDHT`, unless `p2p_dht_mode` is `off`. The DHT runs on that host, which allows for peer discovery and content routing within the P2P network. The DHT is bootstrapped from the configured bootstrap peers to integrate the client into the existing network.
 
 2. **Setting Up Routing Discovery**:
 
-    - Once the DHT is initialized, `P2PClient.Start` sets up `routingDiscovery` with the created DHT instance. This discovery service is responsible for locating peers within the network and advertising the client's own presence.
-    - The DHT implementation supports two modes:
+    - Once the DHT is initialized, `NewClient` sets up `routingDiscovery` with the created DHT instance. This discovery service is responsible for locating peers within the network and advertising the client's own presence.
+    - The node takes part in the DHT in one of two modes:
 
-        - Standard mode (`initDHT`): Uses the public IPFS bootstrap nodes for initial discovery
-        - Private mode (`initPrivateDHT`): Creates an isolated private network with custom bootstrap nodes, providing enhanced security for enterprise deployments
+        - `server`: Advertises its topics, queries the DHT, and stores records and answers queries for other peers. Stored records are limited to 100,000 in total and 64 per peer
+        - `client`: Advertises its topics and queries the DHT, but stores no records and answers no queries for other peers
 
 3. **Advertising and Searching for Peers**:
 
-    - The node advertises itself for the configured topics and looks for peers associated with these topics using the routing discovery system, which iterates over the topic names and advertises the node's presence while discovering peers interested in the same topics.
+    - The node advertises itself for the configured topics, again every 3 hours, and looks for peers associated with these topics using the routing discovery system, which iterates over the topic names and advertises the node's presence while discovering peers interested in the same topics.
 
 4. **Connecting to Discovered and Static Peers**:
 

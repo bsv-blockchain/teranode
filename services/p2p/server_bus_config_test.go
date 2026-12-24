@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,9 +15,11 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -409,6 +412,69 @@ func TestBuildP2PMessageBusConfig_RegtestBootstrap(t *testing.T) {
 		require.Equal(t, []string{bsvaRegtest}, conf.BootstrapPeers)
 		require.False(t, conf.DisableDefaultBootstrapPeers)
 	})
+}
+
+// A "server" node must serve the message bus library's own DHT, never the public IPFS one,
+// where it would store strangers' records. Checked on the wire, via the service's own config.
+func TestBuildP2PMessageBusConfig_ServerModeUsesPrivateDHT(t *testing.T) {
+	privKey, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	s := settings.NewSettings()
+	s.ClientName = "private-dht-test"
+	s.P2P.Port = 0
+	// The client's connection gater refuses loopback without this.
+	s.P2P.AllowPrivateIPs = true
+	s.P2P.EnableNAT = false
+	s.P2P.EnableMDNS = false
+	s.P2P.BootstrapPeers = nil
+	s.P2P.StaticPeers = nil
+	s.P2P.PeerCacheDir = t.TempDir()
+
+	logger := &listenAddrLogger{}
+	conf, err := buildP2PMessageBusConfig(logger, s, privKey, "proto", "server", nil)
+	require.NoError(t, err)
+
+	client, err := p2pMessageBus.NewClient(conf)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	logger.mu.Lock()
+	boundAddrs := logger.addrs
+	logger.mu.Unlock()
+	require.NotEmpty(t, boundAddrs, "the bus did not log its listen addresses")
+
+	probeHost, err := libp2p.New(libp2p.NoListenAddrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, probeHost.Close()) })
+
+	clientInfo, err := peer.AddrInfoFromString(dialAddr(t, client, boundAddrs, "/ip4/127.0.0.1/"))
+	require.NoError(t, err)
+	require.NoError(t, probeHost.Connect(t.Context(), *clientInfo))
+
+	// Waiting for some DHT protocol proves identify has finished and the DHT
+	// server is running, so the absence check below cannot pass on an empty list.
+	var announced []protocol.ID
+	require.Eventually(t, func() bool {
+		protocols, getErr := probeHost.Peerstore().GetProtocols(clientInfo.ID)
+		if getErr != nil {
+			return false
+		}
+		announced = protocols
+
+		for _, protocolID := range protocols {
+			if strings.HasSuffix(string(protocolID), "/kad/1.0.0") {
+				return true
+			}
+		}
+
+		return false
+	}, 10*time.Second, 50*time.Millisecond, "a server mode node announced no DHT protocol")
+
+	require.NotContains(t, announced, protocol.ID("/ipfs/kad/1.0.0"),
+		"a server mode node joined the public IPFS DHT")
+	require.Contains(t, announced, protocol.ID("/p2p-msg-bus/kad/1.0.0"),
+		"a server mode node does not serve the private message bus DHT")
 }
 
 // TestPrivateIPColocationWhitelist pins the whitelist contents: dual-stack local

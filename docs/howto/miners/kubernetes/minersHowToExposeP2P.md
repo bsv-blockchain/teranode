@@ -85,13 +85,13 @@ Then confirm peers are dialing in: inbound connections appear in the P2P service
 
 ## Choosing a DHT Mode
 
-`p2p_dht_mode` controls how visible — and how expensive — your node is on the P2P layer:
+`p2p_dht_mode` controls how visible — and how expensive — your node is on the P2P layer. In `server` and `client` mode the P2P service joins the message bus library's own DHT, reached through `p2p_bootstrap_peers`. It does not join the public IPFS DHT.
 
 | Mode | Behaviour | Cost / implications |
 |------|-----------|---------------------|
 | `server` | Full DHT participation: advertises your node, stores provider records, routes queries for other peers | Highest resource usage (memory, CPU, connection count). Maximises direct connections and network contribution. Only useful if your node is publicly dialable as described above. |
-| `client` | Queries the DHT for discovery but does not advertise or store records | Still connects to 100+ peers for DHT routing. Suitable for development and home networks. |
-| `off` | No DHT. Topic-only network: connects to bootstrap peers and topic peers, exchanging addresses via the bootstrap servers | Most lightweight — no DHT crawling, no random connections. |
+| `client` | Advertises its topics and queries the DHT, but stores no records and answers no queries for other peers | Still connects to DHT peers to route its queries. Suitable for development and home networks. |
+| `off` | No DHT. Topic-only network: connects to bootstrap peers and topic peers, exchanging addresses via the bootstrap servers | Most lightweight: no DHT lookups. |
 
 Set `p2p_dht_mode = server` when you have completed the NLB setup above and want to strengthen the P2P layer with as many direct connections as possible.
 
@@ -99,9 +99,12 @@ Set `p2p_dht_mode = server` when you have completed the NLB setup above and want
     Deployments managed by the teranode-operator use the `.operator` settings context, which already defaults to `p2p_dht_mode = server` (`p2p_dht_mode.operator = server` in `settings.conf`). You only need to set the mode explicitly to *opt out* of server mode on such deployments. A `server` node behind a broken or missing public exposure actively *harms* discovery: it advertises addresses into the DHT that nobody can dial.
 
 !!! warning "Abuse-sensitive hosting providers (Hetzner, OVH, …)"
-    `server` and `client` modes connect to 100+ semi-random IPs as part of normal DHT operation. Some hosting providers (notably Hetzner and OVH) flag this pattern as network scanning and may send abuse warnings or suspend the server. On such providers, run `p2p_dht_mode = off` — the node still participates fully in block and transaction propagation via topics, using peer address exchange through the bootstrap servers instead of DHT crawling.
+    `server` and `client` modes connect to peers found through the DHT. Some hosting providers (notably Hetzner and OVH) can flag this as network scanning and may send abuse warnings or suspend the server. On such providers, run `p2p_dht_mode = off` — the node still participates fully in block and transaction propagation via topics, using peer address exchange through the bootstrap servers instead of the DHT.
 
-In `server` mode, DHT maintenance overhead can be tuned with `p2p_dht_cleanup_interval` (default `24h`).
+In `server` mode, the provider records a node stores (which peer is on which topic) are limited to 100,000 in total and 64 per peer. Records expire after 48 hours. `p2p_dht_cleanup_interval` (default `24h`) sets how often the expired ones are removed.
+
+!!! note "Upgrading from a release that used the public IPFS DHT"
+    A node on the older release and a node on this one cannot find each other through the DHT until both are upgraded. Messages still pass between them through a peer that both are connected to and that subscribes to the topic. Upgrade bootstrap nodes first. Nodes with `p2p_dht_mode = off` do not use the DHT.
 
 ## Joining the DNS Bootstrap Pool
 
