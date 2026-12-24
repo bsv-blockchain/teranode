@@ -1080,14 +1080,25 @@ func TestWriteCreatingParentLanePositionsOverTheLimit(t *testing.T) {
 	})
 }
 
-// setFailingBlobStore fails every write.
-type setFailingBlobStore struct{ blob.Store }
+// setFailingBlobStore fails every write, after before when it is set.
+type setFailingBlobStore struct {
+	blob.Store
+	before func()
+}
 
-func (setFailingBlobStore) Set(context.Context, []byte, fileformat.FileType, []byte, ...options.FileOption) error {
+func (s setFailingBlobStore) Set(context.Context, []byte, fileformat.FileType, []byte, ...options.FileOption) error {
+	if s.before != nil {
+		s.before()
+	}
+
 	return errors.NewStorageError("blob store unavailable")
 }
 
-func (setFailingBlobStore) SetFromReader(context.Context, []byte, fileformat.FileType, io.ReadCloser, ...options.FileOption) error {
+func (s setFailingBlobStore) SetFromReader(context.Context, []byte, fileformat.FileType, io.ReadCloser, ...options.FileOption) error {
+	if s.before != nil {
+		s.before()
+	}
+
 	return errors.NewStorageError("blob store unavailable")
 }
 
@@ -1232,6 +1243,80 @@ func TestCreateStoppedBesideItsPartsIsFinishedByARepeat(t *testing.T) {
 					requireLaneParts(t, client, store, child, limit, 0, want)
 				})
 			}
+		}
+	}
+}
+
+// A create that fails to write under a live lock stored nothing, so its caller may reverse its
+// spends. Once the lock has run out another create may have stored the transaction.
+func TestCreateFailedBesideItsPartsMarksOnlyALapsedLock(t *testing.T) {
+	ctx := context.Background()
+	tSettings := laneShadowTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	const (
+		limit     = 2
+		shortLife = 3 * time.Second
+	)
+
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(limit))
+
+	seed := uint32(6_000)
+
+	for _, fail := range []string{"body", "parts", "whole batch", "master record"} {
+		for _, lapsed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, lock lapsed %v", fail, lapsed), func(t *testing.T) {
+				seed += 10
+				child, _, want := wideChild(t, ctx, client, store, seed, 5, 1)
+				opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed))), utxo.WithParentLanePositions(want)}
+				master := masterRecordKey(t, store, child.TxIDChainHash())
+				failsAt := master
+
+				if fail == "parts" {
+					failsAt = lanePartKey(t, store, child.TxIDChainHash(), 0, 0)
+				}
+
+				wait := func() {}
+
+				if lapsed {
+					t.Cleanup(teranodeaerospike.SetCreationLockLife(shortLife))
+
+					wait = func() { time.Sleep(shortLife) }
+				}
+
+				if fail == "body" {
+					store.SetExternalStore(setFailingBlobStore{Store: memory.New(), before: wait})
+					t.Cleanup(func() { store.SetExternalStore(memory.New()) })
+				}
+
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					if !slices.Equal(records[0].BatchRec().Key.Digest(), failsAt.Digest()) {
+						return client.BatchOperate(policy, records)
+					}
+
+					wait()
+
+					refused := &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}
+					records[0].BatchRec().Err = refused
+
+					if fail == "master record" {
+						return nil
+					}
+
+					return refused
+				})
+				t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+				_, err := store.Create(ctx, child, 101, opts...)
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.Equal(t, lapsed, utxo.IsCreateOutcomeUnknown(err), "%v", err)
+
+				exists, existsErr := client.Exists(nil, master)
+				require.NoError(t, existsErr)
+				require.False(t, exists, "no master")
+			})
 		}
 	}
 }
