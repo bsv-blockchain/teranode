@@ -493,14 +493,26 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 
 		lanes[r.Lane] = true
 
-		if _, err = tx.ExecContext(ctx,
-			`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
-			int(r.Lane), height,
-		); err != nil {
+		if err = deleteLaneFloorsFrom(ctx, tx, r.Lane, height); err != nil {
 			return floorDeleteError(err, "delete lane %d floors at or above block %d", r.Lane, blockID)
 		}
 	}
 
+	return addLateRows(ctx, tx, fmt.Sprintf("block %d", blockID))
+}
+
+// deleteLaneFloorsFrom deletes a lane's floors anchored at a block of at least height.
+func deleteLaneFloorsFrom(ctx context.Context, tx *sql.Tx, laneNum uint8, height int64) error {
+	_, err := tx.ExecContext(ctx,
+		`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
+		int(laneNum), height)
+
+	return err
+}
+
+// addLateRows adds one to the late-rows count, in the transaction of the late insert, which holds the
+// floor lock. what names the insert in the error.
+func addLateRows(ctx context.Context, tx *sql.Tx, what string) error {
 	count, err := laneLateRows(ctx, tx)
 	if err != nil {
 		return err
@@ -513,7 +525,7 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 		`INSERT INTO state (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP`,
 		laneLateRowsKey, data[:],
 	); err != nil {
-		return errors.NewStorageError("count block %d's late lane map rows", blockID, err)
+		return storageTxError(err, "count %s's late lane map rows", what)
 	}
 
 	return nil
@@ -551,7 +563,7 @@ func (s *SQL) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum u
 
 	existing, err := queryLaneMapRows(ctx, tx, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE block_id = $1 AND lane = $2 ORDER BY first`, int64(blockID), int(laneNum))
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, asStorageError(err, "lane map addition for block %d", blockID)
 	}
 
 	union := roaring64.New()
@@ -710,7 +722,7 @@ func sortRows(rows []lane.MapRow) {
 func (s *SQL) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
 	got, err := queryLaneMapRows(ctx, s.db, `SELECT block_id, lane, first, last, first_hole, tag, hole_data FROM lane_map WHERE block_id = $1 ORDER BY lane, first`, int64(blockID))
 	if err != nil {
-		return nil, err
+		return nil, asStorageError(err, "read the lane map rows of block %d", blockID)
 	}
 
 	rows := make([]lane.MapRow, len(got))
@@ -731,7 +743,9 @@ func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above u
 		return nil, errors.NewProcessingError("position %d is past the largest floor, %d", above, uint64(lane.MaxPosition)+1)
 	}
 
-	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND m.last > $2 AND b.height <= $3 ORDER BY m.block_id, m.first`, int(laneNum), positionArg(above), int64(maxHeight))
+	rows, err := queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND m.last > $2 AND b.height <= $3 ORDER BY m.block_id, m.first`, int(laneNum), positionArg(above), int64(maxHeight))
+
+	return rows, asStorageError(err, "read the lane %d map rows ending above position %d", laneNum, above)
 }
 
 // LaneMapRowsEndingAboveFloors returns, for each of several lanes, what LaneMapRowsEndingAbove
@@ -776,11 +790,13 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 		return out, nil
 	}
 
-	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data
+	rows, err := queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data
 		FROM unnest($1::int[], $2::bigint[], $3::bigint[]) AS q(lane, above, max_height)
 		JOIN lane_map m ON m.lane = q.lane AND m.last > q.above
 		JOIN blocks b ON b.id = m.block_id AND b.height <= q.max_height
 		ORDER BY m.lane, m.block_id, m.first`, lanes, above, maxHeights)
+
+	return rows, asStorageError(err, "read the map rows of %d lanes ending above their floors", len(bounds))
 }
 
 // NewestLaneFloors returns each lane's newest floor anchored below belowHeight (by height, then by
@@ -1308,7 +1324,7 @@ type queryer interface {
 func queryLaneMapRows(ctx context.Context, q queryer, query string, args ...any) ([]lane.BlockMapRow, error) {
 	res, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, errors.NewStorageError("query lane map rows", err)
+		return nil, storageTxError(err, "query lane map rows")
 	}
 
 	defer func() { _ = res.Close() }()
@@ -1323,7 +1339,7 @@ func queryLaneMapRows(ctx context.Context, q queryer, query string, args ...any)
 		)
 
 		if err = res.Scan(&blockID, &laneNum, &first, &last, &firstHole, &tag, &holeData); err != nil {
-			return nil, errors.NewStorageError("scan lane map row", err)
+			return nil, storageTxError(err, "scan lane map row")
 		}
 
 		if blockID < 0 || blockID > int64(^uint32(0)) || laneNum < 0 || laneNum > lane.MaxLane || tag < 0 || tag > 255 || first < 0 || last < 0 || firstHole < 0 {
@@ -1354,7 +1370,7 @@ func queryLaneMapRows(ctx context.Context, q queryer, query string, args ...any)
 	}
 
 	if err = res.Err(); err != nil {
-		return nil, errors.NewStorageError("read lane map rows", err)
+		return nil, storageTxError(err, "read lane map rows")
 	}
 
 	return out, nil

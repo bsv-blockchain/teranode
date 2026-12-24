@@ -845,10 +845,7 @@ type execQuerier interface {
 //   - error: Any error encountered during the operation, including validation failures. A
 //     failed INSERT returns the driver's error unwrapped; StoreBlock types it
 func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool) (uint64, uint32, []byte, bool, uint64, error) {
-	var (
-		coinbaseTxID string
-		q            string
-	)
+	var coinbaseTxID string
 
 	if block.CoinbaseTx != nil {
 		coinbaseTxID = block.CoinbaseTx.TxID()
@@ -859,6 +856,32 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		s.logger.Errorf("[StoreBlock] Failed to get previous block data for block %s: %v", block.Hash().String(), err)
 		return 0, 0, nil, false, 0, err
 	}
+
+	return s.storeBlockOnParent(ctx, exec, block, peerID, storeBlockOptions, onMainChain, storeBlockParent{
+		genesis: genesis, height: height, id: previousBlockID, chainWork: previousChainWork, invalid: previousBlockInvalid,
+	}, false)
+}
+
+// storeBlockParent is what storeBlock reads about a block's parent (getPreviousBlockData): whether the
+// block is the genesis block, the block's own height, and the parent's ID, chain work and invalid flag.
+type storeBlockParent struct {
+	genesis   bool
+	height    uint32
+	id        uint64
+	chainWork []byte
+	invalid   bool
+}
+
+// storeBlockOnParent is storeBlock from the point where the parent's facts are known: it validates
+// the block against them and writes the row. A run of blocks that extend one another
+// (StoreSeedHeaders) carries each parent's facts over from the block before and so makes no read
+// for them. skipReservationCheck leaves out the check for a reservation of the block's hash
+// (refuseUnfinishedQuickValidation), for a caller that has made it for every block already. The
+// results are storeBlock's.
+func (s *SQL) storeBlockOnParent(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool, parent storeBlockParent, skipReservationCheck bool) (uint64, uint32, []byte, bool, uint64, error) {
+	var q string
+
+	genesis, height, previousBlockID, previousChainWork, previousBlockInvalid := parent.genesis, parent.height, parent.id, parent.chainWork, parent.invalid
 
 	storeAsInvalid := previousBlockInvalid || storeBlockOptions.Invalid
 
@@ -929,7 +952,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	// A block stored without an id while a reservation for its hash is visible and the block is not
 	// stored is refused, valid or invalid, at a height quick validation runs at. Above it no quick
 	// validation took the reservation. See refuseUnfinishedQuickValidation.
-	if !useCustomID && !genesis && height <= s.quickValidationTopHeight() {
+	if !useCustomID && !genesis && !skipReservationCheck && height <= s.quickValidationTopHeight() {
 		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
 			return 0, 0, nil, false, 0, err
 		}
@@ -1596,6 +1619,32 @@ func (s *SQL) calculateMedianTimePastForHeight(ctx context.Context, height uint3
 // only following the chain that the current block is being built on, rather than
 // querying by height range which can return timestamps from competing fork blocks.
 func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockID uint64, count int) ([]uint32, error) {
+	rows, err := s.fetchBlockTimestampRows(ctx, startBlockID, count)
+	if err != nil {
+		return nil, err
+	}
+
+	timestamps := make([]uint32, len(rows))
+
+	for i, r := range rows {
+		// These rows are committed ancestors of the block being stored, so caching them is safe
+		// whether or not that block's own write commits.
+		s.blockTimestampCache.Add(r.id, r.parentID, r.blockTime)
+		timestamps[i] = r.blockTime
+	}
+
+	return timestamps, nil
+}
+
+// timestampRow is one block of fetchBlockTimestampRows.
+type timestampRow struct {
+	id, parentID uint64
+	blockTime    uint32
+}
+
+// fetchBlockTimestampRows walks back through the parent_id chain from startBlockID for count blocks
+// and returns each block's ID, parent ID and timestamp, oldest first. It does not touch the cache.
+func (s *SQL) fetchBlockTimestampRows(ctx context.Context, startBlockID uint64, count int) ([]timestampRow, error) {
 	q := `
 		WITH RECURSIVE chain AS (
 			SELECT id, block_time, parent_id, 1 AS depth
@@ -1616,32 +1665,27 @@ func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockI
 	}
 	defer rows.Close()
 
-	timestamps := make([]uint32, 0, count)
-	for rows.Next() {
-		var (
-			id, parentID uint64
-			blockTime    uint32
-		)
+	out := make([]timestampRow, 0, count)
 
-		if err := rows.Scan(&id, &parentID, &blockTime); err != nil {
+	for rows.Next() {
+		var r timestampRow
+
+		if err := rows.Scan(&r.id, &r.parentID, &r.blockTime); err != nil {
 			return nil, errors.NewStorageError("failed to scan block timestamp", err)
 		}
 
-		// These rows are committed ancestors of the block being stored, so caching them is safe
-		// whether or not that block's own write commits.
-		s.blockTimestampCache.Add(id, parentID, blockTime)
-		timestamps = append(timestamps, blockTime)
+		out = append(out, r)
 	}
 
 	if err := rows.Err(); err != nil {
 		return nil, errors.NewStorageError("error iterating block timestamps", err)
 	}
 
-	if len(timestamps) != count {
-		return nil, errors.NewStorageError("expected %d timestamps walking parent chain from block ID %d, got %d", count, startBlockID, len(timestamps))
+	if len(out) != count {
+		return nil, errors.NewStorageError("expected %d timestamps walking parent chain from block ID %d, got %d", count, startBlockID, len(out))
 	}
 
-	return timestamps, nil
+	return out, nil
 }
 
 // calculateMTPFromTimestamps computes the Median Time Past from a slice of

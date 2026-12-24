@@ -91,8 +91,8 @@ const (
 	ReasonNoRows        = "no_rows"
 	ReasonSpenderUnread = "spender_unread"
 	// ReasonCoinbase is a coinbase parent with a valid position outside the coinbase lane that no
-	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one the
-	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
+	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one an
+	// older seeder imported. The mined step does not list such a position, so the rule cannot say it is
 	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
 )

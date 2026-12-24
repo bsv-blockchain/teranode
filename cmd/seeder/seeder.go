@@ -113,7 +113,8 @@ func usage(msg string) {
 //
 // Side effects:
 //   - Starts a profiler server.
-//   - Processes headers and UTXOs concurrently.
+//   - Processes headers and UTXOs concurrently, except that the headers go first at utxostore_laneMigration
+//     shadow and lanes, and on SQLite at off when the store already holds an earlier seed's records.
 //   - Handles system signals for graceful termination.
 //   - Prints messages to stdout.
 //
@@ -182,8 +183,9 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	}
 
 	// expectedUTXOSetSHA256 is set for a compressed UTXO set only: its checksum
-	// is checked in the import pass itself, since checking it first would
-	// decompress the whole set once more before the import begins. A run that
+	// is checked in each import pass, since a separate check first would
+	// decompress the whole set once more. At shadow and lanes, prepareSeedLanes
+	// also checks it in its counting read, before any record is stored. A run that
 	// does not import reads the set through the hash instead (processUTXOs).
 	var expectedUTXOSetSHA256 string
 
@@ -299,15 +301,39 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}
 	}
 
-	// At shadow the UTXO pass writes lane state to the blockchain store, and at off it clears the
-	// done records a shadow seed of the same snapshot left. On SQLite, whose shared cache fails a
-	// second writer with a table lock instead of making it wait, the header pass then finishes first.
+	// A plain run over a store that shows an earlier import is refused here, before the header pass
+	// has run for minutes. processUTXOs makes the same checks again, where it decides whether to skip the import.
+	importSkipped := false
+
+	if !skipUTXOs && !force && !recoverCheckpoint {
+		var err error
+
+		if importSkipped, err = refuseBeforeHeaders(ctx, logger, appSettings, blockchainStore); err != nil {
+			return err
+		}
+	}
+
+	// A run that will import at a step that stamps lane positions has the UTXO pass's setting
+	// refusals made here too, before the header pass has run for minutes. processUTXOs makes them
+	// again: the stores can change during the header pass. At off the two passes start together
+	// as before.
+	if !skipUTXOs && !recoverCheckpoint && !importSkipped && appSettings.UtxoStore.LaneMigration.Stamps() {
+		if err := refuseSeedBeforeHeaders(ctx, logger, appSettings); err != nil {
+			return err
+		}
+	}
+
+	// At shadow the UTXO pass needs the block IDs the header pass stores, on any engine, so the
+	// header pass finishes first and a failure in it stops the run before any UTXO work. At off the
+	// import clears the done records a shadow seed of the same snapshot left. On SQLite, whose shared
+	// cache fails a second writer with a table lock instead of making it wait, the header pass then
+	// finishes first too.
 	headersFirst := false
 
-	if !skipUTXOs && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
+	if !skipUTXOs {
 		headersFirst = appSettings.UtxoStore.LaneMigration.Stamps()
 
-		if !headersFirst {
+		if !headersFirst && strings.HasPrefix(appSettings.BlockChain.StoreURL.Scheme, "sqlite") {
 			var err error
 
 			if headersFirst, err = holdsSeedRecords(ctx, blockchainStore, utxoFile); err != nil {
@@ -414,7 +440,7 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		}
 
 		if utxoTip.lanes != nil {
-			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip); err != nil {
+			if err := writeSeededRows(ctx, logger, blockchainStore, utxoTip.lanes, utxoTip, appSettings.LaneDepth()); err != nil {
 				return errors.NewProcessingError("seeder failed to write the seeded lane rows", err)
 			}
 		}
@@ -429,6 +455,90 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 	}
 
 	return nil
+}
+
+// seedHeadersBatch is how many headers processHeaders hands a seedHeaderStorer at a time. A variable
+// only so a test can lower it. On the 980,601 mainnet headers 10,000 was no faster than 1,000, and a
+// smaller batch stays further inside its time limit.
+var seedHeadersBatch = 1000
+
+// seedHeaderStorer is a blockchain store that stores a run of headers in one transaction. The SQL
+// store has it; a wrapper that embeds blockchain.Store does not show it, and its headers go through
+// StoreBlock.
+type seedHeaderStorer interface {
+	StoreSeedHeaders(ctx context.Context, blocks []*model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) (bool, error)
+}
+
+// seedHeaderOptions are the options the header pass stores every block with.
+func seedHeaderOptions() []blockchainoptions.StoreBlockOption {
+	return []blockchainoptions.StoreBlockOption{
+		blockchainoptions.WithMinedSet(true),
+		blockchainoptions.WithSubtreesSet(true),
+		blockchainoptions.WithPersistedAt(), // Mark as persisted now, since we're seeding and the block persister won't be able to do it later
+	}
+}
+
+// storeHeaders stores the blocks, which are a run of the snapshot's chain in order. A store with
+// StoreSeedHeaders is tried first, with one seederDBTimeout for the whole call; when it has none, or
+// answers false because the run cannot be stored that way, each block goes through StoreBlock, each
+// with a seederDBTimeout of its own. A call that runs out of time is an error that says so, and is
+// never read as ErrBlockExists, which a block already stored may be answered with.
+func storeHeaders(ctx context.Context, blockchainStore blockchain.Store, blocks []*model.Block) error {
+	if storer, ok := blockchainStore.(seedHeaderStorer); ok {
+		var stored bool
+
+		timedOut, err := runBounded(ctx, func(ctx context.Context) error {
+			var storeErr error
+
+			stored, storeErr = storer.StoreSeedHeaders(ctx, blocks, "headers", seedHeaderOptions()...)
+
+			return storeErr
+		})
+
+		switch {
+		case timedOut:
+			return errors.NewProcessingError("storing the headers at heights %d to %d ran out of time after %s; a re-run skips the ones that are stored", blocks[0].Height, blocks[len(blocks)-1].Height, seederDBTimeout, err)
+		case err != nil && !errors.Is(err, errors.ErrBlockExists):
+			// An error that says a block exists leaves nothing written: the blocks go through
+			// StoreBlock, which skips what is stored.
+			return errors.NewProcessingError("failed to add blocks", err)
+		case err == nil && stored:
+			return nil
+		}
+	}
+
+	for _, block := range blocks {
+		timedOut, err := runBounded(ctx, func(ctx context.Context) error {
+			_, _, storeErr := blockchainStore.StoreBlock(ctx, block, "headers", seedHeaderOptions()...)
+
+			return storeErr
+		})
+
+		switch {
+		case timedOut:
+			return errors.NewProcessingError("storing the header at height %d ran out of time after %s", block.Height, seederDBTimeout, err)
+		case err != nil && !errors.Is(err, errors.ErrBlockExists):
+			return errors.NewProcessingError("failed to add block", err)
+		}
+		// ErrBlockExists is not fatal: a prior run already stored this block
+		// (e.g. a -force re-run after the header pass rejected a bad file), so
+		// storing it again is an idempotent replay.
+	}
+
+	return nil
+}
+
+// runBounded is withDBTimeout that also reports timedOut: true when the call returns an error and
+// its context's Err is context.DeadlineExceeded at that moment, whatever the error itself is.
+func runBounded(ctx context.Context, fn func(ctx context.Context) error) (timedOut bool, err error) {
+	err = withDBTimeout(ctx, func(ctx context.Context) error {
+		callErr := fn(ctx)
+		timedOut = callErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+
+		return callErr
+	})
+
+	return timedOut, err
 }
 
 // processHeaders reads the UTXO headers from a file and stores them in the blockchain store.
@@ -494,9 +604,42 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 
 	var blockIndex *utxopersister.BlockIndex
 
+	// The blocks are stored seedHeadersBatch at a time, by a store that can (seedHeaderStorer), and
+	// one by one by StoreBlock otherwise. A batch is stored before the record count is checked below,
+	// so the count of persisted blocks that message gives stays true.
+	batch := make([]*model.Block, 0, seedHeadersBatch)
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+
+		if flushErr := storeHeaders(ctx, blockchainStore, batch); flushErr != nil {
+			return flushErr
+		}
+
+		for _, block := range batch {
+			headersProcessed++
+			txCount += block.TransactionCount
+
+			if block.Height%10000 == 0 {
+				fmt.Printf("Processed to block height %d\n", block.Height)
+			}
+		}
+
+		batch = batch[:0]
+
+		return nil
+	}
+
 	for {
 		blockIndex, err = utxopersister.NewUTXOHeaderFromReader(reader, isV1)
 		if err != nil {
+			// The blocks read before the end or the error are stored either way.
+			if flushErr := flush(); flushErr != nil {
+				return flushErr
+			}
+
 			if errors.Is(err, io.EOF) {
 				break
 			}
@@ -511,33 +654,17 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 			continue
 		}
 
-		block := &model.Block{
+		batch = append(batch, &model.Block{
 			Header:           blockIndex.BlockHeader,
 			CoinbaseTx:       blockIndex.CoinbaseTx,
 			TransactionCount: blockIndex.TxCount,
 			Height:           blockIndex.Height,
-		}
+		})
 
-		_, _, err = blockchainStore.StoreBlock(
-			ctx,
-			block,
-			"headers",
-			blockchainoptions.WithMinedSet(true),
-			blockchainoptions.WithSubtreesSet(true),
-			blockchainoptions.WithPersistedAt(), // Mark as persisted now, since we're seeding and the block persister won't be able to do it later
-		)
-		if err != nil && !errors.Is(err, errors.ErrBlockExists) {
-			return errors.NewProcessingError("failed to add block", err)
-		}
-		// ErrBlockExists is not fatal: a prior run already stored this block
-		// (e.g. a -force re-run after the header pass rejected a bad file), so
-		// storing it again is an idempotent replay.
-
-		headersProcessed++
-		txCount += blockIndex.TxCount
-
-		if blockIndex.Height%10000 == 0 {
-			fmt.Printf("Processed to block height %d\n", blockIndex.Height)
+		if len(batch) == seedHeadersBatch {
+			if err = flush(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -559,25 +686,21 @@ func processHeaders(ctx context.Context, logger ulogger.Logger, blockchainStore 
 	return nil
 }
 
-// processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
-// When expectedSHA256 is set, the import also hashes the uncompressed set and
-// fails on a mismatch before marking the seed complete.
-//
-//nolint:gocognit // Requires refactoring to reduce cognitive complexity
-func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile, headersFile string, force, recoverCheckpoint bool, expectedSHA256 string) (*utxoSetTip, error) {
+// openSeedBlockStore opens the block store the seed's records live in.
+func openSeedBlockStore(logger ulogger.Logger, appSettings *settings.Settings) (blob.Store, error) {
 	blockStoreURL := appSettings.Block.BlockStore
 	if blockStoreURL == nil {
 		return nil, errors.NewConfigurationError("blockstore URL not found in config")
 	}
 
-	var err error
-
 	hashPrefix := -2
 
 	if blockStoreURL.Query().Get("hashPrefix") != "" {
+		var err error
+
 		hashPrefix, err = strconv.Atoi(blockStoreURL.Query().Get("hashPrefix"))
 		if err != nil {
-			panic(err)
+			return nil, errors.NewConfigurationError("the blockstore URL's hashPrefix is not a number")
 		}
 	}
 
@@ -586,6 +709,165 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	blockStore, err := blob.NewStore(logger, blockStoreURL, options.WithHashPrefix(hashPrefix))
 	if err != nil {
 		return nil, errors.NewStorageError("failed to create blockStore", err)
+	}
+
+	return blockStore, nil
+}
+
+// refuseBeforeHeaders refuses a plain run over a store that shows an earlier import, as the UTXO
+// pass would, so the refusal comes before the header pass starts. It returns whether the import
+// would be skipped; a completed seed goes on, headers included.
+func refuseBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store) (bool, error) {
+	blockStore, err := openSeedBlockStore(logger, appSettings)
+	if err != nil {
+		return false, err
+	}
+
+	if err = refuseAfterIncompleteImport(ctx, blockStore); err != nil {
+		return false, err
+	}
+
+	return checkSkipUTXOImport(ctx, blockStore, blockchainStore)
+}
+
+// refuseSeedBeforeHeaders makes the refusals the UTXO pass would make for a run that will import
+// at a step that stamps lane positions, before the header pass: a UTXO store that cannot be opened
+// for the seed, one without its lane columns, skipStore, and worker counts out of range. The caller
+// leaves it out for a run that will not import.
+//
+// It opens the store from a copy of appSettings, so the run's own settings are tuned in one place,
+// processUTXOs. It writes nothing beyond what opening the store does, and closes the store before the
+// header pass starts. processUTXOs makes every check again.
+func refuseSeedBeforeHeaders(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
+	if err := refuseSkipStoreAtShadow(); err != nil {
+		return err
+	}
+
+	if err := checkWorkerCounts(seedWorkerCounts(seedExternalStoreConcurrency())); err != nil {
+		return err
+	}
+
+	probe := *appSettings
+
+	utxoStore, _, err := openSeedUTXOStore(ctx, logger, &probe)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if closeErr := utxoStore.Close(ctx); closeErr != nil {
+			logger.Warnf("closing the UTXO store opened to check the seed's settings failed: %v", closeErr)
+		}
+	}()
+
+	return checkLaneSchema(ctx, utxoStore)
+}
+
+// refuseSkipStoreAtShadow refuses skipStore at a step that stamps lane positions: it writes
+// nothing, and the import would then be recorded as done and its rows written for records that
+// were never stored.
+func refuseSkipStoreAtShadow() error {
+	if gocore.Config().GetBool("skipStore", false) {
+		return errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
+	}
+
+	return nil
+}
+
+// seedExternalStoreConcurrency is the concurrency limit of the UTXO store's external blob store
+// during a seed.
+func seedExternalStoreConcurrency() int {
+	concurrency, _ := gocore.Config().GetInt("seeder_externalStoreConcurrency", 256)
+
+	return concurrency
+}
+
+// seedWorkerCounts reads the worker counts of the import's two passes.
+func seedWorkerCounts(externalStoreConcurrency int) (workerCount, multiRecordWorkerCount int) {
+	// Multi-record txs go through a much slower create path, so they get their
+	// own pass (see importUTXOSet). Their workers only wait on the external
+	// store semaphore beyond its size, so the default matches it.
+	defaultMultiRecordWorkers := externalStoreConcurrency
+	if defaultMultiRecordWorkers <= 0 {
+		defaultMultiRecordWorkers = 1024
+	}
+
+	// Each worker blocks until its create has been written, so workerCount is
+	// the number of txs in flight. It must comfortably exceed the store batch
+	// size (utxostore_storeBatcherSize) for batches to fill instead of flushing
+	// on the batch timer; 16384 was the measured knee against Aerospike.
+	workerCount, _ = gocore.Config().GetInt("workerCount", 16384)
+	multiRecordWorkerCount, _ = gocore.Config().GetInt("multiRecordWorkerCount", defaultMultiRecordWorkers)
+
+	return workerCount, multiRecordWorkerCount
+}
+
+// checkWorkerCounts refuses worker counts importUTXOSet cannot run with.
+func checkWorkerCounts(workerCount, multiRecordWorkerCount int) error {
+	if workerCount < 1 || multiRecordWorkerCount < 1 || workerCount > maxWorkerCount || multiRecordWorkerCount > maxWorkerCount {
+		return errors.NewConfigurationError("workerCount (%d) and multiRecordWorkerCount (%d) must both be between 1 and %d", workerCount, multiRecordWorkerCount, maxWorkerCount)
+	}
+
+	return nil
+}
+
+// openSeedUTXOStore tunes appSettings for a seed (the UTXO store URL and its external store
+// concurrency), opens the UTXO store and probes the final filesystem sync. It returns the store and
+// the directory to sync after the import, "" when none is needed. It changes appSettings, so a check
+// that only opens the store passes a copy.
+func openSeedUTXOStore(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (utxo.Store, string, error) {
+	// Seeding-only store tuning. The default "data" still fsyncs each external
+	// blob's content but skips the per-blob directory fsync: after a host crash
+	// a blob is either complete or its name is gone, and a re-run rewrites the
+	// missing ones. One syncfs of the external store before lastProcessed.dat is
+	// written makes the directory entries of the completed seed durable. See
+	// seedingExternalStoreURL for what is (not) changed.
+	fsyncMode, _ := gocore.Config().Get("seeder_externalStoreFsyncMode", "data")
+
+	storeURL, syncPath, err := seedingExternalStoreURL(appSettings.UtxoStore.UtxoStore, fsyncMode)
+	if err != nil {
+		return nil, "", err
+	}
+
+	appSettings.UtxoStore.UtxoStore = storeURL
+
+	if resumeUnsafeAfterHostCrash(storeURL) {
+		logger.Warnf("External store fsyncMode is none: if the host crashes during this seed, wipe the UTXO store and re-run with -force; a plain re-run can keep partially written blobs")
+	}
+
+	externalStoreConcurrency := seedExternalStoreConcurrency()
+	appSettings.UtxoStore.ExternalStoreConcurrency = externalStoreConcurrency
+
+	logger.Infof("Using utxostore at %s with external store concurrency %d", urlutil.Redact(appSettings.UtxoStore.UtxoStore), externalStoreConcurrency)
+
+	utxoStore, err := utxofactory.NewStore(ctx, logger, appSettings, "seeder", false)
+	if err != nil {
+		return nil, "", errors.NewStorageError("failed to create utxostore", err)
+	}
+
+	// Probe the final sync now (the store has created its directory), so an
+	// unsupported platform or an unusable path fails before hours of import
+	// rather than just before lastProcessed.dat.
+	if syncPath != "" {
+		if err = syncExternalStore(syncPath); err != nil {
+			_ = utxoStore.Close(ctx)
+
+			return nil, "", errors.NewStorageError("cannot sync the external store filesystem at %s", syncPath, err)
+		}
+	}
+
+	return utxoStore, syncPath, nil
+}
+
+// processUTXOs reads the UTXO set from a file and stores it in the UTXO store.
+// When expectedSHA256 is set, the import also hashes the uncompressed set and
+// fails on a mismatch before marking the seed complete.
+//
+//nolint:gocognit // Requires refactoring to reduce cognitive complexity
+func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings, blockchainStore blockchain.Store, utxoFile, headersFile string, force, recoverCheckpoint bool, expectedSHA256 string) (*utxoSetTip, error) {
+	blockStore, err := openSeedBlockStore(logger, appSettings)
+	if err != nil {
+		return nil, err
 	}
 
 	switch {
@@ -643,7 +925,7 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 
 		// The earlier run imported with these positions but stopped before its rows, which go
 		// with the checkpoint, so they are written now.
-		if tip.lanes, err = recordedSeedLanes(ctx, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
+		if tip.lanes, err = recordedSeedLanes(ctx, logger, blockchainStore, utxoFile, tip.hash, recorded); err != nil {
 			return nil, err
 		}
 
@@ -694,45 +976,12 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 		}
 	}
 
-	// Seeding-only store tuning. The default "data" still fsyncs each external
-	// blob's content but skips the per-blob directory fsync: after a host crash
-	// a blob is either complete or its name is gone, and a re-run rewrites the
-	// missing ones. One syncfs of the external store before lastProcessed.dat is
-	// written makes the directory entries of the completed seed durable. See
-	// seedingExternalStoreURL for what is (not) changed.
-	fsyncMode, _ := gocore.Config().Get("seeder_externalStoreFsyncMode", "data")
-
-	storeURL, syncPath, err := seedingExternalStoreURL(appSettings.UtxoStore.UtxoStore, fsyncMode)
+	utxoStore, syncPath, err := openSeedUTXOStore(ctx, logger, appSettings)
 	if err != nil {
 		return nil, err
 	}
 
-	appSettings.UtxoStore.UtxoStore = storeURL
-
-	if resumeUnsafeAfterHostCrash(storeURL) {
-		logger.Warnf("External store fsyncMode is none: if the host crashes during this seed, wipe the UTXO store and re-run with -force; a plain re-run can keep partially written blobs")
-	}
-
-	externalStoreConcurrency, _ := gocore.Config().GetInt("seeder_externalStoreConcurrency", 256)
-	appSettings.UtxoStore.ExternalStoreConcurrency = externalStoreConcurrency
-
-	logger.Infof("Using utxostore at %s with external store concurrency %d", urlutil.Redact(appSettings.UtxoStore.UtxoStore), externalStoreConcurrency)
-
-	var utxoStore utxo.Store
-
-	utxoStore, err = utxofactory.NewStore(ctx, logger, appSettings, "seeder", false)
-	if err != nil {
-		return nil, errors.NewStorageError("failed to create utxostore", err)
-	}
-
-	// Probe the final sync now (the store has created its directory), so an
-	// unsupported platform or an unusable path fails before hours of import
-	// rather than just before lastProcessed.dat.
-	if syncPath != "" {
-		if err = syncExternalStore(syncPath); err != nil {
-			return nil, errors.NewStorageError("cannot sync the external store filesystem at %s", syncPath, err)
-		}
-	}
+	externalStoreConcurrency := appSettings.UtxoStore.ExternalStoreConcurrency
 
 	// Recover the authoritative coinbase transactions from the V2 utxo-headers
 	// file. The UTXO set only records outputs, so a coinbase rebuilt from it
@@ -770,30 +1019,17 @@ func processUTXOs(ctx context.Context, logger ulogger.Logger, appSettings *setti
 	if appSettings.UtxoStore.LaneMigration.Stamps() {
 		// skipStore writes nothing, and at shadow the import would then be recorded as done and
 		// its rows written for records that were never stored.
-		if gocore.Config().GetBool("skipStore", false) {
-			return nil, errors.NewConfigurationError("skipStore cannot be used at utxostore_laneMigration shadow")
+		if err = refuseSkipStoreAtShadow(); err != nil {
+			return nil, err
 		}
 
-		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash); err != nil {
+		if lanes, err = prepareSeedLanes(ctx, logger, appSettings, blockchainStore, utxoStore, utxoFile, hash, expectedSHA256); err != nil {
 			return nil, err
 		}
 	}
 
-	// Multi-record txs go through a much slower create path, so they get their
-	// own pass (see importUTXOSet). Their workers only wait on the external
-	// store semaphore beyond its size, so the default matches it.
-	defaultMultiRecordWorkers := externalStoreConcurrency
-	if defaultMultiRecordWorkers <= 0 {
-		defaultMultiRecordWorkers = 1024
-	}
-
 	channelSize, _ := gocore.Config().GetInt("channelSize", 1000)
-	// Each worker blocks until its create has been written, so workerCount is
-	// the number of txs in flight. It must comfortably exceed the store batch
-	// size (utxostore_storeBatcherSize) for batches to fill instead of flushing
-	// on the batch timer; 16384 was the measured knee against Aerospike.
-	workerCount, _ := gocore.Config().GetInt("workerCount", 16384)
-	multiRecordWorkerCount, _ := gocore.Config().GetInt("multiRecordWorkerCount", defaultMultiRecordWorkers)
+	workerCount, multiRecordWorkerCount := seedWorkerCounts(externalStoreConcurrency)
 
 	opts := importOptions{
 		workerCount:            workerCount,
@@ -1146,8 +1382,8 @@ type seedFrame struct {
 // fails after its last record when the hash does not match. Each pass opens
 // the files itself, so each must prove it read the bytes the sidecar names.
 func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store, utxoFile string, opts importOptions) error {
-	if opts.workerCount < 1 || opts.multiRecordWorkerCount < 1 || opts.workerCount > maxWorkerCount || opts.multiRecordWorkerCount > maxWorkerCount {
-		return errors.NewConfigurationError("workerCount (%d) and multiRecordWorkerCount (%d) must both be between 1 and %d", opts.workerCount, opts.multiRecordWorkerCount, maxWorkerCount)
+	if err := checkWorkerCounts(opts.workerCount, opts.multiRecordWorkerCount); err != nil {
+		return err
 	}
 
 	// A named pipe delivers each byte to one reader only, so two passes would
@@ -1224,6 +1460,10 @@ func importUTXOSet(ctx context.Context, logger ulogger.Logger, store utxo.Store,
 
 			pg.Go(func() error {
 				err := readUTXOFrames(pCtx, logger, s.footerSource(), s.reader, frameCh, name, send, positions)
+
+				// s.decoder.err is written by a read-ahead goroutine. A nil err means the
+				// reader saw the end of the stream, which reached it after that write,
+				// so reading it here is safe; it is not read when err is not nil.
 				if err == nil && s.decoder != nil && s.decoder.err != io.EOF {
 					err = errors.NewProcessingError("compressed UTXO set did not reach a clean decoder EOF", s.decoder.err)
 				}
@@ -1307,27 +1547,37 @@ func openUTXOSetFile(utxoFile string, hashIt bool) (*utxoSetStream, chainhash.Ha
 		return nil, hash, 0, err
 	}
 
-	reader := s.reader
+	hash, height, err = readUTXOSetHeader(s.reader)
+	if err != nil {
+		return fail(err)
+	}
+
+	return s, hash, height, nil
+}
+
+// readUTXOSetHeader reads the file header, tip hash, tip height and previous block hash from the
+// start of a UTXO set, and returns the tip's hash and height, leaving reader at the first record.
+func readUTXOSetHeader(reader io.Reader) (chainhash.Hash, uint32, error) {
+	var hash chainhash.Hash
 
 	header, err := fileformat.ReadHeader(reader)
 	if err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	if header.FileType() != fileformat.FileTypeUtxoSet {
-		return fail(errors.NewProcessingError("invalid file type: %s", header.FileType()))
+		return hash, 0, errors.NewProcessingError("invalid file type: %s", header.FileType())
 	}
 
 	// block hash (32) + height (4) + previous block hash (32)
 	var preamble [68]byte
 	if _, err = io.ReadFull(reader, preamble[:]); err != nil {
-		return fail(errors.NewProcessingError(errMsgFailedToReadUTXO, err))
+		return hash, 0, errors.NewProcessingError(errMsgFailedToReadUTXO, err)
 	}
 
 	copy(hash[:], preamble[:32])
-	height = binary.LittleEndian.Uint32(preamble[32:36])
 
-	return s, hash, height, nil
+	return hash, binary.LittleEndian.Uint32(preamble[32:36]), nil
 }
 
 // syncExternalStore is syncFilesystem, held in a variable so a test can make the
@@ -1859,9 +2109,18 @@ func newBlockchainStore(logger ulogger.Logger, appSettings *settings.Settings) (
 
 // blockAssemblerStateExists reports whether a BlockAssembler checkpoint is
 // already persisted in the blockchain store. A missing checkpoint is the normal
-// state of an unseeded node and is not treated as an error.
+// state of an unseeded node and is not treated as an error. A read that runs out of time is an
+// error, never "no state": the seed stops rather than import over a checkpoint it could not read.
 func blockAssemblerStateExists(ctx context.Context, store blockchain.Store) (bool, error) {
-	data, err := store.GetState(ctx, blockassembly.StateKey)
+	var data []byte
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		data, getErr = store.GetState(ctx, blockassembly.StateKey)
+
+		return getErr
+	})
 	if err != nil {
 		if isNoState(err) {
 			return false, nil
@@ -1916,12 +2175,23 @@ func isNoState(err error) bool {
 // seed is inconsistent and we refuse to write, rather than let block assembly
 // adopt a header the node has no record of.
 func writeBlockAssemblerState(ctx context.Context, logger ulogger.Logger, store blockchain.Store, tip *utxoSetTip) error {
-	header, _, err := store.GetBlockHeader(ctx, &tip.hash)
+	var header *model.BlockHeader
+
+	err := withDBTimeout(ctx, func(ctx context.Context) error {
+		var getErr error
+
+		header, _, getErr = store.GetBlockHeader(ctx, &tip.hash)
+
+		return getErr
+	})
 	if err != nil {
 		return errors.NewProcessingError("cannot set BlockAssembler state: header for utxo-set tip %s (height %d) not found in blockchain store", tip.hash.String(), tip.height, err)
 	}
 
-	if err = store.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(header, tip.height)); err != nil {
+	err = withDBTimeout(ctx, func(ctx context.Context) error {
+		return store.SetState(ctx, blockassembly.StateKey, blockassembly.EncodeState(header, tip.height))
+	})
+	if err != nil {
 		return errors.NewStorageError("failed to set BlockAssembler state", err)
 	}
 

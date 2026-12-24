@@ -6,6 +6,8 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -16,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 // What a run that writes does on utxoset, after the scan and before the audit's verdict:
@@ -51,6 +54,114 @@ func addLaneMapPositions(ctx context.Context, src laneConversionChain, blockID u
 	defer cancel()
 
 	return src.AddLaneMapPositions(ctx, blockID, l, positions)
+}
+
+// coinbaseFillBlocks is how many blocks fillCoinbaseRows reads and writes at once.
+const coinbaseFillBlocks = 16
+
+// coinbaseFillProgress is how many blocks fillCoinbaseRows checks between its progress lines.
+const coinbaseFillProgress = 100_000
+
+// coinbaseFill is what fillCoinbaseRows found: blocks whose rows already list a lane 254 position,
+// blocks it added one to (or would add one to, when it wrote nothing), and blocks it left because
+// their mined step has not run, which writes their rows itself.
+type coinbaseFill struct{ present, added, left int64 }
+
+// fillCoinbaseRows gives each main-chain block except the one with ID 0 whose rows hold no lane 254
+// position the row that lists its own ID, the position of its coinbase. A block whose mined step has not run is left, since that step writes its
+// rows. Each addition keeps the block's other rows and does nothing on a repeat
+// (addLaneMapPositions). Any read or write error stops the run, and the blocks already written stay.
+// With write false it reads only.
+func fillCoinbaseRows(ctx context.Context, src laneConversionChain, blocks []audit.Block, write bool, out io.Writer) (coinbaseFill, error) {
+	var (
+		present, added, left, checked atomic.Int64
+		outMu                         sync.Mutex
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(coinbaseFillBlocks)
+
+	for _, b := range blocks {
+		if b.ID == 0 {
+			continue
+		}
+
+		if gctx.Err() != nil {
+			break
+		}
+
+		g.Go(func() error {
+			err := fillCoinbaseRow(gctx, src, b, write, &present, &added, &left)
+			if err != nil {
+				return err
+			}
+
+			if n := checked.Add(1); n%coinbaseFillProgress == 0 {
+				outMu.Lock()
+				_, _ = fmt.Fprintf(out, "coinbase rows: checked %d of %d blocks\n", n, len(blocks))
+				outMu.Unlock()
+			}
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return coinbaseFill{}, err
+	}
+
+	// The loop above stops early on a cancelled context, which g.Wait may not report.
+	if err := ctx.Err(); err != nil {
+		return coinbaseFill{}, err
+	}
+
+	fill := coinbaseFill{present: present.Load(), added: added.Load(), left: left.Load()}
+
+	verb := "added"
+	if !write {
+		verb = "would be added"
+	}
+
+	_, _ = fmt.Fprintf(out, "coinbase rows: %d blocks already list their coinbase, %d %s, %d left for the mined step\n", fill.present, fill.added, verb, fill.left)
+
+	return fill, nil
+}
+
+// fillCoinbaseRow is fillCoinbaseRows for one block, adding to the counts.
+func fillCoinbaseRow(ctx context.Context, src laneConversionChain, b audit.Block, write bool, present, added, left *atomic.Int64) error {
+	readCtx, cancel := context.WithTimeout(ctx, laneMapAddTimeout)
+	defer cancel()
+
+	rows, err := src.LaneMapRows(readCtx, b.ID)
+	if err != nil {
+		return errors.NewStorageError("could not read the map rows of block ID %d at height %d", b.ID, b.Height, err)
+	}
+
+	if slices.ContainsFunc(rows, func(r lane.MapRow) bool { return r.Lane == lane.CoinbaseLane }) {
+		present.Add(1)
+		return nil
+	}
+
+	if !b.MinedSet {
+		left.Add(1)
+		return nil
+	}
+
+	if write {
+		before, after, addErr := addLaneMapPositions(ctx, src, b.ID, lane.CoinbaseLane, roaring64.BitmapOf(uint64(b.ID)))
+		if addErr != nil {
+			return errors.NewStorageError("could not add the coinbase row of block ID %d at height %d", b.ID, b.Height, addErr)
+		}
+
+		if after == before {
+			present.Add(1)
+			return nil
+		}
+	}
+
+	added.Add(1)
+
+	return nil
 }
 
 // utxosetConversionWriter is the utxoset store's writer.
