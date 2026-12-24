@@ -1,10 +1,12 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -774,8 +776,15 @@ var (
 
 // installRetireLaneIndex installs a lane index of a main chain of heights 1 to 450, block ID = height,
 // folding at the 288 retention, holding retirePositions, with fork block 5000 at height 410 off 409.
-func installRetireLaneIndex(t *testing.T) *lane.Index {
+// With a tip it carries the chain on to it, and the blocks 40 below the tip take loserMainPos and,
+// on fork block 6000, loserForkPos.
+func installRetireLaneIndex(t *testing.T, tip ...uint32) *lane.Index {
 	t.Helper()
+
+	top := uint32(450)
+	if len(tip) > 0 {
+		top = tip[0]
+	}
 
 	hash := retireBlockHash
 	rowsOf := func(positions ...uint64) []lane.MapRow {
@@ -806,14 +815,24 @@ func installRetireLaneIndex(t *testing.T) *lane.Index {
 
 	idx := lane.NewIndex(288)
 
-	for h := uint32(1); h <= 450; h++ {
+	if len(tip) > 0 {
+		took[top-40] = append(took[top-40], loserMainPos)
+	}
+
+	for h := uint32(1); h <= top; h++ {
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)},
 			rowsOf(append([]uint64{lane.Pack(250, uint64(h))}, took[h]...)...)))
 	}
 
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 5_000, Height: 410, Hash: hash(5_000), Parent: hash(409)},
 		rowsOf(lane.Pack(250, 5_000), retireForkPos)))
-	require.NoError(t, idx.SetTip(hash(450)))
+
+	if len(tip) > 0 {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 6_000, Height: top - 40, Hash: hash(6_000), Parent: hash(top - 41)},
+			rowsOf(lane.Pack(250, 6_000), loserForkPos)))
+	}
+
+	require.NoError(t, idx.SetTip(hash(top)))
 
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
@@ -1880,4 +1899,973 @@ func (w *warnRecorder) has(s string) bool {
 	}
 
 	return false
+}
+
+// loserIndexTip is the tip of the loser tests' lane index, above every height they prune at.
+const loserIndexTip = 3_000
+
+// loserMainPos and loserForkPos are the positions a main-chain block and a fork block 40 below the
+// tip take; loserPos(n) is a position no block takes.
+var (
+	loserMainPos = lane.Pack(7, 450)
+	loserForkPos = lane.Pack(7, 451)
+)
+
+func loserPos(n int) uint64 { return lane.Pack(7, uint64(420+n)) } //nolint:gosec // small
+
+// newLoserStore is a store at lanes at height 1,000 with a lane index whose tip is loserIndexTip.
+func newLoserStore(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t, loserIndexTip)
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_000))
+
+	return s, ctx
+}
+
+// storeAt stores tx at height 1,000 at position pos, with its parents' positions.
+func storeAt(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, pos uint64, parents []uint64, opts ...utxo.CreateOption) {
+	t.Helper()
+
+	opts = append([]utxo.CreateOption{utxo.WithLanePosition(pos), utxo.WithParentLanePositions(parents)}, opts...)
+	_, err := s.Create(ctx, tx, 1_000, opts...)
+	require.NoError(t, err)
+}
+
+// conflictingAt stores tx as the validator stores a double spend.
+func conflictingAt(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, pos uint64, parents ...uint64) {
+	t.Helper()
+
+	storeAt(t, s, ctx, tx, pos, parents, utxo.WithConflicting(true))
+}
+
+// loserParent stores a parent with outputs outputs at loserPos(0).
+func loserParent(t *testing.T, s *Store, ctx context.Context, outputs int) *bt.Tx {
+	t.Helper()
+
+	parent := mkTx(t, outputs, 5_000)
+	storeAt(t, s, ctx, parent, loserPos(0), nil)
+
+	return parent
+}
+
+// spendAt stores tx at position pos and spends its inputs, at height 1,000.
+func spendAt(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, pos uint64, parents ...uint64) {
+	t.Helper()
+
+	storeAt(t, s, ctx, tx, pos, parents)
+
+	_, err := spendOnly(ctx, s, tx, 1_000)
+	require.NoError(t, err)
+}
+
+func markConflicting(t *testing.T, s *Store, ctx context.Context, txs ...*bt.Tx) []*utxo.Spend {
+	t.Helper()
+
+	named := make([]chainhash.Hash, 0, len(txs))
+	for _, tx := range txs {
+		named = append(named, *tx.TxIDChainHash())
+	}
+
+	affected, _, err := s.SetConflicting(ctx, named, true)
+	require.NoError(t, err)
+
+	return affected
+}
+
+// prune runs one pruner pass at height, as the pruner service does.
+func prune(s *Store, ctx context.Context, height uint32) error {
+	if err := s.SetBlockHeight(height); err != nil {
+		return err
+	}
+
+	svc, err := s.GetPrunerService()
+	if err != nil {
+		return err
+	}
+
+	_, err = svc.Prune(ctx, height, "")
+
+	return err
+}
+
+func losersCounted(t *testing.T, outcome string) float64 {
+	return lanePrunerMetric(t, "utxoset_prune_losers_total", map[string]string{"outcome": outcome})
+}
+
+var loserLabels = []string{"removed", "has_child", "spent", "young", "changed", "error"}
+
+func loserCounts(t *testing.T) map[string]float64 {
+	counts := map[string]float64{}
+	for _, o := range loserLabels {
+		counts[o] = losersCounted(t, o)
+	}
+
+	return counts
+}
+
+func isStored(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) bool {
+	t.Helper()
+
+	return rowCount(t, s, ctx, "tx_ident", tx) == 1
+}
+
+func liveOutput(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, vout uint32) int {
+	t.Helper()
+
+	return countWhere(t, s, ctx, "SELECT count(*) FROM utxo WHERE ukey = $1 AND txid = $2", Pack(tx.TxIDChainHash()[:], vout), hashBytes(tx))
+}
+
+// sortsBefore reports whether the pruner's read reaches a before b.
+func sortsBefore(a, b *bt.Tx) bool {
+	ka, kb := hashBytes(a), hashBytes(b)
+	if LeafFor(ka) != LeafFor(kb) {
+		return LeafFor(ka) < LeafFor(kb)
+	}
+
+	return bytes.Compare(ka, kb) < 0
+}
+
+// childAfter is a child of parent's output vout that the pruner reads after parent, so the first
+// look at parent still finds it stored.
+func childAfter(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
+	t.Helper()
+
+	for locktime := uint32(1); locktime < 100_000; locktime++ {
+		child := childOf(t, parent, vout)
+		child.LockTime = locktime
+
+		if sortsBefore(parent, child) {
+			return child
+		}
+	}
+
+	require.Fail(t, "no child sorts after its parent")
+
+	return nil
+}
+
+// TestLanesPrunerRemovesADueLoser: at lanes a conflicting transaction no stored record holds goes,
+// with its outputs, body and name, gives its input back, and can be stored again at a new position.
+func TestLanesPrunerRemovesADueLoser(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		spends bool
+	}{{name: "created conflicting"}, {name: "marked after it spent", spends: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			parent := loserParent(t, s, ctx, 3)
+			loser := childOf(t, parent, 0)
+
+			if tc.spends {
+				spendAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+				markConflicting(t, s, ctx, loser)
+			} else {
+				conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+			}
+
+			copies := newLaneCopiesCheck(s, parent, loser)
+			copies.require(t, ctx, "the setup")
+
+			removed := losersCounted(t, "removed")
+
+			// At this height the conflict partition of the loss stays, so the removal must take the name.
+			require.NoError(t, prune(s, ctx, 1_388))
+			copies.require(t, ctx, "the prune")
+			require.Equal(t, removed+1, losersCounted(t, "removed"))
+
+			for _, table := range []string{"tx_ident", "tx_body", "tx_body_carry", "tx_mined", "utxo"} {
+				require.Zero(t, rowCount(t, s, ctx, table, loser), table)
+			}
+
+			require.Empty(t, conflictChildrenOf(t, s, ctx, hashBytes(parent)), "its name under the parent")
+			require.Zero(t, countWhere(t, s, ctx, "SELECT count(*) FROM spend_journal WHERE spending_txid = $1", hashBytes(loser)))
+			require.Equal(t, 1, liveOutput(t, s, ctx, parent, 0), "its input is unspent")
+
+			_, err := s.Create(ctx, loser, 1_728, utxo.WithLanePosition(loserPos(9)), utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+			require.NoError(t, err)
+
+			got, ok := nullableLane(t, s, ctx, "SELECT lane_position FROM tx_ident WHERE txid = $1", hashBytes(loser))
+			requireLaneValue(t, loserPos(9), got, ok, "the new record holds the new position")
+			copies.require(t, ctx, "the second create")
+		})
+	}
+}
+
+// TestLanesPrunerRemovesChildrenFirst: a loser a stored child holds goes after the child, in one
+// pass, and one the bounded retry list has no room for goes in the next.
+func TestLanesPrunerRemovesChildrenFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// length is how many losers are in the chain under the parent.
+		length int
+		// spends is a chain whose losers spent each other's outputs before they lost.
+		spends bool
+		// noRetry empties the retry list, so only what the read reaches free goes in the first pass.
+		noRetry bool
+	}{
+		{name: "a child", length: 2},
+		{name: "a chain of four", length: 4},
+		{name: "a child that holds its parent's output", length: 2, spends: true},
+		{name: "no room to retry", length: 2, noRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			parent := loserParent(t, s, ctx, 3)
+
+			if tc.noRetry {
+				limit := laneLoserRetryLimit
+				t.Cleanup(func() { laneLoserRetryLimit = limit })
+				laneLoserRetryLimit = 0
+			}
+
+			var chain []*bt.Tx
+
+			prev := parent
+
+			for i := range tc.length {
+				var tx *bt.Tx
+				if i == 0 {
+					tx = childOf(t, prev, 0)
+					for tx.LockTime = 1; LeafFor(hashBytes(tx)) != 0; tx.LockTime++ {
+					}
+				} else {
+					tx = childAfter(t, prev, 0)
+				}
+
+				if tc.spends {
+					spendAt(t, s, ctx, tx, loserPos(i+1), loserPos(i))
+				} else {
+					conflictingAt(t, s, ctx, tx, loserPos(i+1), loserPos(i))
+				}
+
+				chain = append(chain, tx)
+				prev = tx
+			}
+
+			if tc.spends {
+				markConflicting(t, s, ctx, chain...)
+			}
+
+			copies := newLaneCopiesCheck(s, append([]*bt.Tx{parent}, chain...)...)
+			copies.require(t, ctx, "the setup")
+
+			before := loserCounts(t)
+
+			require.NoError(t, prune(s, ctx, 1_728))
+			copies.require(t, ctx, "the first pass")
+
+			if tc.noRetry {
+				require.True(t, isStored(t, s, ctx, chain[0]), "the parent was reached first and not retried")
+				require.False(t, isStored(t, s, ctx, chain[1]))
+				require.Equal(t, before["has_child"]+1, losersCounted(t, "has_child"))
+				require.NoError(t, prune(s, ctx, 1_776))
+				copies.require(t, ctx, "the second pass")
+			}
+
+			for i, tx := range chain {
+				require.False(t, isStored(t, s, ctx, tx), "loser %d of the chain", i)
+				require.Zero(t, rowCount(t, s, ctx, "utxo", tx))
+				require.Zero(t, rowCount(t, s, ctx, "tx_body_carry", tx), "no carried body left of loser %d", i)
+			}
+
+			require.Equal(t, before["removed"]+float64(tc.length), losersCounted(t, "removed"))
+
+			if !tc.noRetry {
+				require.Equal(t, before["has_child"], losersCounted(t, "has_child"), "counted once, as it ended")
+				require.Equal(t, before["spent"], losersCounted(t, "spent"))
+			}
+
+			require.Equal(t, 1, liveOutput(t, s, ctx, parent, 0))
+		})
+	}
+}
+
+// TestLanesPrunerKeepsALoser: a loser a block mined, one the index cannot judge, and one still in
+// use stay, each counted by why it was kept.
+func TestLanesPrunerKeepsALoser(t *testing.T) {
+	type setup func(t *testing.T, s *Store, ctx context.Context, parent, loser *bt.Tx)
+
+	plain := func(pos uint64) setup {
+		return func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			conflictingAt(t, s, ctx, loser, pos, loserPos(0))
+		}
+	}
+	after := func(then setup) setup {
+		return func(t *testing.T, s *Store, ctx context.Context, parent, loser *bt.Tx) {
+			conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+			then(t, s, ctx, parent, loser)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// outcome is the counter the pass raises, none when the rule keeps or cannot judge the loser.
+		outcome string
+		make    setup
+		// unread marks a row the pass never reads, whose body it therefore does not carry.
+		unread bool
+	}{
+		{name: "the main chain mined it", make: plain(loserMainPos)},
+		{name: "a fork block mined it", make: plain(loserForkPos)},
+		{name: "the lane index is not ready", make: after(func(t *testing.T, _ *Store, _ context.Context, _, _ *bt.Tx) {
+			lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100))
+		})},
+		{name: "it has no position", make: func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			_, err := s.Create(ctx, loser, 1_000, utxo.WithConflicting(true))
+			require.NoError(t, err)
+		}},
+		{name: "it is locked", outcome: "changed", make: after(func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*loser.TxIDChainHash()}, true))
+		})},
+		{name: "it has a block row", outcome: "changed", make: after(func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			plantMined(t, s, ctx, hashBytes(loser), 7, 900, 0)
+		})},
+		{name: "a transaction that did not lose spent its output", outcome: "spent", make: func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			spendAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+			spendAt(t, s, ctx, childOf(t, loser, 0), loserPos(2), loserPos(1))
+			markConflicting(t, s, ctx, loser)
+		}},
+		{name: "it was created inside the retention", outcome: "young", make: func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			_, err := s.Create(ctx, loser, 1_450, utxo.WithConflicting(true), utxo.WithLanePosition(loserPos(1)))
+			require.NoError(t, err)
+		}},
+		{name: "it lost inside the retention", outcome: "young", make: func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			require.NoError(t, s.SetBlockHeight(1_500))
+			conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+		}},
+		{name: "a block check held it", outcome: "young", make: after(func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			missing, err := s.MarkBlockSeen(ctx, []chainhash.Hash{*loser.TxIDChainHash()})
+			require.NoError(t, err)
+			require.Equal(t, []bool{false}, missing)
+		})},
+		// A row mined or stored with its block before the move to lanes holds no unmined marker, and
+		// the pass reads no such row.
+		{name: "it has no unmined marker", unread: true, make: after(func(t *testing.T, s *Store, ctx context.Context, _, loser *bt.Tx) {
+			_, err := s.pool.Exec(ctx, "UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1", hashBytes(loser))
+			require.NoError(t, err)
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			parent := loserParent(t, s, ctx, 3)
+			loser := childOf(t, parent, 0)
+			tc.make(t, s, ctx, parent, loser)
+
+			before := loserCounts(t)
+
+			require.NoError(t, prune(s, ctx, 1_728))
+			require.True(t, isStored(t, s, ctx, loser))
+			newLaneCopiesCheck(s, parent, loser).require(t, ctx, "the prune")
+
+			if !tc.unread {
+				require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", loser), "its body outlives its partition")
+			}
+
+			for _, o := range loserLabels {
+				want := before[o]
+				if o == tc.outcome {
+					want++
+				}
+
+				require.Equal(t, want, losersCounted(t, o), "outcome %s", o)
+			}
+		})
+	}
+}
+
+// TestLanesPrunerNamesOutliveTheConflictPartition: the name of a stored child is carried forward
+// before its conflict partition drops, stamped where it does not make the child look recently used.
+func TestLanesPrunerNamesOutliveTheConflictPartition(t *testing.T) {
+	s, ctx := newLoserStore(t)
+	parent := loserParent(t, s, ctx, 3)
+	loser := childOf(t, parent, 0)
+	conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+	child := childAfter(t, loser, 0)
+	conflictingAt(t, s, ctx, child, loserPos(2), loserPos(1))
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true))
+
+	// A name of a child the store no longer holds.
+	stale := childOf(t, loser, 0)
+	stale.LockTime = 7
+	conflictingAt(t, s, ctx, stale, loserPos(3), loserPos(1))
+	require.NoError(t, s.Delete(ctx, stale.TxIDChainHash()))
+
+	copies := newLaneCopiesCheck(s, parent, loser, child)
+	before := loserCounts(t)
+
+	require.NoError(t, prune(s, ctx, 1_728))
+	copies.require(t, ctx, "the first pass")
+
+	var gone bool
+
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT to_regclass('conflict_children_3') IS NULL").Scan(&gone))
+	require.True(t, gone, "the partition that held the name dropped")
+	require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children"),
+		"neither the name of the gone child nor the name under the parent that did not lose is carried")
+	require.True(t, isStored(t, s, ctx, loser))
+	require.Equal(t, before["has_child"]+1, losersCounted(t, "has_child"))
+
+	var noted int32
+
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT noted_height FROM conflict_children WHERE parent_txid = $1 AND child_txid = $2",
+		hashBytes(loser), hashBytes(child)).Scan(&noted))
+	require.Equal(t, int32(1_440), noted, "stamped at the oldest height the store keeps")
+	require.GreaterOrEqual(t, 1_728-uint32(noted), s.replayRetention())
+
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*child.TxIDChainHash()}, false))
+	require.NoError(t, prune(s, ctx, 1_776))
+	copies.require(t, ctx, "the second pass")
+	require.False(t, isStored(t, s, ctx, child))
+	require.False(t, isStored(t, s, ctx, loser))
+}
+
+// TestLanesPrunerGivesBackTheInputsALoserHolds: a removed loser restores the inputs it still holds
+// and leaves alone those another transaction took, whether or not its undo copy survives.
+func TestLanesPrunerGivesBackTheInputsALoserHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		taken, expired  bool
+		wantFirstOutput int
+	}{
+		{name: "holds both", wantFirstOutput: 1},
+		{name: "a winner took one", taken: true},
+		{name: "a winner took one and its undo copy expired", taken: true, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			parent := loserParent(t, s, ctx, 3)
+			loser := spendParentTx(t, parent, nil, 1_000, 0, 1)
+			_, _, err := s.SpendAndCreate(ctx, loser, 1_000, utxo.WithLanePosition(loserPos(1)), utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+			require.NoError(t, err)
+
+			affected := markConflicting(t, s, ctx, loser)
+			copies := newLaneCopiesCheck(s, parent, loser)
+
+			if tc.taken {
+				for _, sp := range affected {
+					if sp.Vout == 0 {
+						require.NoError(t, s.Unspend(ctx, []*utxo.Spend{sp}))
+					}
+				}
+
+				winner := childOf(t, parent, 0)
+				_, err = spendOnly(ctx, s, winner, 1_000)
+				require.NoError(t, err)
+
+				if tc.expired {
+					// The partition holding the winner's undo copy has dropped.
+					_, err = s.pool.Exec(ctx, "DELETE FROM spend_journal WHERE spending_txid = $1", hashBytes(winner))
+					require.NoError(t, err)
+				}
+			}
+
+			require.NoError(t, prune(s, ctx, 1_728))
+			copies.require(t, ctx, "the prune")
+			require.False(t, isStored(t, s, ctx, loser))
+			require.Equal(t, tc.wantFirstOutput, liveOutput(t, s, ctx, parent, 0), "output 0")
+			require.Equal(t, 1, liveOutput(t, s, ctx, parent, 1), "output 1 is unspent again")
+		})
+	}
+}
+
+// failStatements makes each row operation on table that matches when fail, until the returned clear.
+func failStatements(t *testing.T, s *Store, ctx context.Context, moment, table, when string) func() {
+	t.Helper()
+
+	_, err := s.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION loser_fail() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'injected failure'; END $$`)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, fmt.Sprintf("CREATE TRIGGER loser_fail %s ON %s FOR EACH ROW WHEN (%s) EXECUTE FUNCTION loser_fail()", moment, table, when))
+	require.NoError(t, err)
+
+	return func() {
+		_, err := s.pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER loser_fail ON %s", table))
+		require.NoError(t, err)
+	}
+}
+
+func isTx(row string, tx *bt.Tx) string {
+	return fmt.Sprintf("%s.txid = '\\x%x'::bytea", row, hashBytes(tx))
+}
+
+// TestLanesPrunerLoserRemovalKilled: a pass that stops at any point of a removal leaves every record
+// in agreement, and the next pass finishes it.
+func TestLanesPrunerLoserRemovalKilled(t *testing.T) {
+	// twoLosers is two unrelated losers that each hold one output of their parent.
+	twoLosers := func(t *testing.T, s *Store, ctx context.Context) (*bt.Tx, []*bt.Tx) {
+		parent := loserParent(t, s, ctx, 3)
+
+		losers := make([]*bt.Tx, 0, 2)
+
+		for i := range 2 {
+			loser := childOf(t, parent, uint32(i)) //nolint:gosec // two
+			spendAt(t, s, ctx, loser, loserPos(i+1), loserPos(0))
+			markConflicting(t, s, ctx, loser)
+			losers = append(losers, loser)
+		}
+
+		return parent, losers
+	}
+
+	// A removal whose transaction fails before it commits changes nothing, pass after pass.
+	for _, tc := range []struct {
+		name string
+		// fails is which of the two losers cannot be deleted.
+		fails []int
+	}{{name: "before the commit", fails: []int{0, 1}}, {name: "between two losers", fails: []int{1}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			parent, losers := twoLosers(t, s, ctx)
+			copies := newLaneCopiesCheck(s, append([]*bt.Tx{parent}, losers...)...)
+
+			var conds []string
+			for _, i := range tc.fails {
+				conds = append(conds, isTx("OLD", losers[i]))
+			}
+
+			clearFault := failStatements(t, s, ctx, "BEFORE DELETE", "tx_ident", strings.Join(conds, " OR "))
+			before := losersCounted(t, "error")
+
+			for pass, height := range []uint32{1_728, 1_776} {
+				require.NoError(t, prune(s, ctx, height), "a failed removal does not fail the pass")
+				copies.require(t, ctx, fmt.Sprintf("pass %d with the fault", pass))
+
+				for i, loser := range losers {
+					failing := slices.Contains(tc.fails, i)
+					require.Equal(t, failing, isStored(t, s, ctx, loser), "loser %d", i)
+					require.Equal(t, failing, liveOutput(t, s, ctx, parent, uint32(i)) == 0, "input of loser %d", i) //nolint:gosec // two
+				}
+			}
+
+			require.Equal(t, before+float64(2*len(tc.fails)), losersCounted(t, "error"))
+
+			clearFault()
+			require.NoError(t, prune(s, ctx, 1_824))
+			copies.require(t, ctx, "the pass after the fault")
+
+			for i, loser := range losers {
+				require.False(t, isStored(t, s, ctx, loser))
+				require.Equal(t, 1, liveOutput(t, s, ctx, parent, uint32(i))) //nolint:gosec // two
+			}
+		})
+	}
+
+	// A journal delete that takes no row leaves the restore short of the rows the removal read.
+	t.Run("a restore that comes up short", func(t *testing.T) {
+		s, ctx := newLoserStore(t)
+		parent, losers := twoLosers(t, s, ctx)
+		copies := newLaneCopiesCheck(s, append([]*bt.Tx{parent}, losers...)...)
+
+		// Only in the restore: the copy-forward of the same pass moves journal rows by deleting them.
+		_, err := s.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION loser_keep() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN IF current_query() LIKE '%INSERT INTO utxo%' THEN RETURN NULL; END IF; RETURN OLD; END $$`)
+		require.NoError(t, err)
+		_, err = s.pool.Exec(ctx, fmt.Sprintf("CREATE TRIGGER loser_keep BEFORE DELETE ON spend_journal FOR EACH ROW WHEN (OLD.spending_txid = '\\x%x'::bytea) EXECUTE FUNCTION loser_keep()", hashBytes(losers[0])))
+		require.NoError(t, err)
+
+		before := losersCounted(t, "error")
+
+		require.NoError(t, prune(s, ctx, 1_728))
+		copies.require(t, ctx, "the pass with the fault")
+		require.True(t, isStored(t, s, ctx, losers[0]))
+		require.Equal(t, 0, liveOutput(t, s, ctx, parent, 0))
+		require.False(t, isStored(t, s, ctx, losers[1]))
+		require.Equal(t, before+1, losersCounted(t, "error"))
+
+		_, err = s.pool.Exec(ctx, "DROP TRIGGER loser_keep ON spend_journal")
+		require.NoError(t, err)
+		require.NoError(t, prune(s, ctx, 1_776))
+		copies.require(t, ctx, "the pass after the fault")
+		require.False(t, isStored(t, s, ctx, losers[0]))
+		require.Equal(t, 1, liveOutput(t, s, ctx, parent, 0))
+	})
+
+	t.Run("after the commit and before the carry", func(t *testing.T) {
+		s, ctx := newLoserStore(t)
+		parent := loserParent(t, s, ctx, 3)
+		// The pass stops at the first carry that fails, so the loser is in a page read before its parent's.
+		loser := childOf(t, parent, 0)
+		for loser.LockTime = 1; !sortsBefore(loser, parent); loser.LockTime++ {
+			require.Less(t, loser.LockTime, uint32(100_000))
+		}
+
+		spendAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+		markConflicting(t, s, ctx, loser)
+		copies := newLaneCopiesCheck(s, parent, loser)
+
+		carry := laneCarryQuery
+		t.Cleanup(func() { laneCarryQuery = carry })
+
+		laneCarryQuery = "SELECT broken"
+
+		for range 2 {
+			require.Error(t, prune(s, ctx, 1_728))
+			require.Positive(t, rowCount(t, s, ctx, "tx_body", parent), "no body partition dropped")
+			copies.require(t, ctx, "a pass whose carry fails")
+		}
+
+		require.False(t, isStored(t, s, ctx, loser), "removed before the carry")
+		require.Equal(t, 1, liveOutput(t, s, ctx, parent, 0))
+
+		laneCarryQuery = carry
+		require.NoError(t, prune(s, ctx, 1_728))
+		copies.require(t, ctx, "the pass after the fault")
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", parent))
+		require.Zero(t, rowCount(t, s, ctx, "tx_body", parent))
+	})
+
+	t.Run("after the names are carried and before the drop", func(t *testing.T) {
+		s, ctx := newLoserStore(t)
+		parent := loserParent(t, s, ctx, 3)
+		loser := childOf(t, parent, 0)
+		conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+		child := childAfter(t, loser, 0)
+		conflictingAt(t, s, ctx, child, loserPos(2), loserPos(1))
+		require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true))
+
+		copies := newLaneCopiesCheck(s, parent, loser, child)
+
+		_, err := s.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION loser_fail_detach() RETURNS event_trigger LANGUAGE plpgsql AS $$
+			BEGIN IF current_query() LIKE '%DETACH PARTITION conflict_children_3%' THEN RAISE EXCEPTION 'injected detach failure'; END IF; END $$`)
+		require.NoError(t, err)
+		_, err = s.pool.Exec(ctx, "CREATE EVENT TRIGGER loser_fail_detach ON ddl_command_start WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION loser_fail_detach()")
+		require.NoError(t, err)
+
+		drop := func() {
+			_, _ = s.pool.Exec(context.Background(), "DROP EVENT TRIGGER IF EXISTS loser_fail_detach")
+		}
+		t.Cleanup(drop)
+
+		for _, height := range []uint32{1_728, 1_728} {
+			require.Error(t, prune(s, ctx, height), "the drop fails")
+			require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children_5 WHERE parent_txid = $1", hashBytes(loser)), "carried once")
+			copies.require(t, ctx, "a pass whose drop fails")
+		}
+
+		drop()
+		require.NoError(t, prune(s, ctx, 1_776))
+		require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children WHERE parent_txid = $1", hashBytes(loser)))
+		copies.require(t, ctx, "the pass after the fault")
+	})
+}
+
+// pauseStatements holds every row operation on table that matches when until the returned release,
+// so a test can run a second operation while the first holds its locks.
+func pauseStatements(t *testing.T, s *Store, ctx context.Context, moment, table, when string) func() {
+	t.Helper()
+
+	_, err := s.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION loser_pause() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_advisory_xact_lock(7777); IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$`)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, fmt.Sprintf("CREATE TRIGGER loser_pause %s ON %s FOR EACH ROW WHEN (%s) EXECUTE FUNCTION loser_pause()", moment, table, when))
+	require.NoError(t, err)
+
+	conn, err := s.pool.Acquire(ctx)
+	require.NoError(t, err)
+
+	_, err = conn.Exec(ctx, "SELECT pg_advisory_lock(7777)")
+	require.NoError(t, err)
+
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+
+		released = true
+		_, err := conn.Exec(context.Background(), "SELECT pg_advisory_unlock(7777)")
+		require.NoError(t, err)
+		conn.Release()
+	}
+	t.Cleanup(release)
+
+	return release
+}
+
+func waitingBackends(t *testing.T, s *Store, ctx context.Context) int {
+	t.Helper()
+
+	return countWhere(t, s, ctx, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")
+}
+
+// race runs first until it waits at the pause, then second until it waits too or returns, then lets
+// both finish.
+func race(t *testing.T, s *Store, ctx context.Context, release func(), first, second func() error) (firstErr, secondErr error) {
+	t.Helper()
+
+	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
+
+	go func() { firstDone <- first() }()
+
+	require.Eventually(t, func() bool { return waitingBackends(t, s, ctx) >= 1 }, 20*time.Second, 10*time.Millisecond,
+		"the first operation never reached the pause")
+
+	go func() { secondDone <- second() }()
+
+	var (
+		returned bool
+		deadline = time.Now().Add(20 * time.Second)
+	)
+
+	for !returned && waitingBackends(t, s, ctx) < 2 {
+		require.True(t, time.Now().Before(deadline), "the second operation neither waited nor returned")
+
+		select {
+		case secondErr = <-secondDone:
+			returned = true
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	release()
+
+	firstErr = <-firstDone
+
+	if !returned {
+		secondErr = <-secondDone
+	}
+
+	return firstErr, secondErr
+}
+
+// longLoserLockTimeout keeps a removal waiting at its lock while a test holds the other operation.
+func longLoserLockTimeout(t *testing.T) {
+	timeout := laneRetireLockTimeout
+	t.Cleanup(func() { laneRetireLockTimeout = timeout })
+
+	laneRetireLockTimeout = 30 * time.Second
+}
+
+// TestLanesLoserRemovalRaces: each operation that can name a loser comes wholly before its removal
+// or wholly after it.
+func TestLanesLoserRemovalRaces(t *testing.T) {
+	type fixture struct {
+		s                    *Store
+		ctx                  context.Context
+		parent, loser, child *bt.Tx
+		// missing is MarkBlockSeen's answer.
+		missing []bool
+	}
+
+	hold := func(f *fixture) error {
+		var err error
+		f.missing, err = f.s.MarkBlockSeen(f.ctx, []chainhash.Hash{*f.loser.TxIDChainHash()})
+
+		return err
+	}
+	createChild := func(f *fixture) error {
+		_, err := f.s.Create(f.ctx, f.child, 1_728, utxo.WithConflicting(true), utxo.WithLanePosition(loserPos(2)),
+			utxo.WithParentLanePositions([]uint64{loserPos(1)}))
+
+		return err
+	}
+	remove := func(f *fixture) error { return prune(f.s, f.ctx, 1_728) }
+
+	for _, tc := range []struct {
+		name         string
+		removalFirst bool
+		// pausedChild is the note whose insert holds an operation that comes first.
+		pausedChild func(f *fixture) *bt.Tx
+		other       func(f *fixture) error
+		check       func(t *testing.T, f *fixture, err error)
+	}{
+		{name: "a hold after the removal", removalFirst: true, other: hold, check: func(t *testing.T, f *fixture, err error) {
+			require.NoError(t, err)
+			require.Equal(t, []bool{true}, f.missing)
+			require.False(t, isStored(t, f.s, f.ctx, f.loser))
+		}},
+		{name: "a hold before the removal", pausedChild: func(f *fixture) *bt.Tx { return f.loser }, other: hold, check: func(t *testing.T, f *fixture, err error) {
+			require.NoError(t, err)
+			require.Equal(t, []bool{false}, f.missing)
+			require.True(t, isStored(t, f.s, f.ctx, f.loser))
+		}},
+		{name: "a losing child after the removal", removalFirst: true, other: createChild, check: func(t *testing.T, f *fixture, err error) {
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.False(t, isStored(t, f.s, f.ctx, f.child))
+			require.Empty(t, conflictChildrenOf(t, f.s, f.ctx, hashBytes(f.loser)))
+		}},
+		{name: "a losing child before the removal", pausedChild: func(f *fixture) *bt.Tx { return f.child }, other: createChild, check: func(t *testing.T, f *fixture, err error) {
+			require.NoError(t, err)
+			require.True(t, isStored(t, f.s, f.ctx, f.child))
+			require.True(t, isStored(t, f.s, f.ctx, f.loser))
+		}},
+		{name: "a second copy after the removal", removalFirst: true, other: func(f *fixture) error {
+			_, err := f.s.Create(f.ctx, f.loser, 1_728, utxo.WithLanePosition(loserPos(9)), utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+
+			return err
+		}, check: func(t *testing.T, f *fixture, err error) {
+			require.NoError(t, err)
+
+			got, ok := nullableLane(t, f.s, f.ctx, "SELECT lane_position FROM tx_ident WHERE txid = $1", hashBytes(f.loser))
+			requireLaneValue(t, loserPos(9), got, ok, "stored again at the new position")
+		}},
+		{name: "a second copy before the removal", pausedChild: func(f *fixture) *bt.Tx { return f.loser }, other: func(f *fixture) error {
+			_, err := f.s.Create(f.ctx, f.loser, 1_728, utxo.WithConflicting(true), utxo.WithLanePosition(loserPos(9)),
+				utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+
+			return err
+		}, check: func(t *testing.T, f *fixture, err error) {
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			require.True(t, isStored(t, f.s, f.ctx, f.loser))
+		}},
+		{name: "a reprieve before the removal", pausedChild: func(f *fixture) *bt.Tx { return f.loser }, other: func(f *fixture) error {
+			_, _, err := f.s.SetConflicting(f.ctx, []chainhash.Hash{*f.loser.TxIDChainHash()}, false)
+
+			return err
+		}, check: func(t *testing.T, f *fixture, err error) {
+			require.NoError(t, err)
+			require.True(t, isStored(t, f.s, f.ctx, f.loser))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			longLoserLockTimeout(t)
+
+			f := &fixture{s: s, ctx: ctx, parent: loserParent(t, s, ctx, 3)}
+			f.loser = childOf(t, f.parent, 0)
+			conflictingAt(t, s, ctx, f.loser, loserPos(1), loserPos(0))
+			f.child = childOf(t, f.loser, 0)
+
+			require.NoError(t, s.SetBlockHeight(1_728))
+			copies := newLaneCopiesCheck(s, f.parent, f.loser, f.child)
+			copies.require(t, ctx, "the setup")
+
+			var otherErr, removeErr error
+
+			if tc.removalFirst {
+				release := pauseStatements(t, s, ctx, "BEFORE DELETE", "tx_ident", isTx("OLD", f.loser))
+				removeErr, otherErr = race(t, s, ctx, release, func() error { return remove(f) }, func() error { return tc.other(f) })
+			} else {
+				release := pauseStatements(t, s, ctx, "BEFORE INSERT", "conflict_children",
+					fmt.Sprintf("NEW.child_txid = '\\x%x'::bytea", hashBytes(tc.pausedChild(f))))
+				otherErr, removeErr = race(t, s, ctx, release, func() error { return tc.other(f) }, func() error { return remove(f) })
+			}
+
+			require.NoError(t, removeErr)
+			tc.check(t, f, otherErr)
+			copies.require(t, ctx, "the race")
+		})
+	}
+
+	// The mark of one row has committed and the call waits on a row of a later leaf.
+	t.Run("a removal between the mark and the hold", func(t *testing.T) {
+		s, ctx := newLoserStore(t)
+		parent := loserParent(t, s, ctx, 3)
+
+		loser := childOf(t, parent, 0)
+		for loser.LockTime = 1; LeafFor(hashBytes(loser)) > 3; loser.LockTime++ {
+			require.Less(t, loser.LockTime, uint32(100_000))
+		}
+
+		conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+
+		later := childOf(t, parent, 1)
+		for later.LockTime = 1; LeafFor(hashBytes(later)) <= 3; later.LockTime++ {
+			require.Less(t, later.LockTime, uint32(100_000))
+		}
+
+		spendAt(t, s, ctx, later, loserPos(5), loserPos(0))
+		require.NoError(t, s.SetBlockHeight(1_728))
+
+		var missing []bool
+
+		release := pauseStatements(t, s, ctx, "BEFORE UPDATE", "tx_ident", isTx("NEW", later))
+		holdErr, removeErr := race(t, s, ctx, release, func() (err error) {
+			missing, err = s.MarkBlockSeen(ctx, []chainhash.Hash{*loser.TxIDChainHash(), *later.TxIDChainHash()})
+
+			return err
+		}, func() error { return prune(s, ctx, 1_728) })
+
+		require.NoError(t, holdErr)
+		require.NoError(t, removeErr)
+		require.False(t, isStored(t, s, ctx, loser))
+		require.Equal(t, []bool{true, false}, missing)
+	})
+
+	// The pass judged both losers from one page, and the second's row changes while the first goes.
+	for _, tc := range []struct{ name, set string }{
+		{"its flag cleared after it was judged", fmt.Sprintf("flags = flags - %d", FlagConflicting)},
+		{"its position changed after it was judged", "lane_position = lane_position + 1"},
+		{"its unmined marker cleared after it was judged", "off_chain_since = NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			longLoserLockTimeout(t)
+
+			parent := loserParent(t, s, ctx, 3)
+			// One page is of one leaf, in txid order.
+			first, second := childOf(t, parent, 0), childOf(t, parent, 1)
+			for second.LockTime = 1; LeafFor(hashBytes(second)) != LeafFor(hashBytes(first)) || !sortsBefore(first, second); second.LockTime++ {
+				require.Less(t, second.LockTime, uint32(100_000))
+			}
+
+			conflictingAt(t, s, ctx, first, loserPos(1), loserPos(0))
+			conflictingAt(t, s, ctx, second, loserPos(2), loserPos(0))
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			changed := losersCounted(t, "changed")
+			release := pauseStatements(t, s, ctx, "BEFORE DELETE", "tx_ident", isTx("OLD", first))
+
+			removeErr, updateErr := race(t, s, ctx, release, func() error { return prune(s, ctx, 1_728) }, func() error {
+				_, err := s.pool.Exec(ctx, "UPDATE tx_ident SET "+tc.set+" WHERE txid = $1", hashBytes(second))
+
+				return err
+			})
+
+			require.NoError(t, removeErr)
+			require.NoError(t, updateErr)
+			require.False(t, isStored(t, s, ctx, first))
+			require.True(t, isStored(t, s, ctx, second))
+			require.Equal(t, changed+1, losersCounted(t, "changed"))
+		})
+	}
+
+	for _, removalFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("an unspend, removal first %v", removalFirst), func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			longLoserLockTimeout(t)
+
+			parent := loserParent(t, s, ctx, 3)
+			loser := childOf(t, parent, 0)
+			spendAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+			affected := markConflicting(t, s, ctx, loser)
+			require.Len(t, affected, 1)
+
+			require.NoError(t, s.SetBlockHeight(1_728))
+			copies := newLaneCopiesCheck(s, parent, loser)
+
+			remove := func() error { return prune(s, ctx, 1_728) }
+			unspend := func() error { return s.Unspend(ctx, affected) }
+
+			// The pause is on the coin's restore, which both do.
+			release := pauseStatements(t, s, ctx, "AFTER INSERT", "utxo", isTx("NEW", parent))
+
+			if removalFirst {
+				removeErr, unspendErr := race(t, s, ctx, release, remove, unspend)
+				require.NoError(t, removeErr)
+				// Its statement began before the removal committed, so it cannot account for the
+				// coin and answers an error, which a retry clears.
+				t.Log(unspendErr)
+				require.False(t, isStored(t, s, ctx, loser))
+			} else {
+				unspendErr, removeErr := race(t, s, ctx, release, unspend, remove)
+				require.NoError(t, unspendErr)
+				require.NoError(t, removeErr)
+				require.True(t, isStored(t, s, ctx, loser), "its removal rolled back")
+				require.NoError(t, prune(s, ctx, 1_776))
+				require.False(t, isStored(t, s, ctx, loser))
+			}
+
+			require.NoError(t, unspend())
+			require.Equal(t, 1, liveOutput(t, s, ctx, parent, 0))
+			copies.require(t, ctx, "the race")
+		})
+	}
 }

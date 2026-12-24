@@ -429,9 +429,19 @@ func (s *Store) setConflictingOnce(ctx context.Context, plan *conflictingPlan, n
 		}
 	}()
 
-	// The note runs first, so a failure here leaves the transactions unmarked rather than
-	// marked but unfindable.
-	if len(plan.pChild) > 0 {
+	// The note runs before the flags change, so a failure here leaves the transactions unmarked
+	// rather than marked but unfindable. Where the pruner removes losers, the named rows are locked
+	// first, which orders this call against a removal of one, and the note counts as a fresh one.
+	switch {
+	case s.HoldsLosers():
+		if err = s.lockNamed(ctx, dbTx, plan.named); err != nil {
+			return nil, nil, err
+		}
+
+		if err = s.noteLosers(ctx, dbTx, notedHeight, plan.pTxid, plan.pChild); err != nil {
+			return nil, nil, err
+		}
+	case len(plan.pChild) > 0:
 		if _, err = dbTx.Exec(ctx, noteConflictingChildrenSQL,
 			int32(notedHeight), plan.pTxid, plan.pChild); err != nil { //nolint:gosec // a chain height fits int32
 			return nil, nil, errors.NewStorageError("[utxoset][SetConflicting] note parents", err)
@@ -780,3 +790,99 @@ func (p *conflictingPlan) spendFor(ref int32, ptxid []byte, pvout *int32, satosh
 
 	return sp, nil
 }
+
+// lockNamed locks the identity rows of named, whatever their flag, and reports as not found each
+// one the store holds neither there nor as a containment row: a removal may have taken it since it
+// was read.
+func (s *Store) lockNamed(ctx context.Context, q querier, named []chainhash.Hash) error {
+	rows, err := s.lockIdentityRows(ctx, q, named)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][SetConflicting] lock", err)
+	}
+
+	held := make(map[chainhash.Hash]bool, len(named))
+	for _, row := range rows {
+		held[row.hash] = true
+	}
+
+	var unlocked [][]byte
+
+	for i := range named {
+		if !held[named[i]] {
+			unlocked = append(unlocked, named[i][:])
+		}
+	}
+
+	if len(unlocked) == 0 {
+		return nil
+	}
+
+	mined, err := q.Query(ctx, minedPresentSQL, unlocked)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][SetConflicting] find mined", err)
+	}
+
+	defer mined.Close()
+
+	for mined.Next() {
+		var (
+			txid  []byte
+			flags int16
+			hash  chainhash.Hash
+		)
+
+		if err := mined.Scan(&txid, &flags); err != nil {
+			return errors.NewStorageError("[utxoset][SetConflicting] scan mined", err)
+		}
+
+		copy(hash[:], txid)
+		held[hash] = true
+	}
+
+	if err := mined.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][SetConflicting] find mined", err)
+	}
+
+	missing := make([]error, 0, 4)
+
+	for i := range named {
+		if !held[named[i]] && len(missing) < 10 {
+			missing = append(missing, errors.NewTxNotFoundError("[utxoset][SetConflicting] %s", named[i].String()))
+		}
+	}
+
+	return errors.Join(missing...)
+}
+
+// noteLosers notes each child under its parent at height, while the caller holds the children's
+// identity rows locked. A note already in height's partition moves up to it, so the pruner counts a
+// loser's retention from the newest; none moves down.
+func (s *Store) noteLosers(ctx context.Context, q querier, height uint32, parents, children [][]byte) error {
+	if len(children) == 0 {
+		return nil
+	}
+
+	lowest := height / s.widths.SpendJournal * s.widths.SpendJournal
+
+	if _, err := q.Exec(ctx, inline(bumpConflictNoteSQL, lit{4, int64(lowest)}),
+		int32(height), parents, children); err != nil { //nolint:gosec // a chain height fits int32
+		return errors.NewStorageError("[utxoset] move %d conflict notes up", len(children), err)
+	}
+
+	if _, err := q.Exec(ctx, noteConflictingChildrenSQL,
+		int32(height), parents, children); err != nil { //nolint:gosec // a chain height fits int32
+		return errors.NewStorageError("[utxoset] note %d conflicts", len(children), err)
+	}
+
+	return nil
+}
+
+// bumpConflictNoteSQL raises to $1 the notes of the pairs in $2 and $3 between $4 (inlined), the
+// first height of $1's partition, and $1, so no row changes partition.
+const bumpConflictNoteSQL = `
+UPDATE conflict_children c
+   SET noted_height = $1::int
+  FROM unnest($2::bytea[], $3::bytea[]) AS p(ptxid, child)
+ WHERE c.parent_txid >= p.ptxid AND c.parent_txid <= p.ptxid
+   AND c.child_txid = p.child
+   AND c.noted_height >= $4::int AND c.noted_height < $1::int`

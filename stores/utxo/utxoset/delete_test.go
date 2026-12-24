@@ -996,3 +996,38 @@ func TestDeleteCompleteAndUnspendAgainstARecreate(t *testing.T) {
 		}
 	}
 }
+
+// TestLanesHoldOfALoser: a block check that holds a loser notes it at the current height, so the
+// pruner counts its retention from the hold, and a removed loser is reported missing.
+func TestLanesHoldOfALoser(t *testing.T) {
+	s, ctx := newLoserStore(t)
+	parent := loserParent(t, s, ctx, 3)
+	loser := childOf(t, parent, 0)
+	conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+	hashes := []chainhash.Hash{*loser.TxIDChainHash(), *parent.TxIDChainHash()}
+
+	// The hold is 100 blocks after the loss, in the same conflict partition.
+	require.NoError(t, s.SetBlockHeight(1_100))
+
+	missing, err := s.MarkBlockSeen(ctx, hashes)
+	require.NoError(t, err)
+	require.Equal(t, []bool{false, false}, missing)
+	require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children WHERE child_txid = $1", hashBytes(loser)),
+		"the note moved, not copied")
+
+	// A hold at a lower height leaves the note where it is.
+	require.NoError(t, s.SetBlockHeight(1_050))
+	_, err = s.MarkBlockSeen(ctx, hashes)
+	require.NoError(t, err)
+	require.Equal(t, 1_100, countWhere(t, s, ctx, "SELECT max(noted_height) FROM conflict_children WHERE child_txid = $1", hashBytes(loser)))
+
+	require.NoError(t, prune(s, ctx, 1_288))
+	require.True(t, isStored(t, s, ctx, loser), "one retention after it lost, and held since")
+
+	require.NoError(t, prune(s, ctx, 1_388))
+	require.False(t, isStored(t, s, ctx, loser), "one retention after the hold")
+
+	missing, err = s.MarkBlockSeen(ctx, hashes)
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, false}, missing)
+}

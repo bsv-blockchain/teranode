@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
@@ -394,10 +395,18 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 		return missing, nil
 	}
 
-	var marked []chainhash.Hash
+	// Where the pruner removes losers the update also says which of the marked rows lost.
+	stmt := markBlockSeenSQL
+	holds := s.HoldsLosers()
+
+	if holds {
+		stmt = markBlockSeenFlagsSQL
+	}
+
+	var marked, losers []chainhash.Hash
 
 	err := withDeadlockRetry(ctx, "mark_block_seen", func() error {
-		marked = marked[:0]
+		marked, losers = marked[:0], losers[:0]
 
 		for _, group := range deleteLeafGroups(hashes) {
 			txids := make([][]byte, 0, len(group.hashes))
@@ -406,12 +415,12 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 				txids = append(txids, group.hashes[i][:])
 			}
 
-			written, err := queryTxids(ctx, s.pool, inline(markBlockSeenSQL, lit{1, int64(group.leaf)}), txids, FlagBlockSeen)
+			written, lost, err := s.markSeenRows(ctx, inline(stmt, lit{1, int64(group.leaf)}), txids, holds)
 			if err != nil {
 				return errors.NewStorageError("[utxoset][MarkBlockSeen] update", err)
 			}
 
-			marked = append(marked, written...)
+			marked, losers = append(marked, written...), append(losers, lost...)
 		}
 
 		return nil
@@ -430,6 +439,18 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 	for _, hash := range hashes {
 		if _, ok := seen[hash]; !ok {
 			unmarked = append(unmarked, hash)
+		}
+	}
+
+	if len(losers) > 0 {
+		gone, err := s.holdMarkedLosers(ctx, losers)
+		if err != nil {
+			return nil, err
+		}
+
+		for i := range hashes {
+			_, removed := gone[hashes[i]]
+			missing[i] = removed
 		}
 	}
 
@@ -461,6 +482,175 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 
 	return missing, nil
 }
+
+// markBlockSeenFlagsSQL is markBlockSeenSQL that returns each marked row's flags too.
+var markBlockSeenFlagsSQL = laneStatement(markBlockSeenSQL, "RETURNING i.txid", "RETURNING i.txid, i.flags")
+
+// markSeenRows runs a mark statement and returns the rows it marked, and with flags those among
+// them that lost.
+func (s *Store) markSeenRows(ctx context.Context, stmt string, txids [][]byte, flags bool) (marked, losers []chainhash.Hash, err error) {
+	if !flags {
+		marked, err = queryTxids(ctx, s.pool, stmt, txids, FlagBlockSeen)
+
+		return marked, nil, err
+	}
+
+	rows, err := s.pool.Query(ctx, stmt, txids, FlagBlockSeen)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			txid []byte
+			set  int16
+		)
+
+		if err := rows.Scan(&txid, &set); err != nil {
+			return nil, nil, err
+		}
+
+		var hash chainhash.Hash
+
+		copy(hash[:], txid)
+
+		marked = append(marked, hash)
+
+		if set&FlagConflicting != 0 {
+			losers = append(losers, hash)
+		}
+	}
+
+	return marked, losers, rows.Err()
+}
+
+// HoldsLosers implements utxo.LoserHolder: at utxostore_laneMigration lanes the pruner removes
+// conflict losers (lane_prune.go), so a caller that works on one holds it first.
+func (s *Store) HoldsLosers() bool {
+	return s.laneRuleDecides() && s.laneColumn
+}
+
+// holdMarkedLosers notes each of the losers under its parents at the current height, which keeps
+// the pruner from removing it for a retention. It locks the rows first, so a removal comes wholly
+// before, and gone lists the losers it took, or wholly after, and finds them noted.
+func (s *Store) holdMarkedLosers(ctx context.Context, losers []chainhash.Hash) (gone map[chainhash.Hash]struct{}, err error) {
+	height := s.GetBlockHeight()
+
+	if err := s.ensureSpendJournalPartition(ctx, height); err != nil {
+		return nil, err
+	}
+
+	err = withDeadlockRetry(ctx, "hold_losers", func() error {
+		dbTx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return errors.NewStorageError("[utxoset][MarkBlockSeen] begin the hold", err)
+		}
+
+		defer func() { _ = dbTx.Rollback(ctx) }()
+
+		rows, err := s.lockIdentityRows(ctx, dbTx, losers)
+		if err != nil {
+			return errors.NewStorageError("[utxoset][MarkBlockSeen] lock the losers", err)
+		}
+
+		var parents, children [][]byte
+
+		for _, row := range rows {
+			if row.flags&FlagConflicting == 0 || len(row.inpoints) == 0 {
+				continue
+			}
+
+			ip, err := subtree.NewTxInpointsFromBytes(row.inpoints)
+			if err != nil {
+				return errors.NewStorageError("[utxoset][MarkBlockSeen] decode inpoints %s", row.hash.String(), err)
+			}
+
+			for i := range ip.ParentTxHashes {
+				parents, children = append(parents, ip.ParentTxHashes[i][:]), append(children, row.hash[:])
+			}
+		}
+
+		if err := s.noteLosers(ctx, dbTx, height, parents, children); err != nil {
+			return err
+		}
+
+		if err := dbTx.Commit(ctx); err != nil {
+			return errors.NewStorageError("[utxoset][MarkBlockSeen] commit the hold", err)
+		}
+
+		gone = make(map[chainhash.Hash]struct{}, len(losers))
+		for _, hash := range losers {
+			gone[hash] = struct{}{}
+		}
+
+		for _, row := range rows {
+			delete(gone, row.hash)
+		}
+
+		return nil
+	})
+
+	return gone, err
+}
+
+// identityRow is one identity row as lockIdentityRows reads it.
+type identityRow struct {
+	hash     chainhash.Hash
+	flags    int16
+	inpoints []byte
+}
+
+// lockIdentityRows locks the identity rows of hashes in (leaf, txid) order against a removal of any
+// of them, and returns those it found.
+func (s *Store) lockIdentityRows(ctx context.Context, q querier, hashes []chainhash.Hash) ([]identityRow, error) {
+	var found []identityRow
+
+	for _, group := range deleteLeafGroups(hashes) {
+		txids := make([][]byte, 0, len(group.hashes))
+		for i := range group.hashes {
+			txids = append(txids, group.hashes[i][:])
+		}
+
+		rows, err := q.Query(ctx, inline(lockIdentityRowsSQL, lit{1, int64(group.leaf)}), txids)
+		if err != nil {
+			return nil, err
+		}
+
+		for rows.Next() {
+			var (
+				txid []byte
+				row  identityRow
+			)
+
+			if err := rows.Scan(&txid, &row.flags, &row.inpoints); err != nil {
+				rows.Close()
+
+				return nil, err
+			}
+
+			copy(row.hash[:], txid)
+			found = append(found, row)
+		}
+
+		rows.Close()
+
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	return found, nil
+}
+
+// lockIdentityRowsSQL locks the identity rows of $2 in leaf $1 (inlined), in txid order.
+const lockIdentityRowsSQL = `
+SELECT i.txid, i.flags, i.tx_inpoints
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint AND i.txid = ANY ($2::bytea[])
+ ORDER BY i.txid
+   FOR NO KEY UPDATE`
 
 // unwindHistoricalSQL counts the spends among $1 (packed keys) of parents $2 that the journal recorded
 // for spender $3 at or below $4, inlined so the planner prunes every journal partition above it.
