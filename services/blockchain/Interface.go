@@ -152,8 +152,9 @@ type ClientI interface {
 	// stored or its anchor block is not stored.
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 
-	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
-	// checked, in one call: where a floor calculation starts when each is on its anchor's chain.
+	// NewestLaneFloors returns each lane's newest floor that settles something anchored below
+	// belowHeight, with its anchor, checked, in one call: where a floor calculation starts when each
+	// is on its anchor's chain. A lane with only empty floors (lane.EmptyFloor) is not returned.
 	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
 
 	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several

@@ -62,6 +62,17 @@ type Options struct {
 	// TipHash, when set, is the main chain tip's hash, so a reader can find the tip by a real
 	// blockchain store's best block.
 	TipHash *chainhash.Hash
+	// Eras are the index's era heights, ascending, none by default.
+	Eras []Era
+}
+
+// Era is an era height of the index Install builds. Unless Unloaded, its floor of Lane settles
+// every position up to Height, those of the main blocks at Height and below. LaneMissing gives Lane
+// no floor there instead. Every other lane has an empty floor.
+type Era struct {
+	Height      uint32
+	Unloaded    bool
+	LaneMissing bool
 }
 
 // ID is the ID of main block height h in the index Install builds with these options.
@@ -107,6 +118,33 @@ func Install(t testing.TB, opts Options) *lanereader.Reader {
 
 	if opts.RowlessTip {
 		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: tip, Height: Tip + 1, Hash: hashOf(tip), Parent: hashOf(opts.ID(Tip))}, nil))
+	}
+
+	heights := make([]uint32, len(opts.Eras))
+	for i, era := range opts.Eras {
+		heights[i] = era.Height
+	}
+
+	idx.SetEraHeights(heights)
+
+	for _, era := range opts.Eras {
+		if era.Unloaded {
+			continue
+		}
+
+		var floors []lane.Floor
+
+		for l := 0; l <= lane.MaxLane; l++ {
+			if laneNum := uint8(l); laneNum != Lane { //nolint:gosec // l is at most MaxLane
+				floors = append(floors, lane.EmptyFloor(laneNum))
+			}
+		}
+
+		if !era.LaneMissing {
+			floors = append(floors, lane.Floor{Lane: Lane, Position: uint64(era.Height) + 1})
+		}
+
+		require.NoError(t, idx.SetEraFloors(era.Height, floors))
 	}
 
 	require.NoError(t, idx.SetTip(hashOf(tip)))

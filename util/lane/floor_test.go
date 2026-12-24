@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/stretchr/testify/require"
 )
 
@@ -115,4 +116,26 @@ func TestEncodeListed(t *testing.T) {
 	back, err := DecodeHoleData(out)
 	require.NoError(t, err, "the canonical form")
 	require.True(t, back.Equals(bm))
+}
+
+// The era heights are the last block before each activation: the floors there are kept for good.
+func TestEraHeights(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		genesis, chronicle uint32
+		want               []uint32
+	}{
+		{"mainnet", 620_538, 943_816, []uint32{620_537, 943_815}},
+		{"chronicle first", 200, 100, []uint32{99, 199}},
+		{"both at one height", 100, 100, []uint32{99}},
+		{"an activation at block 1 has no block before it", 1, 2, []uint32{1}},
+		{"never or at genesis", 0, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := &chaincfg.Params{GenesisActivationHeight: tc.genesis, ChronicleActivationHeight: tc.chronicle}
+			require.Equal(t, tc.want, EraHeights(params))
+		})
+	}
+
+	require.Nil(t, EraHeights(nil))
 }

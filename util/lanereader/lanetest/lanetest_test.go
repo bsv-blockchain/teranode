@@ -26,7 +26,8 @@ func TestPlacement(t *testing.T) {
 	anchor := lanetest.Anchor
 
 	row := lanereader.Placement{Mined: true, BlockID: rowID, Height: lanetest.RowHeight}
-	floor := lanereader.Placement{Mined: true, Settled: true, AnchorHeight: anchor}
+	// With no era heights, the anchor height stands in for script rules too.
+	floor := lanereader.Placement{Mined: true, Settled: true, AnchorHeight: anchor, RulesHeight: anchor}
 	noPosition := lanereader.Placement{Unjudged: lanereader.KindNoPosition}
 
 	tests := []struct {

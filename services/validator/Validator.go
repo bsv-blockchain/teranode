@@ -2998,6 +2998,11 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 				laneUnjudged = err
 			}
 
+			// The index may have read the era floors by the next validation, which this judge never sees.
+			if err != nil && judge != nil && judge.RulesUnknown() {
+				v.dropLaneJudge(*candidate, judge)
+			}
+
 			utxoHeights[inputIdx] = height
 		}
 
@@ -3049,13 +3054,15 @@ func (v *Validator) stopsMinedWrites() bool {
 // the parent's own lane position. It is the lowest of the record's height and the chain's answer,
 // as the record's chain-blind lowest height is at off. A row gives its block's height. A floor
 // answer, mined at least the lane depth deep (settings.LaneDepth), gives the record's height when
-// it has one (mined before the switch), else the index's anchor height: past the last era start
-// (Chronicle) every height from the switch to the anchor selects the same script-era flags, so the
-// stand-in is exact for them, and BIP68 runs only below Genesis, where a floor answer with no
-// recorded height is an error rather than a guess. That refusal tests the anchor height, while
-// BIP68 depends on the candidate's height: a floor answer needs a chain that holds the anchor, so
-// the candidate is above it, and a candidate below Genesis always has its anchor below Genesis. The
-// test only refuses more than it must, when the anchor is below Genesis and the candidate is not.
+// it has one (mined before the switch), else a height in the same script era as the coin's
+// (lanereader.Placement.RulesHeight): the last block before Genesis or before Chronicle when the
+// floor kept there settles the position, else the index's anchor height. When the index cannot say
+// which, it is an error. BIP68 needs the exact height and runs only below Genesis, where a floor
+// answer with no recorded height is therefore an error too. That refusal tests the anchor height,
+// not the stand-in, while BIP68 depends on the candidate's height: a floor answer needs a chain
+// that holds the anchor, so the candidate is above it, and a candidate below Genesis always has its
+// anchor below Genesis. The test only refuses more than it must, when the anchor is below Genesis
+// and the candidate is not.
 // Not mined keeps the record's height; with none, a block still without rows included, it is the
 // unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
 // judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside
@@ -3092,9 +3099,11 @@ func LaneParentHeight(tSettings *settings.Settings, txID string, parent chainhas
 		return recorded, nil
 	case p.AnchorHeight < tSettings.ChainCfgParams.GenesisActivationHeight:
 		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
+	case p.RulesUnknown != "":
+		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, and the lane index cannot say which script rules its height takes (%s)", txID, parent, p.AnchorHeight, p.RulesUnknown)
 	}
 
-	return p.AnchorHeight, nil
+	return p.RulesHeight, nil
 }
 
 // laneParentHeight is LaneParentHeight with this validator's settings.
@@ -3102,8 +3111,9 @@ func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer 
 	return LaneParentHeight(v.settings, txID, parent, answer, judge)
 }
 
-// dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a
-// new one and tries the load again rather than repeat the failure while the snapshot holds.
+// dropLaneJudge forgets judge, whose load failed or whose view could not give the script rules, so
+// the next validation against candidate builds a new one and asks again rather than repeat the answer
+// while the snapshot holds.
 func (v *Validator) dropLaneJudge(candidate chainhash.Hash, judge *lanereader.ParentJudge) {
 	v.laneJudgesMu.Lock()
 	defer v.laneJudgesMu.Unlock()
@@ -3119,7 +3129,7 @@ const maxLaneJudges = 16
 // laneJudge is the lane judge of the chain ending at candidate, shared by every validation against
 // that candidate while the lane index snapshot stays the same: loading a chain's view walks every
 // block the index holds, too costly once per transaction. A new snapshot starts the set again, and a
-// judge whose load failed is dropped (dropLaneJudge).
+// judge whose load failed, or that could not give the script rules, is dropped (dropLaneJudge).
 func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *lanereader.ParentJudge {
 	r := lanereader.Current()
 	snap := r.Snapshot()
