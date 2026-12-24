@@ -20,8 +20,9 @@ var emptySegmentAccepts = map[Count]bool{
 	// was written only by the process that created the record while it held the transaction; the
 	// fill and the converters never write one there (orchestrator, 2026-12-09).
 	ParentsUncounted: true,
-	// A record stored without its inputs was mined below the checkpoint, and no check at lanes
-	// reads a copy: the parent check reads each parent's own record.
+	// A record stored without its inputs was mined below the checkpoint. Its copy would serve the
+	// parent check of its own block, which block validation skips for a block on the checkpoint's
+	// chain at or below it.
 	ParentsNotNeededBodyless: true,
 	// The fill writes this marker for a parent pruned before the conversion; its caller checks the
 	// genesis row that covers it, as for SlotConversionMarker.

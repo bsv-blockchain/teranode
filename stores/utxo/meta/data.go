@@ -112,8 +112,8 @@ type Data struct {
 	// So at shadow the txmeta cache keeps it. GetMetaCachedInto and the pointer
 	// cache return the cached position, and subtree validation reads it from
 	// there when it builds a subtree's lane bitmaps. The byte backends' Get and
-	// GetMeta decode with NewMetaDataFromBytes and return zero. utxo.MetaFields
-	// does not name it, so GetMeta from the store returns zero too; a store read
+	// the cache's GetMeta return it too, with lane positions on. utxo.MetaFields
+	// does not name it, so GetMeta from the store returns zero; a store read
 	// returns it only when the caller names fields.LanePosition. The one exception
 	// is on utxoset, where a GetMeta that shares a get batch with a read that
 	// named the field can get the position, because the batch reads the column if
