@@ -503,18 +503,35 @@ still makes their normal startup writes (see `--help`). Stop every teranode proc
 from what it recorded when run again.
 
 On utxoset a run writes the numbering. It first repairs blocks whose lane rows miss positions the
-store says they took (one `repair:` line per block and lane), records the segment, then writes lane
-255 rows and positions block by block, lane 254 positions for coinbases, positions copied between
-rows of one transaction, the unspent outputs one partition at a time, and parent copies. Before each
-partition of unspent outputs it prints the free disk and stops below 20 GiB; it lowers
-`max_wal_size` to 4GB for that step only and puts it back after; after a kill, the next writing run
+store says they took (one `repair:` line per block and lane), records the segment, then writes every
+block's lane 255 row and the lane 254 row of each coinbase it positions, in batches of blocks. Then it
+writes the positions the numbering and the coinbases give, and those copied between rows of one
+transaction, on the identity, containment, preserved and spend journal rows that hold none, so no
+record holds a position before every row lists it. The unspent
+outputs follow, then parent copies. A transaction with a row and no position that no position file
+names stops the run before the unspent outputs: it is a fault and the conversion is not complete. The unspent outputs are written one partition at a time with up
+to 16 connections, each page in several bands of the few rows its free room holds, so the room of the old row versions is freed between two bands. Before each partition of
+unspent outputs it prints the free disk and stops below 20 GiB, and while it writes a partition it
+reads the free disk every 5 seconds and stops that partition, with the reason, below 20 GiB or when
+the read fails; what was written stays, so free space and run again. An unspent output with no
+position that no position file names is an error once the rest of its partition is written, and no
+later partition is written. The step lowers
+`max_wal_size` to 16GB for that step only and puts it back after; a run killed outright leaves it
+lowered, and its `coins: max_wal_size lowered` line gives the statement that puts it back by hand
+(then `SELECT pg_reload_conf()`); otherwise the next writing run
 puts it back first, once its stores are open. That needs a superuser, or a user
 granted `pg_read_all_settings`, `ALTER SYSTEM ON PARAMETER max_wal_size` and
-`EXECUTE ON FUNCTION pg_reload_conf()`; without them the step stops before changing anything. Run it
-on the database's host. Every write is made
+`EXECUTE ON FUNCTION pg_reload_conf()`, and `CREATE` on the schema, for the table that records the
+server's value; without them the step stops before changing anything. Reading the free disk needs a
+superuser or `pg_read_all_settings` as well (it reads `data_directory`), also when `max_wal_size` is
+already 16GB or lower and is left. Run it on the database's host. Every write is made
 only where a row holds nothing, so a killed run is resumed by running it again with the same
-`--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
-and records the segment complete.
+`--manifest`. A run that wrote anything then audits the written store in the same run, reading both
+databases afresh as a second run would, and records the segment complete. If that second pass
+writes again, the store changed under the run or the writes did not converge: the run stops, and
+running it again with the same `--manifest` continues.
+
+Every main-chain block except genesis whose lane map rows list no lane 254 position gets one before the segment is recorded complete, the position of its coinbase, which is its block ID, on both stores. A block whose mined step has not run is left, since that step writes its rows. Running the command again on a store already recorded complete adds the same rows and leaves the segment complete. Stop every teranode process first; `--dry-run` and `--count-only` add none.
 
 It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
 switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
@@ -532,10 +549,12 @@ transactions in the suffix. It records no segment, fills nothing and writes no p
 as gaps and writes no manifest.
 
 A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
-and a run that numbers a manifest from that index also builds a set of placed transactions there.
+and on Aerospike a run that numbers a manifest from that index also builds a set of placed transactions there.
 A dry run builds only the index. A run that stops before the scan, because the newest segment is
 already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
-every table), so point `--work-dir` at a volume with room for it.
+every table), so point `--work-dir` at a volume with room for it. A utxoset run that writes also
+keeps the position files of its unspent output step there: 40 bytes per transaction written, about
+15 GB on mainnet, and twice that while they are sorted.
 
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
@@ -546,9 +565,9 @@ Options:
 - `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
 - `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
 - `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
-- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` to continue it
-- `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
-- `--seen-cache-mib`: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
+- `--count-only`: Write the numbering's manifest and print what it assigns, recording no segment and no position (the blockchain store's startup writes still happen); run it again with the same `--manifest` after a failure, which writes it again or checks a finished one
+- `--work-dir`: Directory for the scratch index, placed set and position files, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
+- `--seen-cache-mib`: Aerospike only: block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 
 `teranode-cli convert-lane-history --help` has the full rules.

@@ -62,16 +62,17 @@ type LaneAuditBlobs interface {
 }
 
 // laneAuditBins are the only bins the audit reads. It reads the inputs, to count a record's
-// parents, and the marker of a record stored without them, but never the outputs.
+// parents, and the marker of a record stored without them, but never the outputs. It reads the
+// heights, which judge a seeded coinbase (a record naming block ID 0 and its height).
 var laneAuditBins = []string{
-	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
+	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.BlockHeights.String(), fields.Utxos.String(),
 	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
 	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(), binBodySkipped,
 }
 
 // laneNumberingBins are the bins numbering reads beside laneAuditBins. A scan without numbering
-// leaves them out, so it returns the same records the audit always did.
-var laneNumberingBins = []string{fields.BlockHeights.String(), fields.SubtreeIdxs.String()}
+// leaves them out.
+var laneNumberingBins = []string{fields.SubtreeIdxs.String()}
 
 // laneScanBins are the bins a scan reads: the audit's, and numbering's beside them when it numbers.
 func laneScanBins(numbering bool) []string {
@@ -367,11 +368,25 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		tally.Inc(audit.BlockIDsUnreadable, 1)
 	}
 
+	// A seeded record names block ID 0 and its height, which a seeded coinbase is judged at: the
+	// greatest height among its block ID 0 entries, as the utxoset audit reads it. Unreadable bins
+	// or lists of different lengths leave Height 0, so the record is judged as it was without it.
+	var height uint32
+
+	if heights, heightsOK := binUint32s(bins[fields.BlockHeights.String()]); readable && heightsOK && len(blockIDs) == len(heights) {
+		for i, id := range blockIDs {
+			if id == 0 {
+				height = max(height, heights[i])
+			}
+		}
+	}
+
 	tally.Add(audit.Record{
 		Kind:     "aerospike master record",
 		Coinbase: coinbase,
 		Own:      own,
 		BlockIDs: blockIDs,
+		Height:   height,
 		Parents:  parents,
 	})
 
@@ -390,7 +405,7 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		return recordErr
 	}
 
-	tally.CountNumbering(outcome)
+	tally.CountNumbering(outcome, 1)
 
 	return nil
 }

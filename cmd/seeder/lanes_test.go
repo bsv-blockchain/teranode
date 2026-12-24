@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -29,6 +31,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -43,14 +46,22 @@ import (
 	usql "github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/klauspost/compress/zstd"
 	"github.com/ordishs/gocore"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
-// The layout pinned by hand: A and C at height 7, B at 9, coinbase D at 7, E at 8, from 100.
+// The layout pinned by hand: A and C at height 7, B at 9, coinbase D at 7, E at 8, from 100. D takes
+// its block's coinbase lane position, the others the next position of their height's stretch.
 func TestSeedLayoutHandsOutPositionsByHeight(t *testing.T) {
 	w := func(name string, height uint32, coinbase bool) *utxopersister.UTXOWrapper {
 		return &utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte(name)), Height: height, Coinbase: coinbase,
 			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 1, Script: []byte{0x51}}}}
+	}
+
+	// A block ID that is not its height, so a position taken from the height instead fails.
+	blockIDs := make([]uint32, 201)
+	for h := range blockIDs {
+		blockIDs[h] = uint32(h) + 4200 //nolint:gosec // a test height
 	}
 
 	path := writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("A", 7, false), w("B", 9, false), w("C", 7, false), w("D", 7, true), w("E", 8, false)})
@@ -58,16 +69,45 @@ func TestSeedLayoutHandsOutPositionsByHeight(t *testing.T) {
 	layout, err := countSeedLayout(context.Background(), path)
 	require.NoError(t, err)
 	require.Equal(t, uint64(5), layout.total())
+	require.Equal(t, uint64(4), layout.grantRecords(), "the coinbase takes no position from the grant")
 
-	lanes := &seededLanes{layout: layout, grant: lane.Grant{Lane: 3, First: 100, Last: 104}}
+	lanes := &seededLanes{layout: layout, grant: lane.Grant{Lane: 3, First: 100, Last: 103}, blockIDs: blockIDs}
 	got := positionsInFileOrder(t, path, lanes)
-	require.Equal(t, []uint64{100, 103, 101, 104, 102}, got)
+	require.Equal(t, []uint64{lane.Pack(3, 100), lane.Pack(3, 103), lane.Pack(3, 101), lane.CoinbasePosition(4207), lane.Pack(3, 102)}, got)
 
 	// A second pass gives each record the same position.
 	require.Equal(t, got, positionsInFileOrder(t, path, lanes))
+
+	// A file of only coinbases still takes one position.
+	only, err := countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("F", 7, true), w("G", 8, true)}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), only.total())
+	require.Equal(t, uint64(1), only.grantRecords())
+
+	// Two coinbases at one height would take one position.
+	_, err = countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{w("D", 7, true), w("H", 7, true)}))
+	require.ErrorContains(t, err, "second coinbase at height 7")
+
+	// A coinbase of a block with ID 0 has no coinbase lane position.
+	genesisIDs := slices.Clone(blockIDs)
+	genesisIDs[7] = 0
+	p := (&seededLanes{layout: layout, grant: lanes.grant, blockIDs: genesisIDs}).positioner()
+
+	for _, frame := range []*utxopersister.UTXOWrapper{w("A", 7, false), w("B", 9, false), w("C", 7, false)} {
+		_, err = p.next(frame.Bytes())
+		require.NoError(t, err)
+	}
+
+	_, err = p.next(w("D", 7, true).Bytes())
+	require.ErrorContains(t, err, "block ID 0")
+
+	// A coinbase where the count saw none is refused.
+	p = lanes.positioner()
+	_, err = p.next(w("D", 8, true).Bytes())
+	require.ErrorContains(t, err, "coinbase at height 8 that was not counted")
 }
 
-// positionsInFileOrder returns the in-lane positions one pass gives the file's records, in order.
+// positionsInFileOrder returns the packed lane positions one pass gives the file's records, in order.
 func positionsInFileOrder(t *testing.T, path string, lanes *seededLanes) []uint64 {
 	t.Helper()
 
@@ -91,10 +131,7 @@ func positionsInFileOrder(t *testing.T, path string, lanes *seededLanes) []uint6
 		packed, posErr := p.next(frame)
 		require.NoError(t, posErr)
 
-		l, pos := lane.Unpack(packed)
-		require.Equal(t, lanes.grant.Lane, l)
-
-		out = append(out, pos)
+		out = append(out, packed)
 	}
 
 	return out
@@ -173,7 +210,21 @@ func TestSeedLayoutRefusesWhatItCannotPlace(t *testing.T) {
 	cb := one(6)[0]
 	cb.Coinbase = true
 	_, err = p.next(cb.Bytes())
-	require.ErrorContains(t, err, "more coinbases")
+	require.ErrorContains(t, err, "coinbase at height 6 that was not counted")
+
+	// The count saw coinbases at heights 7 and 8, and the pass reads two at height 7.
+	first, second := one(7)[0], one(8)[0]
+	first.Coinbase, second.Coinbase = true, true
+	layout, err = countSeedLayout(context.Background(), writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{first, second}))
+	require.NoError(t, err)
+
+	p = (&seededLanes{layout: layout, blockIDs: slices.Repeat([]uint32{9}, len(layout.counts))}).positioner()
+	_, err = p.next(first.Bytes())
+	require.NoError(t, err)
+
+	second.Height = 7
+	_, err = p.next(second.Bytes())
+	require.ErrorContains(t, err, "second coinbase at height 7")
 }
 
 // seedFixture is a chain of headers and a UTXO set for whole-seeder tests, with stores that
@@ -253,6 +304,20 @@ func newSeedFixture(t *testing.T, migration settings.LaneMigration, tipHeight ui
 
 	f.writeHeaders(headerRecords)
 	f.writeSet()
+
+	// Spend 100 block IDs first, so the blocks above genesis get their height plus 100 as their ID
+	// and an ID cannot pass for a height.
+	chainStore, err := blockchainsql.New(ulogger.TestLogger{}, s.BlockChain.StoreURL, s)
+	require.NoError(t, err)
+
+	for i := range 100 {
+		_, err = chainStore.AssignBlockID(t.Context(), &chainhash.Hash{0xAB, byte(i)})
+		require.NoError(t, err)
+	}
+
+	_, err = chainStore.ClearBlockIDReservations(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, chainStore.Close(t.Context()))
 
 	return f
 }
@@ -335,6 +400,27 @@ func (f *seedFixture) seed(force bool) error {
 	return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, force, false, true)
 }
 
+// importWithoutRows imports the headers and the records and stops before the lane rows, the state
+// -recover-checkpoint finishes from.
+func (f *seedFixture) importWithoutRows() *utxoSetTip {
+	f.t.Helper()
+
+	ctx := context.Background()
+	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(f.t, err)
+	require.NoError(f.t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+
+	tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+	require.NoError(f.t, err)
+	require.NoError(f.t, bc.Close(ctx))
+
+	return tip
+}
+
+func (f *seedFixture) recoverCheckpoint() error {
+	return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
+}
+
 func (f *seedFixture) blockchainStore() blockchain_store.Store {
 	store, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 	require.NoError(f.t, err)
@@ -350,56 +436,90 @@ func (f *seedFixture) utxoStore() utxo.Store {
 	return store
 }
 
-// wantPositions is the in-lane offset each record takes from the grant's first position: by
-// height, in file order within a height, coinbases after every height.
-func (f *seedFixture) wantPositions() map[chainhash.Hash]uint64 {
-	byHeight := map[uint32][]chainhash.Hash{}
+// blockIDs is the block ID of each height of the fixture's chain, as the blockchain store holds them.
+func (f *seedFixture) blockIDs() []uint32 {
+	f.t.Helper()
 
-	var coinbases []chainhash.Hash
+	_, metas, err := f.blockchainStore().GetBlockHeadersByHeight(context.Background(), 0, f.tipH)
+	require.NoError(f.t, err)
+	require.Len(f.t, metas, int(f.tipH)+1)
+
+	ids := make([]uint32, len(metas))
+	for _, m := range metas {
+		ids[m.Height] = m.ID
+	}
+
+	return ids
+}
+
+// wantPositions is the packed lane position each record takes. A record that is not a coinbase takes
+// the next offset of its height's stretch from the grant's first position, by height and in file
+// order within a height; a coinbase takes the coinbase lane position of its block.
+func (f *seedFixture) wantPositions(grant lane.Grant, blockIDs []uint32) map[chainhash.Hash]uint64 {
+	byHeight := map[uint32][]chainhash.Hash{}
+	out := map[chainhash.Hash]uint64{}
 
 	for _, w := range f.records {
 		if w.Coinbase {
-			coinbases = append(coinbases, w.TxID)
+			out[w.TxID] = lane.CoinbasePosition(blockIDs[w.Height])
 		} else {
 			byHeight[w.Height] = append(byHeight[w.Height], w.TxID)
 		}
 	}
 
-	out := map[chainhash.Hash]uint64{}
-
 	var next uint64
 
 	for h := uint32(0); h <= f.tipH; h++ {
 		for _, id := range byHeight[h] {
-			out[id] = next
+			out[id] = lane.Pack(grant.Lane, grant.First+next)
 			next++
 		}
-	}
-
-	for _, id := range coinbases {
-		out[id] = next
-		next++
 	}
 
 	return out
 }
 
-// requireStamped checks every record carries its position from grant and every block its row.
+// grantRecords is the size of the grant the seed takes: one position for each record that is not a
+// coinbase, and at least one.
+func (f *seedFixture) grantRecords() uint64 {
+	var n uint64
+
+	for _, w := range f.records {
+		if !w.Coinbase {
+			n++
+		}
+	}
+
+	return max(n, 1)
+}
+
+// requireStamped checks every record carries its position, and every block above genesis its
+// coinbase lane row and, when it holds a record that is not a coinbase, its row in the seed's lane.
 func (f *seedFixture) requireStamped(grant lane.Grant) {
 	ctx := context.Background()
 	store := f.utxoStore()
-	want := f.wantPositions()
+	bc := f.blockchainStore()
+
+	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
+	require.NoError(f.t, err)
+	require.Len(f.t, metas, int(f.tipH)+1)
+
+	ids := make([]uint32, len(metas))
+	for _, m := range metas {
+		ids[m.Height] = m.ID
+	}
+
+	want := f.wantPositions(grant, ids)
 
 	for _, w := range f.records {
 		md, err := store.Get(ctx, &w.TxID, fields.LanePosition)
 		require.NoError(f.t, err)
-		require.Equal(f.t, lane.Pack(grant.Lane, grant.First+want[w.TxID]), md.LanePosition, "record at height %d, coinbase %t", w.Height, w.Coinbase)
-	}
+		require.Equal(f.t, want[w.TxID], md.LanePosition, "record at height %d, coinbase %t", w.Height, w.Coinbase)
 
-	bc := f.blockchainStore()
-	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
-	require.NoError(f.t, err)
-	require.Len(f.t, metas, int(f.tipH)+1)
+		if w.Coinbase {
+			require.Equal(f.t, lane.CoinbasePosition(ids[w.Height]), md.LanePosition, "the coinbase at height %d takes its block's coinbase lane position", w.Height)
+		}
+	}
 
 	for _, m := range metas {
 		var first, last uint64
@@ -408,26 +528,37 @@ func (f *seedFixture) requireStamped(grant lane.Grant) {
 
 		for _, w := range f.records {
 			if w.Height == m.Height && !w.Coinbase {
-				if n == 0 || want[w.TxID] < first {
-					first = want[w.TxID]
+				_, p := lane.Unpack(want[w.TxID])
+				if n == 0 || p < first {
+					first = p
 				}
 
-				last = max(last, want[w.TxID])
+				last = max(last, p)
 				n++
 			}
+		}
+
+		var wantRows []lane.MapRow
+
+		if n > 0 {
+			wantRows = append(wantRows, lane.MapRow{Lane: grant.Lane, First: first, Last: last, Tag: lane.RowTagSeededRange})
+			require.Equal(f.t, uint64(n), last-first+1, "height %d's stretch holds exactly its records", m.Height)
+		}
+
+		if m.ID != 0 {
+			wantRows = append(wantRows, lane.MapRow{Lane: lane.CoinbaseLane, First: uint64(m.ID), Last: uint64(m.ID), Tag: lane.RowTagSeededRange})
 		}
 
 		rows, err := bc.LaneMapRows(ctx, m.ID)
 		require.NoError(f.t, err)
 
-		if n == 0 {
-			require.Empty(f.t, rows, "height %d holds no record but a coinbase", m.Height)
+		if len(wantRows) == 0 {
+			require.Empty(f.t, rows, "the genesis block has no coinbase position, so no row")
 
 			continue
 		}
 
-		require.Equal(f.t, []lane.MapRow{{Lane: grant.Lane, First: grant.First + first, Last: grant.First + last, Tag: lane.RowTagSeededRange}}, rows, "height %d", m.Height)
-		require.Equal(f.t, uint64(n), last-first+1, "height %d's stretch holds exactly its records", m.Height)
+		require.Equal(f.t, wantRows, rows, "height %d", m.Height)
 	}
 }
 
@@ -436,7 +567,14 @@ func (f *seedFixture) recordedGrant() lane.Grant {
 	require.NoError(f.t, err)
 	require.True(f.t, ok)
 	require.Equal(f.t, f.tip, r.tip)
-	require.Equal(f.t, uint64(len(f.records)), r.records)
+	require.Equal(f.t, f.grantRecords(), r.grant.Len())
+	var ordinary uint64
+	for _, w := range f.records {
+		if !w.Coinbase {
+			ordinary++
+		}
+	}
+	require.Equal(f.t, ordinary, r.records)
 
 	return r.grant
 }
@@ -447,8 +585,8 @@ var fixtureHeights = []uint32{3, 1, 3, 5, 2, 5, 5, 1, 4, 3, 6, 2, 6, 1, 3, 5, 2,
 // A seed at shadow gives every record a position by height from one grant recorded at height 0,
 // writes one seeded row per block, and a second run over the same stores takes no new grant.
 func TestSeederStampsLanePositionsAndRows(t *testing.T) {
-	// The second snapshot holds fewer records than the check for stale records reads. On Postgres,
-	// the blockchain store mainnet runs, the header and UTXO passes run together.
+	// The second snapshot holds fewer records than the check for stale records reads. Postgres is
+	// the blockchain store mainnet runs.
 	cases := []struct {
 		name       string
 		heights    []uint32
@@ -523,7 +661,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, f.seed(false))
 
 	grant := f.recordedGrant()
-	require.Equal(t, uint64(len(f.records)), grant.Len())
+	require.Equal(t, f.grantRecords(), grant.Len())
 	f.requireStamped(grant)
 	requireCleanClose(t, f.blockchainStore(), grant)
 
@@ -584,6 +722,22 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 		require.NoError(t, check(grant))
 		require.ErrorContains(t, check(lane.Grant{Lane: grant.Lane + 1, First: grant.First, Last: grant.Last}), "outside this seed's grant")
 		require.ErrorContains(t, check(lane.Grant{Lane: grant.Lane, First: grant.Last, Last: grant.Last}), "outside this seed's grant")
+
+		// A coinbase record must hold a position in the coinbase lane, which no grant covers.
+		cb := &utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte("a coinbase")), Height: 3, Coinbase: true,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 50, Script: []byte{0x51}}}}
+		cbFile := writeCompleteSnapshotFile(t, []*utxopersister.UTXOWrapper{cb})
+		checkCoinbase := func() error {
+			return checkRecordsHavePositions(ctx, ulogger.TestLogger{}, f.settings, cbFile, grant)
+		}
+
+		require.NoError(t, processUTXO(ctx, f.utxoStore(), cb, nil, false, lane.Pack(grant.Lane, grant.First)))
+		require.ErrorContains(t, checkCoinbase(), "outside the coinbase lane")
+		require.NoError(t, f.utxoStore().Delete(ctx, &cb.TxID))
+
+		require.NoError(t, processUTXO(ctx, f.utxoStore(), cb, nil, false, lane.CoinbasePosition(3)))
+		require.NoError(t, checkCoinbase())
+		require.NoError(t, f.utxoStore().Delete(ctx, &cb.TxID))
 	}
 
 	// Another snapshot cannot seed into this database, whose blocks already hold this seed's rows,
@@ -606,7 +760,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.True(t, imported)
 
-	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoStore(), f.utxoFile(), f.tip)
+	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, other, f.utxoStore(), f.utxoFile(), f.tip, "")
 	require.NoError(t, err)
 
 	imported, err = seedImported(ctx, other, f.tip)
@@ -717,7 +871,7 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 
 	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
 		store, err := newBlockchainStore(logger, s)
-		return &failCheckpointReadStore{Store: store, failAt: 2}, err
+		return &failCheckpointReadStore{Store: store, failAt: 3}, err
 	}
 	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
 
@@ -813,6 +967,7 @@ func requireSeedRecords(t *testing.T, store blockchain_store.Store, tip chainhas
 // The stores lanes runs on take every record's position from the seed, the transactions that
 // span several records and the external-blob path included; utxoset first needs its lane columns.
 func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
+	useUtxoset := func(t *testing.T, s *settings.Settings) { s.UtxoStore.UtxoStore = utxosetURL(t, false) }
 	backends := map[string]func(t *testing.T, s *settings.Settings){
 		"aerospike": func(t *testing.T, s *settings.Settings) {
 			aerospikeURL, teardown, err := testAerospike.InitAerospikeContainer()
@@ -825,8 +980,10 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 			u.RawQuery = q.Encode()
 			s.UtxoStore.UtxoStore = u
 		},
-		"utxoset": func(t *testing.T, s *settings.Settings) {
-			s.UtxoStore.UtxoStore = utxosetURL(t, false)
+		"utxoset": useUtxoset,
+		"utxoset at lanes": func(t *testing.T, s *settings.Settings) {
+			useUtxoset(t, s)
+			s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		},
 		// The seeding route writes coins alone, with no identity row.
 		"utxoset seeding": func(t *testing.T, s *settings.Settings) {
@@ -847,7 +1004,10 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 				if strings.HasPrefix(name, "utxoset") {
 					require.ErrorContains(t, err, "prepare-lane-schema")
 
-					store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, f.settings, f.settings.UtxoStore.UtxoStore)
+					// The schema is installed at off, since the store does not open at lanes without it.
+					atOff := *f.settings
+					atOff.UtxoStore.LaneMigration = settings.LaneMigrationOff
+					store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, &atOff, f.settings.UtxoStore.UtxoStore)
 					require.NoError(t, err)
 					require.NoError(t, store.PrepareLaneSchema(context.Background()))
 					require.NoError(t, store.Close(context.Background()))
@@ -864,39 +1024,29 @@ func TestSeederStampsPositionsOnTheLaneStores(t *testing.T) {
 	}
 }
 
-// A seed whose import finished but whose run stopped before its rows and checkpoint is finished by
-// -recover-checkpoint at shadow: from the recorded grant without importing, or, for an import made
-// at off, with the checkpoint alone, as before the seeder stamped positions.
+// -recover-checkpoint at shadow finishes a seed stopped before its rows and checkpoint without
+// importing: from the recorded grant, refusing a changed ordinary record count, or, for an import
+// made at off, with the checkpoint alone.
 func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 	for _, importedAt := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationOff} {
 		t.Run(string(importedAt), func(t *testing.T) {
 			f := newSeedFixture(t, importedAt, 8, fixtureHeights)
 			ctx := context.Background()
-
-			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
-			require.NoError(t, err)
-
-			tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
-			require.NoError(t, err)
+			tip := f.importWithoutRows()
 
 			if importedAt == settings.LaneMigrationShadow {
 				require.NotNil(t, tip.lanes)
 
 				// The recorded grant is this snapshot's; another tip has none.
-				_, ok, grantErr := readSeederGrant(ctx, bc, chainhash.HashH([]byte("another tip")))
+				_, ok, grantErr := readSeederGrant(ctx, f.blockchainStore(), chainhash.HashH([]byte("another tip")))
 				require.NoError(t, grantErr)
 				require.False(t, ok)
 			}
 
-			require.NoError(t, bc.Close(ctx))
-
 			f.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-			recoverCheckpoint := func() error {
-				return Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true)
-			}
 
 			if importedAt == settings.LaneMigrationOff {
-				require.NoError(t, recoverCheckpoint())
+				require.NoError(t, f.recoverCheckpoint())
 
 				exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
 				require.NoError(t, err)
@@ -914,7 +1064,7 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, setSeedImported(ctx, bc2, f.tip, false))
 			require.NoError(t, bc2.Close(ctx))
-			require.ErrorContains(t, recoverCheckpoint(), "no import with it that ran to its end")
+			require.ErrorContains(t, f.recoverCheckpoint(), "no import with it that ran to its end")
 
 			bc2, err = blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 			require.NoError(t, err)
@@ -924,11 +1074,55 @@ func TestSeederRecoverCheckpointAtShadow(t *testing.T) {
 			// Recovery over a UTXO store that lost the import is refused.
 			imported := f.settings.UtxoStore.UtxoStore
 			f.settings.UtxoStore.UtxoStore = mustURL(t, "sqlite:///"+filepath.Join(t.TempDir(), "empty"))
-			require.ErrorContains(t, recoverCheckpoint(), "does not hold")
+			require.ErrorContains(t, f.recoverCheckpoint(), "does not hold")
 
 			f.settings.UtxoStore.UtxoStore = imported
-			require.NoError(t, recoverCheckpoint())
+			require.NoError(t, f.recoverCheckpoint())
 			f.requireStamped(tip.lanes.grant)
+		})
+	}
+
+	// Recovery must compare the imported ordinary-record count even when zero and one both take a
+	// grant of one position. An unchanged all-coinbase set remains recoverable.
+	for _, tc := range []struct {
+		name     string
+		ordinary bool
+		changed  bool
+	}{
+		{"changed from one to zero", true, true},
+		{"unchanged all coinbase", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+			f.records = f.records[:2]
+			f.records[0].Coinbase = false
+			f.records[1].Coinbase = true
+			if !tc.ordinary {
+				f.records = f.records[1:]
+			}
+			f.writeSet()
+
+			ctx := context.Background()
+			f.importWithoutRows()
+
+			if tc.changed {
+				f.records = f.records[1:]
+				f.writeSet()
+			}
+			err := f.recoverCheckpoint()
+			if tc.changed {
+				require.ErrorContains(t, err, "ordinary records")
+				written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+				require.NoError(t, stateErr)
+				require.False(t, written)
+				// Zero and one ordinary record take a grant of the same length, so only the count refuses.
+				require.ErrorContains(t, f.seed(true), "taken for 1 ordinary records, and this file of that tip holds 0: seed it into a blockchain database and UTXO store that are both empty")
+				return
+			}
+			require.NoError(t, err)
+			written, stateErr := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+			require.NoError(t, stateErr)
+			require.True(t, written)
 		})
 	}
 }
@@ -1008,7 +1202,7 @@ func TestSeederFailsWhenItCannotRecordItsProgress(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+			require.NoError(t, f.recoverCheckpoint())
 			f.requireStamped(f.recordedGrant())
 
 			written, err := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
@@ -1060,7 +1254,7 @@ func TestSeederGrantAfterAnUnrecordedOne(t *testing.T) {
 	require.Empty(t, pending)
 
 	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, tip, 6)
-	require.ErrorContains(t, err, "this file of that tip holds 6")
+	require.ErrorContains(t, err, "taken for 5 ordinary records, and this file of that tip holds 6")
 
 	_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, s, chainhash.HashH([]byte("another seed")), 5)
 	require.ErrorContains(t, err, "has handed out lane positions before")
@@ -1111,7 +1305,7 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 	good := encodeSeederGrant(tip, 3, lane.Grant{Lane: 2, First: 10, Last: 12})
 
 	corrupt := map[string]func([]byte) []byte{
-		"version": func(b []byte) []byte { b[0] = 2; return b },
+		"version": func(b []byte) []byte { b[0] = 4; return b },
 		"length":  func(b []byte) []byte { return b[:len(b)-1] },
 		"records": func(b []byte) []byte { binary.LittleEndian.PutUint64(b[33:41], 4); return b },
 		// First 0 to last 2 is still three positions, so only the position check refuses it.
@@ -1137,10 +1331,25 @@ func TestSeederGrantRecordIsChecked(t *testing.T) {
 
 	_, _, err = readSeederGrant(ctx, errStateStore{Store: store}, tip)
 	require.ErrorContains(t, err, "refused")
+
+	// A version 1 or 2 record was written by an earlier build: it is refused, naming its version and
+	// the tip, with the wipe to do.
+	for _, version := range []byte{1, 2} {
+		old := append([]byte(nil), good...)
+		old[0] = version
+		require.NoError(t, store.SetState(ctx, key, old))
+
+		_, ok, err = readSeederGrant(ctx, store, tip)
+		require.False(t, ok, "version %d", version)
+		require.ErrorContains(t, err, fmt.Sprintf("is version %d, from an earlier build", version))
+		require.ErrorContains(t, err, tip.String())
+		require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store, then run the seeder again without -force")
+	}
 }
 
 // failCheckpointReadStore is a blockchain store whose failAt-th read of the BlockAssembler
-// checkpoint fails: the skip check reads it first, a rows-only re-run second.
+// checkpoint fails: the check before the header pass reads it first, the skip check second, a
+// rows-only re-run third.
 type failCheckpointReadStore struct {
 	blockchain_store.Store
 	reads  atomic.Int64
@@ -1259,6 +1468,22 @@ func (s *blockingStore) ReleaseLaneLease(ctx context.Context, req blockchainopti
 	return s.Store.ReleaseLaneLease(ctx, req)
 }
 
+func (s *blockingStore) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if err := s.wait(ctx, "GetBlockHeaders"); err != nil {
+		return nil, nil, err
+	}
+
+	return s.Store.GetBlockHeaders(ctx, hash, count)
+}
+
+func (s *blockingStore) GetBlockHeader(ctx context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if err := s.wait(ctx, "GetBlockHeader"); err != nil {
+		return nil, nil, err
+	}
+
+	return s.Store.GetBlockHeader(ctx, hash)
+}
+
 func (s *blockingStore) GetBlockHeadersByHeight(ctx context.Context, lo, hi uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
 	if err := s.wait(ctx, "GetBlockHeadersByHeight"); err != nil {
 		return nil, nil, err
@@ -1267,16 +1492,17 @@ func (s *blockingStore) GetBlockHeadersByHeight(ctx context.Context, lo, hi uint
 	return s.Store.GetBlockHeadersByHeight(ctx, lo, hi)
 }
 
-func (s *blockingStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error {
-	if err := s.wait(ctx, "InsertLaneMapRows"); err != nil {
-		return err
+func (s *blockingStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	if err := s.wait(ctx, "WriteLaneMapBatch"); err != nil {
+		return 0, err
 	}
 
-	return s.Store.InsertLaneMapRows(ctx, blockID, rows)
+	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
 }
 
 // Each blockchain store call the seed's lanes make fails once the bound passes when it never
-// answers, except the lease release, which only logs and lets the lease lapse.
+// answers, except the lease release and the floor step's reads, which only log and let the seed
+// complete.
 func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 	saved := seederDBTimeout
 	require.Equal(t, 2*time.Minute, saved, "the bound in production")
@@ -1310,14 +1536,20 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 		{"OpenLaneLease", 1, false, true, false},
 		{"ReleaseLaneLease", 1, false, false, false},
 		{"GetBlockHeadersByHeight", 1, true, true, false},
-		{"InsertLaneMapRows", 1, true, true, false},
+		{"WriteLaneMapBatch", 1, true, true, false},
 		{"SetState", 1, true, true, false},
+		{"GetBlockHeaders", 1, true, false, false},
+		{"GetBlockHeader", 1, true, false, false},
 	}
 
 	for _, c := range cases {
 		t.Run(c.block+" "+strconv.FormatInt(c.nth, 10)+map[bool]string{true: " pending", false: ""}[c.pending], func(t *testing.T) {
 			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
-			ctx := context.Background()
+
+			// An unbounded blocked call ends at this deadline, so it fails the test by name instead of hanging.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
 			bc := f.blockchainStore()
 			require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
 
@@ -1336,10 +1568,24 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 				layout, countErr := countSeedLayout(ctx, f.utxoFile())
 				require.NoError(t, countErr)
 
-				lanes := &seededLanes{layout: layout, grant: lane.Grant{Lane: 9, First: 1, Last: layout.total()}}
-				err = writeSeededRows(ctx, ulogger.TestLogger{}, store, lanes, &utxoSetTip{hash: f.tip, height: f.tipH})
+				ids, idsErr := readSeededBlockIDs(ctx, bc, f.tip, f.tipH)
+				require.NoError(t, idsErr)
+
+				lanes := &seededLanes{layout: layout, grant: lane.Grant{Lane: 9, First: 1, Last: layout.grantRecords()}, blockIDs: ids}
+
+				if c.block == "GetBlockHeadersByHeight" {
+					_, err = readSeededBlockIDs(ctx, store, f.tip, f.tipH)
+				} else {
+					// The floor step needs a depth below the tip's height of 8.
+					depth := f.settings.LaneDepth()
+					if c.block == "GetBlockHeaders" || c.block == "GetBlockHeader" {
+						depth = 3
+					}
+
+					err = writeSeededRows(ctx, ulogger.TestLogger{}, store, lanes, &utxoSetTip{hash: f.tip, height: f.tipH}, depth)
+				}
 			} else {
-				_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, f.settings, f.tip, uint64(len(f.records)))
+				_, err = takeSeederGrant(ctx, ulogger.TestLogger{}, store, f.settings, f.tip, f.grantRecords())
 			}
 
 			if c.wantErr {
@@ -1355,28 +1601,85 @@ func TestSeederLaneStoreCallsAreBounded(t *testing.T) {
 	}
 }
 
-// A batch of rows whose blocks are not all on the main chain writes none of them, and no row is
-// written for a main chain without the snapshot's tip.
+// mainChainStore is a blockchain store whose main chain reads leave out the block at height omit, or
+// give the block at height zeroAt the ID 0. A value of -1 names no height.
+type mainChainStore struct {
+	blockchain_store.Store
+	omit, zeroAt int64
+}
+
+func (s mainChainStore) GetBlockHeadersByHeight(ctx context.Context, lo, hi uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	headers, metas, err := s.Store.GetBlockHeadersByHeight(ctx, lo, hi)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		keptHeaders []*model.BlockHeader
+		keptMetas   []*model.BlockHeaderMeta
+	)
+
+	for i, m := range metas {
+		if int64(m.Height) == s.omit {
+			continue
+		}
+
+		if int64(m.Height) == s.zeroAt {
+			zeroed := *m
+			zeroed.ID = 0
+			m = &zeroed
+		}
+
+		keptHeaders = append(keptHeaders, headers[i])
+		keptMetas = append(keptMetas, m)
+	}
+
+	return keptHeaders, keptMetas, nil
+}
+
+// The block IDs are read before the seed records anything, and a main chain that cannot name them
+// is refused: one without the snapshot's tip, with a height missing, with block ID 0 above genesis,
+// or whose genesis block holds a coinbase record, which has no coinbase lane position.
 func TestSeededRowsCheckTheirBlocksBeforeAnyInsert(t *testing.T) {
 	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
 	ctx := context.Background()
 	bc := f.blockchainStore()
 	require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
 
-	// One record at each height up to 11, three above the chain's tip.
-	layout := &seedLayout{counts: make([]uint32, 12), base: make([]uint64, 12), nonCoinbase: 12}
-	for h := range layout.counts {
-		layout.counts[h], layout.base[h] = 1, uint64(h)
-	}
+	ids, err := readSeededBlockIDs(ctx, bc, f.tip, f.tipH)
+	require.NoError(t, err)
+	require.Equal(t, f.blockIDs(), ids)
+	require.Zero(t, ids[0], "genesis is block ID 0")
 
-	lanes := &seededLanes{layout: layout, grant: lane.Grant{Lane: 9, First: 1, Last: 12}}
-
-	err := writeSeededRows(ctx, ulogger.TestLogger{}, bc, lanes, &utxoSetTip{hash: f.tip, height: f.tipH})
-	require.ErrorContains(t, err, "no block at height 9")
-
-	// Nor are rows written onto a main chain that does not hold the snapshot's tip.
-	err = writeSeededRows(ctx, ulogger.TestLogger{}, bc, lanes, &utxoSetTip{hash: chainhash.HashH([]byte("other")), height: f.tipH})
+	_, err = readSeededBlockIDs(ctx, bc, chainhash.HashH([]byte("other")), f.tipH)
 	require.ErrorContains(t, err, "does not hold the snapshot's tip")
+
+	_, err = readSeededBlockIDs(ctx, bc, f.tip, f.tipH+3)
+	require.ErrorContains(t, err, "does not hold the snapshot's tip")
+
+	_, err = readSeededBlockIDs(ctx, mainChainStore{Store: bc, omit: 5, zeroAt: -1}, f.tip, f.tipH)
+	require.ErrorContains(t, err, "no block at height 5")
+
+	_, err = readSeededBlockIDs(ctx, mainChainStore{Store: bc, omit: -1, zeroAt: 5}, f.tip, f.tipH)
+	require.ErrorContains(t, err, "block ID 0 at height 5")
+
+	// The grant is taken after the read, so a refused read leaves nothing recorded.
+	_, err = prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, mainChainStore{Store: bc, omit: 5, zeroAt: -1}, f.utxoStore(), f.utxoFile(), f.tip, "")
+	require.ErrorContains(t, err, "no block at height 5")
+	require.Zero(t, handoutCount(t, bc))
+
+	_, ok, err := readSeederGrant(ctx, bc, f.tip)
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	// A coinbase record at height 0, whose block is genesis, is refused the same way.
+	g := newSeedFixture(t, settings.LaneMigrationShadow, 8, []uint32{1, 1, 1, 1, 1, 1, 0})
+	require.ErrorContains(t, g.seed(false), "coinbase at height 0")
+	require.Zero(t, handoutCount(t, g.blockchainStore()))
+
+	_, ok, err = readSeederGrant(ctx, g.blockchainStore(), g.tip)
+	require.NoError(t, err)
+	require.False(t, ok)
 
 	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
 	require.NoError(t, err)
@@ -1534,9 +1837,11 @@ func TestSeederResumesAnInterruptedSeedWithTheSamePositions(t *testing.T) {
 	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 	require.NoError(t, err)
 
+	require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+
 	store := f.utxoStore()
 
-	lanes, err := prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, bc, store, f.utxoFile(), f.tip)
+	lanes, err := prepareSeedLanes(ctx, ulogger.TestLogger{}, f.settings, bc, store, f.utxoFile(), f.tip, "")
 	require.NoError(t, err)
 
 	opts := testImportOptions()
@@ -1632,6 +1937,48 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 		require.ErrorContains(t, f.seed(false), "records no lane grant for the seed")
 	})
 
+	for _, version := range []byte{1, 2} {
+		t.Run(fmt.Sprintf("a completed seed of an older build, grant version %d", version), func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+			require.NoError(t, f.seed(false))
+
+			// The grant record with the version byte an earlier build wrote.
+			ctx := context.Background()
+			key := seederStateKey(seederGrantKeyPrefix, f.tip)
+			setState := func(key string, data []byte) {
+				bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+				require.NoError(t, err)
+				require.NoError(t, bc.SetState(ctx, key, data))
+				require.NoError(t, bc.Close(ctx))
+			}
+
+			record, err := f.blockchainStore().GetState(ctx, key)
+			require.NoError(t, err)
+
+			old := slices.Clone(record)
+			old[0] = version
+			setState(key, old)
+
+			requireRefused := func(route string, err error) {
+				require.ErrorContains(t, err, fmt.Sprintf("is version %d, from an earlier build", version), route)
+				require.ErrorContains(t, err, f.tip.String(), route)
+				require.ErrorContains(t, err, "wipe the UTXO store, the blockchain database AND the block store", route)
+			}
+
+			requireRefused("a plain re-run", f.seed(false))
+			requireRefused("-force", f.seed(true))
+
+			// Recovering the checkpoint needs none to exist.
+			setState(blockassembly.StateKey, []byte{})
+			requireRefused("-recover-checkpoint", f.recoverCheckpoint())
+
+			stored, err := f.blockchainStore().GetState(ctx, key)
+			require.NoError(t, err)
+			require.Equal(t, old, stored, "no refusal replaces the record")
+			require.Equal(t, 1, handoutCount(t, f.blockchainStore()), "no refusal takes a new grant")
+		})
+	}
+
 	t.Run("a completed seed after a refused forced one", func(t *testing.T) {
 		f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)
 		require.NoError(t, f.seed(false))
@@ -1643,26 +1990,46 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 	})
 }
 
-// The lane reader, loading the rows a seed wrote the way a process does at start, answers a
-// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then,
-// also one far below the tip, which a start with no stored floor folds; a coinbase cannot be judged.
+// A file of only coinbases takes a grant of one position, and each coinbase its block's position.
+func TestSeederSeedsAFileOfOnlyCoinbases(t *testing.T) {
+	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+	f.records = nil
+
+	for i, h := range []uint32{3, 5, 8} {
+		f.records = append(f.records, &utxopersister.UTXOWrapper{TxID: chainhash.HashH([]byte{byte(i), 0xcb}), Height: h, Coinbase: true,
+			UTXOs: []*utxopersister.UTXO{{Index: 0, Value: 50, Script: []byte{0x51}}}})
+	}
+
+	sort.Slice(f.records, func(i, j int) bool { return bytes.Compare(f.records[i].TxID[:], f.records[j].TxID[:]) < 0 })
+	f.writeSet()
+
+	require.NoError(t, f.seed(false))
+
+	grant := f.recordedGrant()
+	require.Equal(t, uint64(1), grant.Len())
+	f.requireStamped(grant)
+
+	require.NoError(t, f.seed(false), "a plain re-run of the completed seed")
+	require.NoError(t, f.seed(true), "a forced re-run")
+	f.requireStamped(grant)
+}
+
+// The lane reader answers a seeded parent, a coinbase included, by its row or by the floor, and the
+// pruner's lane rule settles it once its block is deep enough; no block above genesis is without rows.
 func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	const tipHeight = 400
 
-	// Index 6, the second record at 50, is the coinbase (newSeedFixture).
-	f := newSeedFixture(t, settings.LaneMigrationShadow, tipHeight, []uint32{50, 200, 250, 390, 395, 300, 50})
+	// Indexes 6 and 13, at heights 50 and 396, are the coinbases (newSeedFixture).
+	f := newSeedFixture(t, settings.LaneMigrationShadow, tipHeight, []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396})
+
+	// A lane depth of 100, mainnet's coinbase maturity: blocks 100 or more deep fold into the floor,
+	// and the seed anchors its first floors 100 blocks below the tip.
+	f.useLaneDepth100()
 	require.NoError(t, f.seed(false))
 
-	// A lane depth of 100, mainnet's coinbase maturity: blocks 100 or more deep fold into the floor.
-	params := *f.settings.ChainCfgParams
-	params.CoinbaseMaturity = 100
-	f.settings.ChainCfgParams = &params
-	f.settings.UtxoStore.AllowRetentionBelowReorgDepth = false
-	require.Equal(t, uint32(100), f.settings.LaneDepth())
-
 	grant := f.recordedGrant()
-	want := f.wantPositions()
-	pos := func(i int) uint64 { return lane.Pack(grant.Lane, grant.First+want[f.records[i].TxID]) }
+	want := f.wantPositions(grant, f.blockIDs())
+	pos := func(i int) uint64 { return want[f.records[i].TxID] }
 
 	of := func(height uint32, coinbase bool) int {
 		for i, w := range f.records {
@@ -1717,7 +2084,484 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, false))}),
 		"block 50 is folded by the walk from genesis")
 
-	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneCannotJudge, Reason: lanereader.ReasonCoinbase},
+	// A seeded coinbase is judged by the row of its block, or by the floor once the block is folded.
+	deepCoinbase := v.Lookup(pos(of(50, true)))
+	require.True(t, deepCoinbase.Mined)
+	require.Equal(t, lane.ViaFloor, deepCoinbase.Via)
+
+	shallowCoinbase := v.Lookup(pos(of(396, true)))
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: shallowCoinbase.BlockID, Height: 396, Seeded: true}, shallowCoinbase)
+
+	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneDelete, Reason: lanereader.ReasonSettled},
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, true)), Coinbase: true}),
-		"no row lists a seeded coinbase")
+		"a settled, fully spent seeded coinbase may be deleted instead of answering coinbase")
+
+	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneKeep, Reason: lanereader.ReasonParentShallow},
+		verdict(lanereader.PruneCandidate{ParentPos: pos(of(396, true)), Coinbase: true}))
+
+	// Today's mined block list names the seeder's stand-in block 0 for a seeded coinbase, which is
+	// not a disagreement with its row.
+	answered := laneAnswers(t)
+	r.CompareBlocks(lanereader.ReaderBlockParent, r.MainView(), f.records[of(396, true)].TxID, pos(of(396, true)), []uint32{0})
+
+	for key, n := range laneAnswers(t) {
+		if key == lanereader.ReaderBlockParent+"/"+lanereader.KindSeeded+"/row" {
+			require.Equal(t, answered[key]+1, n, "the seeded coinbase counts as seeded")
+		} else {
+			require.Equal(t, answered[key], n, "nothing else is counted: %s", key)
+		}
+	}
+
+	// No block of the chain is without rows, so the duplicate check judges a position no block took
+	// instead of answering no_rows, and finds a seeded one, a coinbase included, taken.
+	fresh, err := lane.BuildMapRows(grant.Lane, roaring64.BitmapOf(grant.Last+1000))
+	require.NoError(t, err)
+
+	taken, unjudged, err := r.BlockRepeats(ctx, f.tip, fresh)
+	require.NoError(t, err)
+	require.Zero(t, taken)
+	require.Empty(t, unjudged, "no block above genesis is without rows")
+
+	for _, i := range []int{of(395, false), of(200, false)} {
+		_, position := lane.Unpack(pos(i))
+
+		repeat, err := lane.BuildMapRows(grant.Lane, roaring64.BitmapOf(position))
+		require.NoError(t, err)
+
+		taken, unjudged, err = r.BlockRepeats(ctx, f.tip, repeat)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), taken, "a seeded position, by its row or by the floor, is taken")
+		require.Empty(t, unjudged)
+	}
+
+	for _, i := range []int{of(396, true), of(50, true)} {
+		_, position := lane.Unpack(pos(i))
+
+		repeat, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(position))
+		require.NoError(t, err)
+
+		taken, unjudged, err = r.BlockRepeats(ctx, f.tip, repeat)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), taken, "a seeded coinbase position is taken")
+		require.Empty(t, unjudged)
+	}
+
+	// Height 100 holds no record, and has its coinbase row all the same.
+	_, metas, err := f.blockchainStore().GetBlockHeadersByHeight(ctx, 100, 100)
+	require.NoError(t, err)
+	require.Len(t, metas, 1)
+
+	rows, err := f.blockchainStore().LaneMapRows(ctx, metas[0].ID)
+	require.NoError(t, err)
+	require.Equal(t, []lane.MapRow{{Lane: lane.CoinbaseLane, First: uint64(metas[0].ID), Last: uint64(metas[0].ID), Tag: lane.RowTagSeededRange}}, rows)
+
+	// The seed stored the first floors at the anchor the lane depth below the tip, for the seed's lane
+	// and the coinbase lane.
+	bc := f.blockchainStore()
+	anchorID := f.blockIDs()[tipHeight-100]
+
+	anchors, err := bc.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+
+	floorLanes := map[uint8]bool{}
+
+	for _, a := range anchors {
+		require.Equal(t, anchorID, a.AnchorBlockID, "lane %d", a.Lane)
+		require.Equal(t, uint32(tipHeight-100), a.AnchorHeight, "lane %d", a.Lane)
+
+		floorLanes[a.Lane] = true
+	}
+
+	require.Equal(t, map[uint8]bool{grant.Lane: true, lane.CoinbaseLane: true}, floorLanes)
+
+	coinbaseFloor, err := bc.LaneFloor(ctx, lane.CoinbaseLane, anchorID)
+	require.NoError(t, err)
+
+	// The 100 block IDs the fixture spent hold no block, so no coinbase takes positions 1 to 100;
+	// every coinbase at or below the anchor is taken, none is stuck.
+	listed, err := coinbaseFloor.Check()
+	require.NoError(t, err)
+
+	unused := roaring64.New()
+	unused.AddRange(1, 101)
+	require.True(t, unused.Equals(listed), "listed %v", listed)
+
+	// A reader built from the stored floors gives the answers of one built with none, at the seed's
+	// lane depth and at a smaller and a larger one, and the first reads no block below the walk's
+	// start; at the larger depth the floors lie below the anchor and are not used.
+	ids := f.blockIDs()
+	positions := map[string]uint64{
+		"an ordinary seeded position":    pos(of(200, false)),
+		"a shallow seeded position":      pos(of(395, false)),
+		"a seeded coinbase position":     pos(of(50, true)),
+		"a shallow coinbase position":    pos(of(396, true)),
+		"a position past the grant":      lane.Pack(grant.Lane, grant.Last+1),
+		"a coinbase position past a tip": lane.CoinbasePosition(ids[tipHeight] + 1),
+	}
+
+	startReader := func(depth uint32, noFloors bool) (*lanereader.Reader, *floorSource) {
+		s := *f.settings
+		s.UtxoStore.AllowRetentionBelowReorgDepth = true
+		s.GlobalBlockHeightRetention = depth
+		s.UtxoStore.BlockHeightRetentionAdjustment = 0
+		require.Equal(t, depth, s.LaneDepth())
+
+		source := &floorSource{Source: client, noFloors: noFloors, reads: map[uint32]int{}}
+		reader := lanereader.Start(ctx, ulogger.TestLogger{}, &s, source)
+		require.NotNil(t, reader)
+		require.Eventually(t, func() bool { return reader.Snapshot() != nil && reader.Snapshot().TipHeight() == tipHeight }, 30*time.Second, 50*time.Millisecond)
+
+		return reader, source
+	}
+
+	for _, depth := range []uint32{50, 100, 200} {
+		withFloors, floored := startReader(depth, false)
+		withoutFloors, unfloored := startReader(depth, true)
+
+		// Blocks 1 to 100 lie below the 288 blocks a build walks at least, so only a walk from genesis reads them.
+		require.Positive(t, unfloored.readsAt(ids[1:101]), "without floors the build walks from genesis, depth %d", depth)
+
+		if depth < 200 {
+			require.Zero(t, floored.readsAt(ids[1:101]), "the stored floors spare the walk below them, depth %d", depth)
+		} else {
+			require.Positive(t, floored.readsAt(ids[1:101]), "a floor anchored above the reader's anchor is not used, depth %d", depth)
+		}
+
+		for name, position := range positions {
+			require.Equal(t, withoutFloors.MainView().Lookup(position), withFloors.MainView().Lookup(position), "%s, depth %d", name, depth)
+		}
+	}
+
+	f.requireStamped(grant)
+}
+
+// floorSource is a lane reader's source that counts the blocks whose rows it reads, and can hide
+// every stored floor.
+type floorSource struct {
+	lanereader.Source
+	noFloors bool
+	mu       sync.Mutex
+	reads    map[uint32]int
+}
+
+func (s *floorSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	if s.noFloors {
+		return nil, nil
+	}
+
+	return s.Source.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (s *floorSource) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	s.mu.Lock()
+	s.reads[blockID]++
+	s.mu.Unlock()
+
+	return s.Source.LaneMapRows(ctx, blockID)
+}
+
+// readsAt returns how many reads the rows of the blocks with these IDs took.
+func (s *floorSource) readsAt(blockIDs []uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var n int
+	for _, id := range blockIDs {
+		n += s.reads[id]
+	}
+
+	return n
+}
+
+// useLaneDepth100 sets the lane depth to 100, mainnet's coinbase maturity.
+func (f *seedFixture) useLaneDepth100() {
+	f.t.Helper()
+
+	params := *f.settings.ChainCfgParams
+	params.CoinbaseMaturity = 100
+	f.settings.ChainCfgParams = &params
+	f.settings.UtxoStore.AllowRetentionBelowReorgDepth = false
+	require.Equal(f.t, uint32(100), f.settings.LaneDepth())
+}
+
+// floorInsertStore is a blockchain store whose InsertLaneFloors first runs before, and fails with
+// its error.
+type floorInsertStore struct {
+	blockchain_store.Store
+	before func(ctx context.Context) error
+}
+
+func (s floorInsertStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
+	if err := s.before(ctx); err != nil {
+		return err
+	}
+
+	return s.Store.InsertLaneFloors(ctx, anchorBlockID, lateRows, floors)
+}
+
+// The seed stores the first lane floors after its last row. A failed insert is logged and the seed
+// completes; a cancelled context leaves it not recorded complete, and a re-run stores the floors
+// without a late row; a chain no taller than the lane depth gets none.
+func TestSeederStoresItsFirstLaneFloors(t *testing.T) {
+	ctx := context.Background()
+	heights := []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396}
+
+	floorAnchors := func(f *seedFixture) []lane.FloorAnchor {
+		anchors, err := f.blockchainStore().LaneFloorAnchors(ctx, 0)
+		require.NoError(t, err)
+
+		return anchors
+	}
+
+	t.Run("a failed insert leaves the seed complete without floors", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 400, heights)
+		f.useLaneDepth100()
+
+		openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+			store, err := newBlockchainStore(logger, s)
+
+			return floorInsertStore{Store: store, before: func(context.Context) error { return errors.NewStorageError("refused") }}, err
+		}
+		t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+		require.NoError(t, f.seed(false))
+		openBlockchainStore = newBlockchainStore
+
+		require.Empty(t, floorAnchors(f))
+
+		written, err := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+		require.NoError(t, err)
+		require.True(t, written, "the seed is recorded complete")
+
+		exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
+		require.NoError(t, err)
+		require.True(t, exists)
+
+		f.requireStamped(f.recordedGrant())
+	})
+
+	t.Run("a cancelled context leaves the seed not complete and a re-run stores the floors", func(t *testing.T) {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 400, heights)
+		f.useLaneDepth100()
+
+		bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+		require.NoError(t, err)
+		require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+
+		tip, err := processUTXOs(ctx, ulogger.TestLogger{}, f.settings, bc, f.utxoFile(), "", false, false, "")
+		require.NoError(t, err)
+
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		stopped := floorInsertStore{Store: bc, before: func(ctx context.Context) error {
+			cancel()
+
+			return ctx.Err()
+		}}
+
+		err = writeSeededRows(cancelled, ulogger.TestLogger{}, stopped, tip.lanes, tip, f.settings.LaneDepth())
+		require.Equal(t, context.Canceled, err, "the cancellation is returned as it is, not as a warning and a later failure")
+
+		written, err := seededRowsWritten(ctx, bc, f.tip)
+		require.NoError(t, err)
+		require.False(t, written, "the cancelled seed is not recorded complete")
+		require.Empty(t, floorAnchors(f))
+
+		lateBefore, err := bc.LaneLateRows(ctx)
+		require.NoError(t, err)
+		require.NoError(t, bc.Close(ctx))
+
+		// The re-run that finishes an imported seed writes the same rows as nothing, which bumps no
+		// late-rows count, and stores the floors.
+		require.NoError(t, f.recoverCheckpoint())
+
+		lateAfter, err := f.blockchainStore().LaneLateRows(ctx)
+		require.NoError(t, err)
+		require.Equal(t, lateBefore, lateAfter, "rows written again as nothing are not late rows")
+		require.Len(t, floorAnchors(f), 2)
+
+		written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+		require.NoError(t, err)
+		require.True(t, written)
+
+		// Floors already stored are stored again as nothing.
+		again := &utxoSetTip{hash: f.tip, height: 400, lanes: tip.lanes}
+		require.NoError(t, writeSeededRows(ctx, ulogger.TestLogger{}, f.blockchainStore(), tip.lanes, again, f.settings.LaneDepth()))
+		require.Len(t, floorAnchors(f), 2)
+		f.requireStamped(f.recordedGrant())
+	})
+
+	// A tip at or below the lane depth has no anchor.
+	for _, tipHeight := range []uint32{8, 100} {
+		t.Run(fmt.Sprintf("a chain of %d blocks stores no floors", tipHeight), func(t *testing.T) {
+			f := newSeedFixture(t, settings.LaneMigrationShadow, tipHeight, fixtureHeights)
+			f.useLaneDepth100()
+
+			require.NoError(t, f.seed(false))
+			require.Empty(t, floorAnchors(f))
+
+			written, err := seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+			require.NoError(t, err)
+			require.True(t, written)
+			f.requireStamped(f.recordedGrant())
+		})
+	}
+}
+
+// failBatchStore fails its failAt-th WriteLaneMapBatch call, as a seed killed between batches stops.
+type failBatchStore struct {
+	blockchain_store.Store
+	failAt int64
+	calls  atomic.Int64
+}
+
+func (s *failBatchStore) WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error) {
+	if s.calls.Add(1) == s.failAt {
+		return 0, errors.NewStorageError("stopped at batch %d", s.failAt)
+	}
+
+	return s.Store.WriteLaneMapBatch(ctx, mode, blocks)
+}
+
+// storeSideBlock stores a block at height 1 beside the fixture's own, before any seed, so that every
+// block ID of the seeded chain differs from its height.
+func (f *seedFixture) storeSideBlock() {
+	f.t.Helper()
+
+	ctx := context.Background()
+	bc := f.blockchainStore()
+
+	genesis, err := bc.GetBlockByID(ctx, 0)
+	require.NoError(f.t, err)
+
+	cb := makeCoinbaseTx(f.t, 201, 202)
+	side := &model.Block{
+		Header: &model.BlockHeader{Version: 1, Timestamp: 1700000001, Nonce: 777, HashPrevBlock: genesis.Header.Hash(),
+			HashMerkleRoot: cb.TxIDChainHash(), Bits: genesis.Header.Bits},
+		CoinbaseTx:       cb,
+		TransactionCount: 3,
+		Height:           1,
+	}
+
+	_, _, err = bc.StoreBlock(ctx, side, "")
+	require.NoError(f.t, err)
+}
+
+// A seed killed between row batches leaves the rows of the batches that were in and does not record
+// the rows as written. A re-run with -recover-checkpoint, the way to write the rows when no checkpoint
+// is there, writes the rest, as nothing for the blocks already in, stores the floors, and ends with
+// the rows of an uninterrupted seed.
+func TestSeederKilledBetweenRowBatchesFinishesOnRerun(t *testing.T) {
+	ctx := context.Background()
+	heights := []uint32{50, 200, 250, 390, 395, 300, 50, 120, 130, 140, 150, 160, 170, 396}
+
+	saved := seededRowsBatch
+	seededRowsBatch = 20
+
+	t.Cleanup(func() { seededRowsBatch = saved })
+
+	newFixture := func() *seedFixture {
+		f := newSeedFixture(t, settings.LaneMigrationShadow, 400, heights)
+		f.useLaneDepth100()
+		f.storeSideBlock()
+
+		return f
+	}
+
+	whole := newFixture()
+	require.NoError(t, whole.seed(false))
+
+	f := newFixture()
+
+	openBlockchainStore = func(logger ulogger.Logger, s *settings.Settings) (blockchain_store.Store, error) {
+		store, err := newBlockchainStore(logger, s)
+
+		return &failBatchStore{Store: store, failAt: 3}, err
+	}
+	t.Cleanup(func() { openBlockchainStore = newBlockchainStore })
+
+	require.ErrorContains(t, f.seed(false), "stopped at batch 3")
+	openBlockchainStore = newBlockchainStore
+
+	ids := f.blockIDs()
+	require.NotEqual(t, uint32(1), ids[1], "block IDs differ from heights")
+
+	bc := f.blockchainStore()
+
+	// Every block above genesis has its coinbase row: 20 blocks in each of the two batches that went in.
+	for h := 1; h <= int(f.tipH); h++ {
+		rows, err := bc.LaneMapRows(ctx, ids[h])
+		require.NoError(t, err)
+
+		if h <= 40 {
+			require.NotEmpty(t, rows, "height %d is in a batch that went in", h)
+		} else {
+			require.Empty(t, rows, "height %d is in a batch that did not", h)
+		}
+	}
+
+	written, err := seededRowsWritten(ctx, bc, f.tip)
+	require.NoError(t, err)
+	require.False(t, written, "the rows are not recorded as written")
+
+	anchors, err := bc.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Empty(t, anchors, "no floors before the last batch")
+
+	// With no checkpoint written, the run that writes the rows again is the one with -recover-checkpoint.
+	require.NoError(t, Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, false, false, true, true))
+
+	written, err = seededRowsWritten(ctx, f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.True(t, written)
+
+	wantIDs, wholeStore, gotStore := whole.blockIDs(), whole.blockchainStore(), f.blockchainStore()
+	require.Equal(t, wantIDs, f.blockIDs())
+
+	for h := range wantIDs {
+		want, err := wholeStore.LaneMapRows(ctx, wantIDs[h])
+		require.NoError(t, err)
+
+		got, err := gotStore.LaneMapRows(ctx, ids[h])
+		require.NoError(t, err)
+		require.Equal(t, want, got, "height %d", h)
+	}
+
+	wantAnchors, err := wholeStore.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, wantAnchors)
+
+	gotAnchors, err := gotStore.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Equal(t, wantAnchors, gotAnchors, "the re-run stored the floors")
+
+	f.requireStamped(f.recordedGrant())
+}
+
+// laneAnswers returns the lane reader's answer counters by reader, kind and what answered.
+func laneAnswers(t *testing.T) map[string]float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	out := map[string]float64{}
+
+	for _, family := range families {
+		if family.GetName() != "teranode_lane_reader_answers_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+
+			out[labels["reader"]+"/"+labels["kind"]+"/"+labels["via"]] = m.GetCounter().GetValue()
+		}
+	}
+
+	return out
 }

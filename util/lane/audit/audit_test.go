@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,9 +18,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testChain is main-chain blocks with IDs 10, 11 and 12 at heights 100 to 102.
+// testChain is main-chain blocks with IDs 10, 11 and 12 at heights 100 to 102, those at or above
+// fromHeight, as a walk from there holds them.
 func testChain(fromHeight uint32) *Chain {
-	return NewChain([]Block{{ID: 10, Height: 100, MinedSet: true}, {ID: 11, Height: 101, MinedSet: true}, {ID: 12, Height: 102, MinedSet: true}}, fromHeight)
+	blocks := []Block{{ID: 10, Height: 100, MinedSet: true}, {ID: 11, Height: 101, MinedSet: true}, {ID: 12, Height: 102, MinedSet: true}}
+	blocks = slices.DeleteFunc(blocks, func(b Block) bool { return b.Height < fromHeight })
+
+	return NewChain(blocks, fromHeight)
 }
 
 // Each record lands in one own-position count and one rows-check count; only a record that can be
@@ -45,8 +50,16 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
 		{"coinbase in another lane, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverQueued},
 		// A seeded row names block ID 0 and its height; the conversion numbers it in that height's block.
-		{"seeded coinbase in lane 254 at its height's block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 at its height's block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverQueued},
 		{"seeded coinbase in lane 254 at its height's block, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverQueued},
+		{"seeded coinbase in lane 254 naming another height's block", Record{Coinbase: true, Own: lane.CoinbasePosition(12), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 naming another height's block, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.CoinbasePosition(12), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 below the walk", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverBelowWalk},
+		{"seeded coinbase in lane 254 below the walk, checked where the conversion repairs rows", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLane, CoverBelowWalk},
+		{"seeded coinbase in lane 254 past the tip", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{0}, Height: 200}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 below the walk, past any block ID", Record{Coinbase: true, Own: lane.Pack(lane.CoinbaseLane, 1<<40), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded coinbase in lane 254 below the walk, naming a walked block", Record{Coinbase: true, Own: lane.CoinbasePosition(12), BlockIDs: []uint32{0}, Height: 101}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"seeded in lane 255", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{0}, Height: 101}, OwnConversionLane, CoverBlockZero},
 		{"seeded in lane 255, checked where the conversion repairs rows", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{0}, Height: 101}, OwnConversionLane, CoverQueued},
 		{"seeded in lane 3, where the conversion repairs rows", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0}, Height: 101}, OwnLane, CoverBlockZero},
 	}
@@ -54,7 +67,12 @@ func TestTallyClassifiesARecord(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// A walk from height 0 holds genesis, whose block ID is 0 too.
-			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			chain := NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0)
+			if strings.Contains(tc.name, "below the walk") {
+				chain = testChain(102)
+			}
+
+			tally := NewTally(chain)
 			tally.ConversionWrites = strings.Contains(tc.name, "where the conversion repairs rows")
 			tc.record.Kind = "test"
 			tc.record.Parents = ParentsPresent
@@ -63,7 +81,6 @@ func TestTallyClassifiesARecord(t *testing.T) {
 			require.Equal(t, map[Count]int64{tc.own: 1, tc.cover: 1, ParentsPresent: 1}, tally.Counts)
 			require.Equal(t, map[string]int64{"test": 1}, tally.Kinds)
 			require.Equal(t, tc.cover == CoverQueued, len(tally.want) == 1)
-
 			if tc.cover == CoverQueued && tc.record.Height > 0 {
 				require.Contains(t, tally.want, uint32(11), "a seeded row is checked against its height's block")
 			}
@@ -132,7 +149,7 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	tally.ConversionWrites = true
 
 	for o := backfill.Positioned; o <= backfill.CoinbaseOffMain; o++ {
-		tally.CountNumbering(o)
+		tally.CountNumbering(o, 1)
 	}
 
 	require.Len(t, tally.Counts, 8, "every outcome but Positioned")
@@ -147,7 +164,7 @@ func TestTallyCountsNumberingOutcomes(t *testing.T) {
 	// A store whose conversion writes no coinbase position (Aerospike) counts an unplaced coinbase as
 	// it always did.
 	readOnly := NewTally(testChain(0))
-	readOnly.CountNumbering(backfill.CoinbaseOffMain)
+	readOnly.CountNumbering(backfill.CoinbaseOffMain, 1)
 	require.Equal(t, map[Count]int64{NumberCoinbase: 1}, readOnly.Counts)
 }
 
@@ -181,7 +198,15 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB, 0},
 		{"coinbase naming a block below a cut walk", 12, true, true, lane.CoinbasePosition(5), 0, "", 101},
 		// A seeded coin names block ID 0 and height 101, block 11's.
-		{"seeded coinbase naming its height's block", 0, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded coinbase naming its height's block", 0, true, true, lane.CoinbasePosition(11), 11, "", 0},
+		{"seeded coinbase naming another height's block", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded coinbase naming its height's block, below the walk", 0, true, true, lane.CoinbasePosition(11), 0, "", 102},
+		{"seeded coinbase naming its height's block, below the walk, where the conversion writes", 0, true, true, lane.CoinbasePosition(11), 0, "", 102},
+		{"seeded coinbase naming an earlier block", 0, true, true, lane.CoinbasePosition(10), 0, CoverCoinCoinbaseWrong, 0},
+		{"seeded coinbase past any block ID, below the walk", 0, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong, 102},
+		{"seeded coinbase naming a walked block, below the walk", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 102},
+		{"seeded coinbase naming a walked block, past the tip", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 102},
+		{"seeded in lane 255", 0, true, false, lane.Pack(lane.BackfillLane, 2), 0, "", 0},
 		{"seeded coinbase naming its height's block, where the conversion writes", 0, true, true, lane.CoinbasePosition(11), 11, "", 0},
 		{"seeded coinbase naming a later block, where the conversion writes", 0, true, true, lane.CoinbasePosition(12), 0, CoverCoinCoinbaseWrong, 0},
 		{"seeded in lane 255, where the conversion writes", 0, true, false, lane.Pack(lane.BackfillLane, 2), 11, "", 0},
@@ -201,6 +226,10 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			height := uint32(0)
 			if tc.mined {
 				height = 101
+			}
+
+			if strings.Contains(tc.name, "past the tip") {
+				height = 200
 			}
 
 			tally.AddCoin(tc.blockID, height, tc.mined, tc.coinbase, tc.own)

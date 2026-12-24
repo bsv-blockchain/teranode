@@ -1,13 +1,18 @@
 package teranodecli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"maps"
+	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -16,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 // What a run that writes does on utxoset, after the scan and before the audit's verdict:
@@ -25,24 +31,34 @@ import (
 //     late-November build wrote short, and coinbases stored before coinbases took lane 254.
 //  2. It numbers (the manifest, as --count-only writes it) and records the segment, so every lane 255
 //     value it then writes lies inside a recorded segment.
-//  3. Block by block, it adds the block's lane 255 row, then writes its numbered transactions'
-//     positions on their rows. It gives each coinbase without a position its lane 254 row, then its
-//     position; copies a position a transaction holds on one row to its rows without one; writes
-//     the unspent outputs' positions; and writes the parent copies it can.
+//  3. It writes every block's lane 255 row, then every lane 254 row of a coinbase it gives a
+//     position, in batches of blocks. No position is written before every row is.
+//  4. It writes the positions the position files hold on the rows of tx_ident, tx_mined,
+//     preserved_parent and spend_journal that hold none: the manifest's, each coinbase's lane 254
+//     one, and each one copied from another row; then the unspent outputs' positions, and the parent
+//     copies it can.
 //
 // Every step writes only what is missing, so a run killed at any point and run again resumes: a
-// recorded segment is written again from its manifest, never numbered afresh. The run then stops;
-// a second run audits the written store and records the segment complete.
+// recorded segment is written again from its manifest, never numbered afresh. A run that wrote
+// then audits the written store in the same invocation and records the segment complete
+// (runLaneConversion).
 
-// conversionWriteBlocks is how many manifest blocks' rows, then positions, one write step covers. A
+// conversionWriteBlocks is how many manifest blocks one InsertLaneConversionBlocks call records. A
 // variable so a test can lower it.
 var conversionWriteBlocks = 10_000
 
-// conversionFillBatch is how many copy fills the run holds and writes at a time.
-var conversionFillBatch = 100_000
+// conversionRowBatch is how many blocks one lane map batch call writes. A variable so a test can
+// lower it.
+var conversionRowBatch = 1_000
 
-// laneMapAddTimeout bounds one lane map addition, its lock waits included, so a lock another
-// database session holds fails the run, which the next run resumes, rather than hanging it.
+// conversionRowCalls is how many lane map batch calls run at once.
+const conversionRowCalls = 4
+
+// conversionRowProgress is how many blocks a row write passes between its progress lines.
+const conversionRowProgress = 100_000
+
+// laneMapAddTimeout bounds one lane map addition or batch, its lock waits included, so a lock
+// another database session holds fails the run, which the next run resumes, rather than hanging it.
 var laneMapAddTimeout = 2 * time.Minute
 
 // addLaneMapPositions is src.AddLaneMapPositions under laneMapAddTimeout.
@@ -53,11 +69,198 @@ func addLaneMapPositions(ctx context.Context, src laneConversionChain, blockID u
 	return src.AddLaneMapPositions(ctx, blockID, l, positions)
 }
 
+// writeLaneMapBatch is src.WriteLaneMapBatch in union mode under laneMapAddTimeout: each block's
+// rows of the lanes given become the union of what they list and the given positions.
+func writeLaneMapBatch(ctx context.Context, src laneConversionChain, blocks []lane.BlockRowSet) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneMapAddTimeout)
+	defer cancel()
+
+	return src.WriteLaneMapBatch(ctx, lane.RowsUnion, blocks)
+}
+
+// writeLaneRows writes the rows build gives for each of n blocks, conversionRowBatch blocks a call and
+// up to conversionRowCalls calls at once, and returns how many blocks it changed. Each block must be
+// listed once. Rows are built as their call is made, and a progress line for lane l goes out every
+// conversionRowProgress blocks. A call that fails stops the rest, and the calls made stay.
+func writeLaneRows(ctx context.Context, src laneConversionChain, n int, l uint8, build func(i int) (lane.BlockRowSet, error), out io.Writer) (int64, error) {
+	var (
+		changed, done atomic.Int64
+		outMu         sync.Mutex
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(conversionRowCalls)
+
+	for start := 0; start < n && gctx.Err() == nil; start += conversionRowBatch {
+		end := min(start+conversionRowBatch, n)
+		sets := make([]lane.BlockRowSet, 0, end-start)
+
+		for i := start; i < end; i++ {
+			set, err := build(i)
+			if err != nil {
+				_ = g.Wait()
+				return changed.Load(), err
+			}
+
+			sets = append(sets, set)
+		}
+
+		g.Go(func() error {
+			wrote, err := writeLaneMapBatch(gctx, src, sets)
+			if err != nil {
+				return err
+			}
+
+			changed.Add(int64(wrote))
+
+			if before, after := done.Load(), done.Add(int64(len(sets))); before/conversionRowProgress != after/conversionRowProgress {
+				outMu.Lock()
+				_, _ = fmt.Fprintf(out, "write: lane %d rows: %d of %d blocks done\n", l, after, n)
+				outMu.Unlock()
+			}
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return changed.Load(), err
+	}
+
+	return changed.Load(), ctx.Err()
+}
+
+// coinbaseFillBlocks is how many blocks fillCoinbaseRows reads at once.
+const coinbaseFillBlocks = 16
+
+// coinbaseFillProgress is how many blocks fillCoinbaseRows checks between its progress lines.
+const coinbaseFillProgress = 100_000
+
+// coinbaseFill is what fillCoinbaseRows found: blocks whose rows already list a lane 254 position,
+// blocks it added one to (or would add one to, when it wrote nothing), and blocks it left because
+// their mined step has not run, which writes their rows itself.
+type coinbaseFill struct{ present, added, left int64 }
+
+// fillCoinbaseRows gives each main-chain block except the one with ID 0 whose rows hold no lane 254
+// position the row that lists its own ID, the position of its coinbase. A block whose mined step has not run is left, since that step writes its
+// rows. It reads the blocks' rows 16 at a time, then writes the rows it found missing in batches
+// (writeLaneRows), which keep the block's other rows and write nothing on a repeat. Any read or
+// write error stops the run, and the batches already written stay. With write false it reads only.
+func fillCoinbaseRows(ctx context.Context, src laneConversionChain, blocks []audit.Block, write bool, out io.Writer) (coinbaseFill, error) {
+	var (
+		present, added, left, checked atomic.Int64
+		outMu                         sync.Mutex
+		need                          []audit.Block
+	)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(coinbaseFillBlocks)
+
+	for _, b := range blocks {
+		if b.ID == 0 {
+			continue
+		}
+
+		if gctx.Err() != nil {
+			break
+		}
+
+		g.Go(func() error {
+			missing, err := coinbaseRowMissing(gctx, src, b, &present, &left)
+			if err != nil {
+				return err
+			}
+
+			if missing {
+				if write {
+					outMu.Lock()
+					need = append(need, b)
+					outMu.Unlock()
+				} else {
+					added.Add(1)
+				}
+			}
+
+			if n := checked.Add(1); n%coinbaseFillProgress == 0 {
+				outMu.Lock()
+				_, _ = fmt.Fprintf(out, "coinbase rows: checked %d of %d blocks\n", n, len(blocks))
+				outMu.Unlock()
+			}
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return coinbaseFill{}, err
+	}
+
+	// The loop above stops early on a cancelled context, which g.Wait may not report.
+	if err := ctx.Err(); err != nil {
+		return coinbaseFill{}, err
+	}
+
+	if len(need) > 0 {
+		slices.SortFunc(need, func(a, b audit.Block) int { return cmp.Compare(a.ID, b.ID) })
+
+		changed, err := writeLaneRows(ctx, src, len(need), lane.CoinbaseLane, func(i int) (lane.BlockRowSet, error) {
+			rows, rErr := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(need[i].ID)))
+			return lane.BlockRowSet{BlockID: need[i].ID, Rows: rows}, rErr
+		}, out)
+		if err != nil {
+			return coinbaseFill{}, errors.NewStorageError("could not add the coinbase rows of %d blocks", len(need), err)
+		}
+
+		added.Add(changed)
+		present.Add(int64(len(need)) - changed)
+	}
+
+	fill := coinbaseFill{present: present.Load(), added: added.Load(), left: left.Load()}
+
+	verb := "added"
+	if !write {
+		verb = "would be added"
+	}
+
+	_, _ = fmt.Fprintf(out, "coinbase rows: %d blocks already list their coinbase, %d %s, %d left for the mined step\n", fill.present, fill.added, verb, fill.left)
+
+	return fill, nil
+}
+
+// coinbaseRowMissing reads one block's rows and reports whether the block needs its coinbase row. A
+// block that lists a lane 254 position is counted in present, and a block whose mined step has not
+// run in left.
+func coinbaseRowMissing(ctx context.Context, src laneConversionChain, b audit.Block, present, left *atomic.Int64) (bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, laneMapAddTimeout)
+	defer cancel()
+
+	rows, err := src.LaneMapRows(readCtx, b.ID)
+	if err != nil {
+		return false, errors.NewStorageError("could not read the map rows of block ID %d at height %d", b.ID, b.Height, err)
+	}
+
+	if slices.ContainsFunc(rows, func(r lane.MapRow) bool { return r.Lane == lane.CoinbaseLane }) {
+		present.Add(1)
+		return false, nil
+	}
+
+	if !b.MinedSet {
+		left.Add(1)
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// databaseFreeDisk reads the free disk of the database the coin step writes to. A variable so a
+// test, whose database has no disk of its own to read, can replace it.
+var databaseFreeDisk = utxoset.DatabaseFreeDisk
+
 // utxosetConversionWriter is the utxoset store's writer.
 type utxosetConversionWriter struct{ pool *pgxpool.Pool }
 
-func (w utxosetConversionWriter) WritePositions(ctx context.Context, items []utxoset.LanePosition) (utxoset.LaneWriteCounts, error) {
-	return utxoset.WriteLanePositions(ctx, w.pool, items)
+func (w utxosetConversionWriter) WriteRecords(ctx context.Context, source utxoset.CoinSource, out io.Writer) (utxoset.LaneWriteCounts, int64, error) {
+	return utxoset.WriteLaneRecordPositions(ctx, w.pool, source, out)
 }
 
 func (w utxosetConversionWriter) FillParentCopies(ctx context.Context, sentinelRow func(context.Context) error) (utxoset.ParentCopyFill, error) {
@@ -66,7 +269,7 @@ func (w utxosetConversionWriter) FillParentCopies(ctx context.Context, sentinelR
 
 func (w utxosetConversionWriter) WriteCoins(ctx context.Context, source utxoset.CoinSource, out io.Writer) (int64, error) {
 	return utxoset.WriteLaneCoinPositions(ctx, w.pool, source, utxoset.CoinWriteOptions{
-		MinFree: utxoset.LaneCoinMinFree, FreeDisk: utxoset.DatabaseFreeDisk(w.pool), Out: out,
+		MinFree: utxoset.LaneCoinMinFree, FreeDisk: databaseFreeDisk(w.pool), Out: out,
 	})
 }
 
@@ -243,7 +446,9 @@ func rowPositions(rows []lane.MapRow) (map[uint8]*roaring64.Bitmap, error) {
 
 // writeConversion makes a run's writes and returns how many rows and lane map additions it wrote;
 // none means the store holds every write already, and the run goes on to complete the segment. The
-// records and journal rows go first, then the unspent outputs (the coin step), then parent copies.
+// map rows go first, every lane 255 row and then every lane 254 row, so no record holds a position
+// its block's rows do not list. Then come the records' and journal rows' positions, the unspent
+// outputs (the coin step), and parent copies.
 func writeConversion(ctx context.Context, src laneConversionChain, w laneConversionWriter, plan segmentPlan, index *backfill.SourceIndex,
 	chain *audit.Chain, tally *audit.Tally, work string, opts laneConversionOptions, out io.Writer) (int64, error) {
 	var wrote int64
@@ -255,83 +460,69 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 
 	if m != nil {
 		defer func() { _ = m.Close() }()
+	}
 
-		n, wErr := writeManifest(ctx, src, w, m, out)
+	// The position files are built when there is a numbering, a coinbase to number or a position to
+	// copy, in the work directory, before this function writes any lane row or position: a run killed
+	// while it builds them leaves the manifest and its recorded segment, and any block row the repair
+	// (repairRows) wrote before, all of which the next run resumes or finds in place.
+	var coins *backfill.PositionFiles
+
+	anyFills, err := hasCopyFills(ctx, index)
+	if err != nil {
+		return 0, err
+	}
+
+	if m != nil || anyFills || tally.Counts[audit.NumberCoinbase] > 0 {
+		if coins, err = backfill.WritePositionFiles(ctx, filepath.Join(work, "positions"), m, index); err != nil {
+			return 0, err
+		}
+	}
+
+	if m != nil {
+		n, wErr := writeManifest(ctx, src, m, index.SeededBlocks(), out)
+		wrote += n
+
 		if wErr != nil {
 			return wrote, wErr
 		}
-
-		wrote += n
 	}
 
-	n, err := writeCoinbases(ctx, src, w, index, out)
+	n, err := writeCoinbases(ctx, src, index, out)
+	wrote += n
+
 	if err != nil {
 		return wrote, err
 	}
 
-	wrote += n
-
-	// Written a batch at a time: a run killed mid coin step leaves a fill for every transaction whose
-	// records it numbered, hundreds of millions on mainnet.
-	var (
-		fills      = make([]utxoset.LanePosition, 0, conversionFillBatch)
-		filled     int64
-		fillCounts = utxoset.LaneWriteCounts{}
-	)
-
-	flushFills := func() error {
-		if len(fills) == 0 {
-			return nil
-		}
-
-		counts, wErr := w.WritePositions(ctx, fills)
-		if wErr != nil {
-			return wErr
-		}
-
-		for table, n := range counts {
-			fillCounts[table] += n
-		}
-
+	if coins != nil {
+		// Every row is in place: a record's position is written only once the rows of its block list it.
+		counts, none, rErr := w.WriteRecords(ctx, coinSource(coins), out)
 		wrote += sumCounts(counts)
-		filled += int64(len(fills))
-		fills = fills[:0]
 
-		return nil
-	}
-
-	if err = index.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
-		fills = append(fills, utxoset.LanePosition{TxID: txid, Position: position})
-		if len(fills) < conversionFillBatch {
-			return nil
+		if rErr != nil {
+			return wrote, rErr
 		}
 
-		return flushFills()
-	}); err != nil {
-		return wrote, err
-	}
+		_, _ = fmt.Fprintf(out, "write: positions on rows: %s; %d transactions with a row and no position are in no position file\n", formatCounts(counts), none)
 
-	if err = flushFills(); err != nil {
-		return wrote, err
-	}
+		// The scan judged every row, so each transaction without a position is in a position file.
+		if none > 0 {
+			return wrote, errors.NewProcessingError("%d transactions have a row with no position and are in no position file; everything else of the records was written, the unspent outputs were not, and the conversion is not complete", none)
+		}
 
-	if filled > 0 {
-		_, _ = fmt.Fprintf(out, "write: copied the position %d transactions hold on one row to their rows without one: %s\n", filled, formatCounts(fillCounts))
-	}
-
-	if m != nil || filled > 0 || tally.Counts[audit.NumberCoinbase] > 0 {
-		coins, cErr := w.WriteCoins(ctx, coinSource(ctx, m, index), out)
-		wrote += coins
+		written, cErr := w.WriteCoins(ctx, coinSource(coins), out)
+		wrote += written
 
 		if cErr != nil {
 			return wrote, cErr
 		}
 
-		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", coins)
+		_, _ = fmt.Fprintf(out, "write: %d unspent outputs took their transaction's position\n", written)
 	}
 
-	// A run stopped after its last coin write, before putting max_wal_size back or dropping the coin
-	// positions table, leaves the next run no coin to write, so both are recovered here too.
+	// A run stopped after its last coin write, before putting max_wal_size back, leaves the next run
+	// no coin to write, so it is recovered here too.
 	if err = w.RecoverCoinStep(ctx, out); err != nil {
 		return wrote, err
 	}
@@ -344,87 +535,37 @@ func writeConversion(ctx context.Context, src laneConversionChain, w laneConvers
 	}
 
 	wrote += fill.Written
-	_, _ = fmt.Fprintf(out, "write: parent copies written %d, of them with lane 255 position 1 for a parent with no rows %d; not written: a parent's rows hold no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
+	_, _ = fmt.Fprintf(out, "write: parent copies written %d rows; transactions whose copy holds lane 255 position 1 for a parent with no rows %d, once per table; not written: a parent's rows hold no position %d, a parent's rows hold different positions %d, inpoints unreadable %d\n",
 		fill.Written, fill.Marked, fill.ParentNoPosition, fill.ParentsDiffer, fill.InpointsFaulty)
 
 	return wrote, nil
 }
 
-// coinSource is every position the coin step writes, by leaf: the manifest's (nil when the run
-// writes none), each unpositioned coinbase's lane 254 one, and each position copied between rows.
-func coinSource(ctx context.Context, m *backfill.Manifest, index *backfill.SourceIndex) utxoset.CoinSource {
-	// A copy fill holding a lane 255 position of m's segment is one of m's transactions that a killed
-	// run left part written. Only m's numbering writes those positions, and m gives it already.
-	var seg lane.ConversionSegment
-
-	if m != nil {
-		var err error
-		if seg, err = m.Segment(); err != nil {
-			return func(int16, func(chainhash.Hash, uint64) error) error { return err }
+// coinSource loads one partition's positions from the position files: the manifest's, each
+// unpositioned coinbase's lane 254 one, and each position copied between rows. The files hold every
+// partition, so the leaf rule stays the store's.
+func coinSource(files *backfill.PositionFiles) utxoset.CoinSource {
+	return func(ctx context.Context, leaf int16) (utxoset.CoinPositions, error) {
+		positions, err := files.Load(ctx, func(firstByte byte) bool { return utxoset.LeafFor([]byte{firstByte}) == leaf })
+		if err != nil {
+			return nil, err
 		}
+
+		return positions, nil
+	}
+}
+
+// errFillFound stops hasCopyFills at the first fill.
+var errFillFound = errors.NewProcessingError("a fill is found")
+
+// hasCopyFills reports whether the index holds a position to copy between rows.
+func hasCopyFills(ctx context.Context, index *backfill.SourceIndex) (bool, error) {
+	err := index.CopyFills(ctx, func(chainhash.Hash, uint64) error { return errFillFound })
+	if errors.Is(err, errFillFound) {
+		return true, nil
 	}
 
-	fromManifest := func(position uint64) bool {
-		l, p := lane.Unpack(position)
-		return m != nil && l == lane.BackfillLane && p >= seg.First && p <= seg.Last
-	}
-
-	return func(leaf int16, emit func(chainhash.Hash, uint64) error) error {
-		keep := func(txid chainhash.Hash, position uint64) error {
-			if utxoset.LeafFor(txid[:]) != leaf {
-				return nil
-			}
-
-			return emit(txid, position)
-		}
-
-		if m != nil {
-			for _, b := range m.Blocks() {
-				txids, err := m.BlockTxIDs(b.Seq)
-				if err != nil {
-					return err
-				}
-
-				for i, txid := range txids {
-					if err = keep(txid, lane.Pack(lane.BackfillLane, b.First+uint64(i))); err != nil {
-						return err
-					}
-				}
-			}
-
-			if m.HasSuffix() {
-				txids, first, err := m.SuffixTxIDs()
-				if err != nil {
-					return err
-				}
-
-				for i, txid := range txids {
-					if err = keep(txid, lane.Pack(lane.BackfillLane, first+uint64(i))); err != nil {
-						return err
-					}
-				}
-			}
-		}
-
-		if err := index.Coinbases(ctx, func(txid chainhash.Hash, blockID uint32) error {
-			position, err := backfill.CoinbasePosition(blockID)
-			if err != nil {
-				return err
-			}
-
-			return keep(txid, position)
-		}); err != nil {
-			return err
-		}
-
-		return index.CopyFills(ctx, func(txid chainhash.Hash, position uint64) error {
-			if fromManifest(position) {
-				return nil
-			}
-
-			return keep(txid, position)
-		})
-	}
+	return false, err
 }
 
 // conversionManifest is the manifest whose positions the run writes, its segment recorded: the
@@ -441,7 +582,7 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 		return nil, nil
 	case plan.resume != nil:
 	case tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix] > 0:
-		seg, _, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out)
+		seg, _, err := numberManifest(ctx, opts, plan.header, index, chain, work, out)
 		if err != nil {
 			return nil, err
 		}
@@ -481,10 +622,12 @@ func conversionManifest(ctx context.Context, src laneConversionChain, plan segme
 	return m, nil
 }
 
-// writeManifest records the manifest's blocks with the segment, then writes its positions, a run of
-// blocks at a time, each block's lane 255 row before its positions, and then the suffix's positions.
-func writeManifest(ctx context.Context, src laneConversionChain, w laneConversionWriter, m *backfill.Manifest, out io.Writer) (int64, error) {
+// writeManifest records the manifest's blocks with the segment, then writes each block's lane 255
+// row in batches (writeLaneRows), tagged seeded for a block in seeded. It writes no position: a
+// record's position is written once every row is.
+func writeManifest(ctx context.Context, src laneConversionChain, m *backfill.Manifest, seeded *roaring.Bitmap, out io.Writer) (int64, error) {
 	blocks := m.Blocks()
+
 	seg, err := m.Segment()
 	if err != nil {
 		return 0, err
@@ -496,143 +639,85 @@ func writeManifest(ctx context.Context, src laneConversionChain, w laneConversio
 		}
 	}
 
-	var (
-		wrote  int64
-		counts = utxoset.LaneWriteCounts{}
-		rows   int
-	)
+	rows, err := writeLaneRows(ctx, src, len(blocks), lane.BackfillLane, func(i int) (lane.BlockRowSet, error) {
+		b := blocks[i]
 
-	for start := 0; start < len(blocks); start += conversionWriteBlocks {
-		run := blocks[start:min(start+conversionWriteBlocks, len(blocks))]
-		items := make([]utxoset.LanePosition, 0, utxoset.LaneConversionBatch)
-		flushPositions := func() error {
-			if len(items) == 0 {
-				return nil
-			}
+		bm := roaring64.New()
+		bm.AddRange(b.First, b.First+b.Count)
 
-			c, wErr := w.WritePositions(ctx, items)
-			if wErr != nil {
-				return wErr
-			}
-
-			counts.Add(c)
-			wrote += sumCounts(c)
-			items = items[:0]
-
-			return nil
+		built, bErr := lane.BuildMapRows(lane.BackfillLane, bm)
+		if bErr == nil && seeded.Contains(b.BlockID) {
+			built, bErr = seededRange(built)
 		}
 
-		for _, b := range run {
-			txids, tErr := m.BlockTxIDs(b.Seq)
-			if tErr != nil {
-				return wrote, tErr
-			}
-
-			// A block's row goes first: a run killed between the two may leave a row listing positions
-			// no record holds yet, which the audit accepts. A position its block's row misses would
-			// be a fault that stops every later run before it could resume.
-			bm := roaring64.New()
-			bm.AddRange(b.First, b.First+b.Count)
-
-			before, after, aErr := addLaneMapPositions(ctx, src, b.BlockID, lane.BackfillLane, bm)
-			if aErr != nil {
-				return wrote, aErr
-			}
-
-			if after != before {
-				wrote++
-				rows++
-			}
-
-			for i, txid := range txids {
-				items = append(items, utxoset.LanePosition{TxID: txid, Position: lane.Pack(lane.BackfillLane, b.First+uint64(i))})
-				if len(items) == utxoset.LaneConversionBatch {
-					if err = flushPositions(); err != nil {
-						return wrote, err
-					}
-				}
-			}
-		}
-
-		if err = flushPositions(); err != nil {
-			return wrote, err
-		}
-
-		_, _ = fmt.Fprintf(out, "write: segment %d blocks %d to %d of %d written\n", seg.ID, start+1, start+len(run), len(blocks))
+		return lane.BlockRowSet{BlockID: b.BlockID, Rows: built}, bErr
+	}, out)
+	if err != nil {
+		return rows, err
 	}
 
-	if m.HasSuffix() {
-		txids, first, sErr := m.SuffixTxIDs()
-		if sErr != nil {
-			return wrote, sErr
-		}
+	_, _ = fmt.Fprintf(out, "write: segment %d lane %d rows added to %d of %d blocks\n", seg.ID, lane.BackfillLane, rows, len(blocks))
 
-		items := make([]utxoset.LanePosition, len(txids))
-		for i, txid := range txids {
-			items[i] = utxoset.LanePosition{TxID: txid, Position: lane.Pack(lane.BackfillLane, first+uint64(i))}
-		}
-
-		c, wErr := w.WritePositions(ctx, items)
-		if wErr != nil {
-			return wrote, wErr
-		}
-
-		counts.Add(c)
-		wrote += sumCounts(c)
-	}
-
-	_, _ = fmt.Fprintf(out, "write: segment %d positions on rows: %s; lane %d rows added to %d blocks\n", seg.ID, formatCounts(counts), lane.BackfillLane, rows)
-
-	return wrote, nil
+	return rows, nil
 }
 
-// writeCoinbases gives each coinbase the scan found without a position its block's coinbase lane
-// position, and adds that position to the block's lane 254 rows.
-func writeCoinbases(ctx context.Context, src laneConversionChain, w laneConversionWriter, index *backfill.SourceIndex, out io.Writer) (int64, error) {
+// seededRange tags the one range row of a seeded block as the seeder does (lane.RowTagSeededRange),
+// and refuses rows that are not one range, which the tag cannot describe.
+func seededRange(built []lane.MapRow) ([]lane.MapRow, error) {
+	if len(built) != 1 || built[0].Tag != lane.RowTagRange {
+		return nil, errors.NewProcessingError("the rows of a seeded block's lane are not one range row: %d rows", len(built))
+	}
+
+	built[0].Tag = lane.RowTagSeededRange
+
+	return built, nil
+}
+
+// writeCoinbases adds the lane 254 row, which lists the block's ID, to each block that has a
+// coinbase the scan found without a position, in batches (writeLaneRows); a block a seeded copy
+// places the coinbase in gets the seeded tag. It writes no position.
+func writeCoinbases(ctx context.Context, src laneConversionChain, index *backfill.SourceIndex, out io.Writer) (int64, error) {
+	seeded := index.SeededBlocks()
+
 	var (
-		items  []utxoset.LanePosition
-		blocks []uint32
+		ids  []uint32
+		seen = map[uint32]struct{}{}
 	)
 
-	err := index.Coinbases(ctx, func(txid chainhash.Hash, blockID uint32) error {
-		position, err := backfill.CoinbasePosition(blockID)
-		if err != nil {
+	err := index.Coinbases(ctx, func(_ chainhash.Hash, blockID uint32) error {
+		if _, err := backfill.CoinbasePosition(blockID); err != nil {
 			return err
 		}
 
-		items = append(items, utxoset.LanePosition{TxID: txid, Position: position})
-		blocks = append(blocks, blockID)
+		// Two coinbases can name one block, whose row is written once.
+		if _, ok := seen[blockID]; !ok {
+			seen[blockID] = struct{}{}
+			ids = append(ids, blockID)
+		}
 
 		return nil
 	})
-	if err != nil || len(items) == 0 {
+	if err != nil || len(ids) == 0 {
 		return 0, err
 	}
 
-	// Rows first, as for the numbered positions (writeManifest).
-	var wrote int64
+	slices.Sort(ids)
 
-	for _, id := range blocks {
-		before, after, aErr := addLaneMapPositions(ctx, src, id, lane.CoinbaseLane, roaring64.BitmapOf(uint64(id)))
-		if aErr != nil {
-			return wrote, aErr
+	rows, err := writeLaneRows(ctx, src, len(ids), lane.CoinbaseLane, func(i int) (lane.BlockRowSet, error) {
+		built, bErr := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(ids[i])))
+		if bErr == nil && seeded.Contains(ids[i]) {
+			built, bErr = seededRange(built)
 		}
 
-		if after != before {
-			wrote++
-		}
-	}
-
-	counts, err := w.WritePositions(ctx, items)
+		return lane.BlockRowSet{BlockID: ids[i], Rows: built}, bErr
+	}, out)
 	if err != nil {
-		return wrote, err
+		return rows, err
 	}
 
-	wrote += sumCounts(counts)
+	_, _ = fmt.Fprintf(out, "write: lane %d rows added to %d of %d blocks that hold a coinbase without a position\n", lane.CoinbaseLane, rows, len(ids))
 
-	_, _ = fmt.Fprintf(out, "write: %d coinbases took their block's lane %d position: %s\n", len(items), lane.CoinbaseLane, formatCounts(counts))
-
-	return wrote, nil
+	return rows, nil
 }
 
 func sumCounts(c utxoset.LaneWriteCounts) int64 {
@@ -665,13 +750,13 @@ func formatCounts(c utxoset.LaneWriteCounts) string {
 // nothing.
 func dryRunWrites(tally *audit.Tally, plan segmentPlan, out io.Writer) error {
 	if r := plan.resume; r != nil {
-		_, _ = fmt.Fprintf(out, "dry run: a run would write what recorded conversion segment %d, positions %d to %d, still lacks, from its manifest, then stop; a second run audits and completes. Nothing written\n",
+		_, _ = fmt.Fprintf(out, "dry run: a run would write what recorded conversion segment %d, positions %d to %d, still lacks, from its manifest, then audit the written store and complete the segment. Nothing written\n",
 			r.ID, r.First, r.Last)
 
 		return nil
 	}
 
-	_, _ = fmt.Fprintf(out, "dry run: a run would number %d transactions in main-chain blocks and %d in the suffix as segment %d from position %d, give %d coinbases their lane %d position, copy positions to rows without one and write the parent copies it can, then stop; a second run audits and completes. Nothing written\n",
+	_, _ = fmt.Fprintf(out, "dry run: a run would number %d transactions in main-chain blocks and %d in the suffix as segment %d from position %d, give %d coinbases their lane %d position, copy positions to rows without one and write the parent copies it can, then audit the written store and complete the segment. Nothing written\n",
 		tally.Counts[audit.NumberInBlock], tally.Counts[audit.NumberInSuffix], plan.header.Segment, plan.header.First, tally.Counts[audit.NumberCoinbase], lane.CoinbaseLane)
 
 	return nil

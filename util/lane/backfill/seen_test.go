@@ -1,16 +1,19 @@
 package backfill
 
 import (
+	"context"
 	"crypto/rand"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
 	"github.com/stretchr/testify/require"
@@ -53,17 +56,26 @@ func TestDiskSeen(t *testing.T) {
 // A scratch volume that fills makes every flush fail, and pebble retries it and then stalls writes
 // with no way to cancel them. Each writer returns the flush's error instead of hanging.
 func TestScratchWritersStopOnAFailedFlush(t *testing.T) {
+	// The index's memtable is lowered so the writes that fill it stay few; a batch of its writes is
+	// well under half of it.
+	const indexVolumeMemTable = 16 << 20
+
 	cases := []struct {
-		name string
-		open func(t *testing.T, dir string) (write func(chainhash.Hash) error, closeDB func() error)
+		name     string
+		memTable int64
+		open     func(t *testing.T, dir string) (write func(chainhash.Hash) error, closeDB func() error)
 	}{
-		{name: "placed transactions", open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
+		{name: "placed transactions", memTable: scratchMemTable, open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
 			s, err := OpenDiskSeen(dir, ScratchCacheMiB)
 			require.NoError(t, err)
 
 			return func(txid chainhash.Hash) error { _, err := s.Add(txid); return err }, s.Close
 		}},
-		{name: "numbering index", open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
+		{name: "numbering index", memTable: indexVolumeMemTable, open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
+			restore := indexMemTable
+			indexMemTable = indexVolumeMemTable
+			t.Cleanup(func() { indexMemTable = restore })
+
 			x, err := OpenSourceIndex(dir)
 			require.NoError(t, err)
 
@@ -78,13 +90,13 @@ func TestScratchWritersStopOnAFailedFlush(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		for _, tc := range cases {
 			t.Run(tc.name+", late "+strconv.FormatBool(late), func(t *testing.T) {
-				scratchWriterStopsOnAFailedFlush(t, tc.open, late)
+				scratchWriterStopsOnAFailedFlush(t, tc.open, tc.memTable, late)
 			})
 		}
 	}
 }
 
-func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error), late bool) {
+func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error), memTable int64, late bool) {
 	full := &errorfs.Toggle{Injector: errorfs.InjectorFunc(func(op errorfs.Op) error {
 		if op.Kind == errorfs.OpCreate && strings.HasSuffix(op.Path, ".sst") {
 			if late {
@@ -98,7 +110,7 @@ func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir 
 	})}
 
 	scratchFS = errorfs.Wrap(vfs.Default, full)
-	t.Cleanup(func() { scratchFS = nil })
+	t.Cleanup(func() { scratchFS = vfs.Default })
 
 	dir := filepath.Join(t.TempDir(), "scratch")
 	write, closeDB := open(t, dir)
@@ -111,7 +123,7 @@ func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir 
 		var txid chainhash.Hash
 
 		// Far past the memtables pebble holds before it stalls writes.
-		for range 8 * scratchMemTables * scratchMemTable / 32 {
+		for range 8 * scratchMemTables * memTable / 32 {
 			_, _ = rand.Read(txid[:])
 
 			if err := write(txid); err != nil {
@@ -134,6 +146,95 @@ func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir 
 
 	_, err := os.Stat(dir)
 	require.True(t, os.IsNotExist(err), "the scratch directory is removed")
+}
+
+// Scratch data is rebuilt on every run and its directory is removed on close, so no sync reaches
+// the file system: not of a table, the manifest or the directory.
+func TestScratchDatabasesNeverSync(t *testing.T) {
+	var syncs, creates atomic.Int64
+
+	scratchFS = errorfs.Wrap(vfs.Default, errorfs.InjectorFunc(func(op errorfs.Op) error {
+		switch op.Kind {
+		case errorfs.OpFileSync, errorfs.OpFileSyncData, errorfs.OpFileSyncTo:
+			syncs.Add(1)
+		case errorfs.OpCreate:
+			creates.Add(1)
+		}
+
+		return nil
+	}))
+	t.Cleanup(func() { scratchFS = vfs.Default })
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"numbering index", func(t *testing.T) {
+			restore := indexMemTable
+			indexMemTable = 256 << 10
+			t.Cleanup(func() { indexMemTable = restore })
+
+			x, err := OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+			require.NoError(t, err)
+
+			w := x.Writer()
+
+			for i := range 5000 {
+				require.NoError(t, w.AddCopy(h(strconv.Itoa(i)), identity(mined(7, 700_000, uint32(i%3)))))
+			}
+
+			require.NoError(t, w.AddCopy(h("held"), Copy{Mined: true, BlockID: 7, Own: lane.Pack(2, 4)}))
+			require.NoError(t, w.AddCopy(h("held"), mined(7, 700_000, 0)))
+			require.NoError(t, w.Close())
+			require.NoError(t, x.db.Flush())
+			require.Greater(t, x.db.Metrics().Flush.Count, int64(1))
+			require.NoError(t, x.Resolve(context.Background(), judgeChain, func(Outcome, int64) {}))
+
+			_, err = numberIndex(t, x, judgeChain, filepath.Join(t.TempDir(), "m"))
+			require.NoError(t, err)
+			require.NoError(t, x.Close())
+		}},
+		{"placed transactions", func(t *testing.T) {
+			s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"), ScratchCacheMiB)
+			require.NoError(t, err)
+
+			for i := range diskSeenBatch + 10 {
+				_, err = s.Add(chainhash.HashH([]byte(strconv.Itoa(i))))
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, s.db.Flush())
+			require.NoError(t, s.Close())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := creates.Load()
+
+			tc.run(t)
+
+			require.Greater(t, creates.Load(), before, "the database wrote files through the file system under test")
+			require.Zero(t, syncs.Load(), "no Sync, SyncData or SyncTo reached the file system")
+		})
+	}
+}
+
+// A DiskSeen looks up every addition, so its level 0 tables are still compacted.
+func TestDiskSeenStillCompacts(t *testing.T) {
+	s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"), ScratchCacheMiB)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	for round := range 8 {
+		for i := range diskSeenBatch + 1 {
+			_, err = s.Add(chainhash.HashH([]byte(strconv.Itoa(round) + "-" + strconv.Itoa(i))))
+			require.NoError(t, err)
+		}
+
+		require.NoError(t, s.db.Flush())
+	}
+
+	require.Eventually(t, func() bool { return s.db.Metrics().Compact.Count > 0 }, 30*time.Second, 50*time.Millisecond, "the level 0 tables are compacted")
 }
 
 // An addition after a background error returns it at once, not after the batch it would fill.

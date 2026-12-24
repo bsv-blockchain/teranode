@@ -76,7 +76,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 
 	// A store whose conversion writes positions also accepts what that conversion leaves; a lane 255
 	// position only when the chain carries the recorded segments.
-	require.ElementsMatch(t, []Count{OwnConversionLane, OwnCoinbaseElsewhere, ParentsNoInputs, BlocksBefore, BlocksReservedOnly, BlocksGapNothingQueued},
+	require.ElementsMatch(t, []Count{OwnConversionLane, OwnCoinbaseElsewhere, ParentsNoInputs, ParentsSeededNoInputs, BlocksBefore, BlocksReservedOnly, BlocksGapNothingQueued},
 		slices.Collect(maps.Keys(conversionWritesAccepts)), "the accepted set is pinned")
 
 	for _, c := range slices.Collect(maps.Keys(conversionWritesAccepts)) {

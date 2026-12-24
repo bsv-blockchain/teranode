@@ -127,6 +127,27 @@ func TestNumberAssignsTheDesignExample(t *testing.T) {
 	fewer.Blocks = fewer.Blocks[:1]
 	_, err = Number(context.Background(), m, fewer, facts, MemorySeen{})
 	require.Error(t, err, "a finished segment checks every recorded block")
+
+	// A nil Seen numbers the same manifest and checks no duplicate.
+	unchecked, err := CreateManifest(filepath.Join(t.TempDir(), "unchecked"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, unchecked.Close()) }()
+
+	got, err := Number(context.Background(), unchecked, src, facts, nil)
+	require.NoError(t, err)
+	require.Equal(t, seg, got)
+
+	twice, _ := exampleSource()
+	twice.Suffix = append(twice.Suffix, h("A"))
+
+	doubled, err := CreateManifest(filepath.Join(t.TempDir(), "doubled"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, doubled.Close()) }()
+
+	_, err = Number(context.Background(), doubled, twice, facts, nil)
+	require.NoError(t, err, "a nil Seen places a transaction without checking it is new")
 }
 
 // A source with no blocks and no suffix numbers nothing and finishes an empty segment.

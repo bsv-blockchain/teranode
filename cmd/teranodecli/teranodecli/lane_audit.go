@@ -65,8 +65,9 @@ It walks the main chain from the best block down to --from-height by parent hash
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
 against the block its position names only, so a duplicate coinbase (BIP30) is not a fault. A
 coinbase in another lane, a record that names only block ID 0 (seeded) and an unmined record are
-counted but not checked, because no row lists them. Block ID 0 is never checked; a record that also
-names a walked main-chain block is checked against that block. On utxoset, a transaction's identity
+counted but not checked, because no row lists them, except a seeded coinbase in lane 254: it is checked
+against the main-chain block at its height, or counted as below the walk under --from-height. A
+record that also names a walked main-chain block is checked against that block. On utxoset, a transaction's identity
 row in tx_ident names no block, so it is checked against the blocks its tx_mined rows name. With
 --from-height set, blocks without rows below the first walked block with rows are counted apart, since a block below the
 walk may have rows.
@@ -350,28 +351,47 @@ const laneAuditProgressQueue = 16
 // never waits for it, and stop, which waits for the queued lines. A line that finds the queue full
 // is dropped, so a stalled reader of out cannot hold up the scan while it reads. It still holds up
 // the command after the scan: stop waits for the queued lines, and the report goes to out directly.
+// A line said after stop starts a new writer, which the next stop waits for, so a command that scans
+// twice prints the progress of both.
 func laneAuditProgress(out io.Writer) (say func(string), stop func()) {
-	lines := make(chan string, laneAuditProgressQueue)
-	written := make(chan struct{})
-
-	go func() {
-		defer close(written)
-
-		for line := range lines {
-			_, _ = io.WriteString(out, line)
-		}
-	}()
-
-	var once sync.Once
+	var (
+		mu      sync.Mutex
+		lines   chan string
+		written chan struct{}
+	)
 
 	return func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+
+			if lines == nil {
+				lines, written = make(chan string, laneAuditProgressQueue), make(chan struct{})
+
+				go func(lines <-chan string, written chan<- struct{}) {
+					defer close(written)
+
+					for line := range lines {
+						_, _ = io.WriteString(out, line)
+					}
+				}(lines, written)
+			}
+
 			select {
 			case lines <- line:
 			default:
 			}
 		}, func() {
-			once.Do(func() { close(lines) })
-			<-written
+			mu.Lock()
+			queued, done := lines, written
+			lines = nil
+			mu.Unlock()
+
+			if queued == nil {
+				return
+			}
+
+			close(queued)
+			<-done
 		}
 }
 

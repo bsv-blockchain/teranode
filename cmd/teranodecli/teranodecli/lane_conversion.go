@@ -31,7 +31,9 @@ const laneConversionCommand = "convert-lane-history"
 
 const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without recording a
 segment. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
-every process, and lets a node start at rows once a build allows that step.
+every process. The conversion does not change utxostore_laneMigration: to run at lanes, set it to
+lanes on every process while they are stopped, on a store that supports lanes. There is no rows
+stage.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,
@@ -69,25 +71,47 @@ with the same --manifest:
   2. The manifest is written and its segment recorded before any position, so every lane 255
      value a killed run leaves lies inside a recorded segment. A recorded segment is written again
      from its manifest, never numbered afresh; if the best block moved since, the node is reset.
-  3. Block by block, the block's lane 255 row, then its transactions' positions on their identity,
-     containment, preserved and spend journal rows; then the suffix's positions.
-  4. Each coinbase without a position takes the lane 254 position of its lowest main-chain block,
-     row first.
-  5. A position a transaction holds on one row is copied to its rows without one.
-  6. The unspent outputs, one partition at a time on one connection, by updates that stay on their
-     page. Before each partition it prints the free disk (the least across the data directory,
-     pg_wal and the tablespaces, read on this host, so run it on the database's host) and stops if
-     that is below 20 GiB. It lowers max_wal_size to 4GB for this step only, recording the server's
-     value first and putting it back when the step ends; after a kill, the next writing run puts it
+  3. The lane map rows, 1,000 blocks a call with up to 4 calls at once: every block's lane 255 row,
+     then the lane 254 row of each block whose coinbase takes its position. No position is
+     written on a record before every row is.
+  4. The positions, on each identity, containment, preserved and spend journal row that holds
+     none: the numbering's, each coinbase's lane 254 position of its lowest main-chain block, and
+     a position a transaction holds on one row, copied to its rows without one. It reads the txids
+     of the rows without a position once, keeps up to 16,000,000, writes them 5,000 transactions
+     to a statement with up to 8 statements at once, and goes on, so a store seeded without
+     seeding=true, with hundreds of millions of rows without a position, is written in many
+     rounds, slowly. A transaction with a row and no position that no position file names stops
+     the run before step 5: the scan judged every row, so it is a fault, and the conversion is not
+     complete.
+  5. The unspent outputs, one partition at a time, with up to 16 connections, by updates that stay
+     on their page: each page is written in several bands of the few rows its free room holds, with
+     other page ranges written between two bands of one page, so the room of the old row versions
+     is freed in between. Before each partition it prints the free disk (the least across the data
+     directory, pg_wal and the tablespaces, read on this host, so run it on the database's host)
+     and stops if that is below 20 GiB. While it writes a partition it reads the free disk every
+     5 seconds and stops that partition's writers, with the reason, when it is below 20 GiB or
+     cannot be read: the write-ahead log can grow by tens of GiB within one partition. What was
+     written stays; free space and run again. About every minute it prints the pages done. An
+     unspent output with no position that no position file names is an error: the rest of its
+     partition is written, no later partition is, and the conversion is not complete. It lowers
+     max_wal_size to 16GB for this step only, recording the server's
+     value first and putting it back when the step ends; a run killed outright leaves it lowered,
+     and the line "coins: max_wal_size lowered" gives the statement that puts it back by hand
+     (then SELECT pg_reload_conf()); otherwise the next writing run puts it
      back first, once its stores are open (a dry run leaves it). That needs a superuser, or a
      user granted pg_read_all_settings, ALTER SYSTEM ON PARAMETER max_wal_size and EXECUTE ON
-     FUNCTION pg_reload_conf(). Without them it stops first.
-  7. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
+     FUNCTION pg_reload_conf(), and CREATE on the schema, for the table that records the
+     server's value. Without them it stops first. Reading the free disk needs a superuser or
+     pg_read_all_settings too (it reads data_directory), also when max_wal_size is already 16GB
+     or lower and is left.
+  6. Parent copies, from a record's inputs when each parent's rows hold one position, with lane
      255 position 1 for a parent with no rows, after writing the genesis row that lists it. A
      record written below the checkpoint stores no inputs and gets none.
-Lines starting "write:" and "coins:" count what was written. The run then stops: run it again with
-the same --manifest, every process still stopped, to audit the written store and record the
-segment complete.
+Lines starting "write:" and "coins:" count what was written. A run that wrote anything then reads
+both databases afresh and audits the written store in the same run, as a second run would, and
+records the segment complete. If that second pass writes again, the store changed under the run or
+the writes did not converge: the run stops, and running it again with the same --manifest, every
+process still stopped, continues.
 
 Before anything is written it checks the reserved lanes. Lane 254 may hold a coinbase's own
 position at one of its blocks, which includes both 2010 coinbases that two blocks hold. Lane 255
@@ -119,11 +143,18 @@ rows, or with only lane 254 and 255 rows, below the first block with lane 0 to 2
 main-chain blocks with mined_set and no rows above it that no record or coin names a position in
 (such as a block of only a coinbase, mined before coinbases took lane 254).
 
+On both stores, every main-chain block except genesis whose lane map rows list no lane 254 position
+gets one before the segment is recorded complete: the position of its coinbase, which is its block
+ID. A block whose mined step has not run is left, since that step writes its rows. Running the
+command again on a store already recorded complete adds them and leaves the segment complete. Every
+teranode process must be stopped while it runs. --dry-run and --count-only add none.
+
 When the store is complete it writes the assignment manifest at --manifest, records the segment
-in the blockchain database, reads the best block again, and records the segment complete with a
-digest of the audit's counts. Each step can be repeated: run again after a failure at any point
-and it continues. A segment already complete at the same best block is left as it is: the run,
-with or without --dry-run or --count-only, stops before the scan. If the best block moved after a
+in the blockchain database, adds those coinbase rows, reads the best block again, and records the
+segment complete with a digest of the audit's counts. Each step can be repeated: run again after a
+failure at any point and it continues. A segment already complete at the same best block stays
+complete: a run adds any coinbase rows that are missing and stops before the scan; with --dry-run or
+--count-only it reports how many are missing and stops there too. If the best block moved after a
 segment that assigns nothing was recorded but before it completed, the run records a new segment
 above it, and needs a new --manifest path. On utxoset a segment that assigned positions is not
 replaced: the node is reset (step 2).
@@ -133,20 +164,24 @@ gaps or not, prints how many positions it assigns in how many blocks and lists t
 no segment and no position. A fault or a failed read stops it before the manifest, as it stops a run
 without it, and so does a main-chain block without mined_set: its mined step has not finished, so
 its transactions could be counted in the suffix. Run it again with the same --manifest after a
-failure: it continues the manifest, and refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
+failure: it writes the manifest again, or checks a finished one against the frozen store and refuses
+one that the store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
-The scan builds its numbering index, and a run that numbers a manifest from it also builds the set
-of placed transactions, in a new directory under --work-dir (default: the directory of --manifest,
-or the system temp directory for a --dry-run without one), and removes it at the end, saying so if
-it cannot. The index takes disk in proportion
-to the records the scan reads (on utxoset, every row of every table), the set in proportion to the
-transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
-while it is sorted and written: up to five full copies of it (the list read, the sorted and the
-ordered copies, the record and its frame), so about 160 bytes a suffix txid before the garbage
-collector frees the earlier ones. --seen-cache-mib sets the set's
+The scan builds its numbering index, and on Aerospike a run that numbers a manifest from it also
+builds the set of placed transactions, in a new directory under --work-dir (default: the directory
+of --manifest, or the system temp directory for a --dry-run without one), and removes it at the end,
+saying so if it cannot. utxoset builds no such set: its index places each transaction once. The
+index takes disk in proportion to the records the scan reads (on utxoset, every row of every table),
+the set in proportion to the transactions numbered. A utxoset run that writes also builds, in the
+same directory, the position files its coin step reads: 40 bytes per transaction written (about 15
+GB on mainnet, twice that while they are sorted). Memory holds one block's numbered txids at a time,
+and the whole suffix while it is sorted and written: up to five full copies of it (the list read,
+the sorted and the ordered copies, the record and its frame), so about 160 bytes a suffix txid
+before the garbage collector frees the earlier ones. On Aerospike, --seen-cache-mib sets the set's
 block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
-transaction placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads
-it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
+transaction placed. It has no effect on utxoset. Each of the two also holds write buffers: the
+numbering index holds up to 768 MiB, and up to twice that while it is read for numbering; the set
+holds up to 192 MiB. A run that is killed leaves its directory, named convert-lane-history- and a
 random suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan
@@ -197,11 +232,11 @@ type laneConversionFlags struct {
 
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
-		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
+		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to use again after a failed run"),
 		dryRun:        fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
 		countOnly:     fs.Bool("count-only", false, "Write the numbering's manifest and record no segment"),
 		workDir:       fs.String("work-dir", "", "Directory for the numbering's scratch data, removed at the end (default: the directory of --manifest)"),
-		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Block cache, in MiB, of the set of placed transactions"),
+		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Aerospike only: block cache, in MiB, of the set of placed transactions; utxoset builds no such set"),
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
@@ -219,6 +254,7 @@ type laneConversionChain interface {
 	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
 	InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error
 	AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error)
+	WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (int, error)
 	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 	laneMapRowInserter
 }
@@ -267,7 +303,7 @@ type laneConversionOptions struct {
 // laneConversionWriter writes what a run numbered and filled to the UTXO store
 // (utxosetConversionWriter); a test stands in for it.
 type laneConversionWriter interface {
-	WritePositions(ctx context.Context, items []utxoset.LanePosition) (utxoset.LaneWriteCounts, error)
+	WriteRecords(ctx context.Context, source utxoset.CoinSource, out io.Writer) (utxoset.LaneWriteCounts, int64, error)
 	FillParentCopies(ctx context.Context, sentinelRow func(context.Context) error) (utxoset.ParentCopyFill, error)
 	WriteCoins(ctx context.Context, source utxoset.CoinSource, out io.Writer) (int64, error)
 	RecoverCoinStep(ctx context.Context, out io.Writer) error
@@ -322,7 +358,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 		defer closeLaneConversionChain(logger, chain, stop)
 
-		src := &dryRunRows{laneConversionChain: chain}
+		view := &dryRunRows{laneConversionChain: chain}
 		opts := f.options()
 
 		if storeURL := tSettings.UtxoStore.UtxoStore; storeURL != nil && storeURL.Scheme == utxo.NettingStoreScheme {
@@ -340,7 +376,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 			}
 		}
 
-		return runLaneConversion(ctx, src, conversionScanThen(scan, chain, src, stopProgress, out), opts, out)
+		return runLaneConversion(ctx, laneConversionSource(chain, view, !opts.dryRun && !opts.countOnly), conversionScanThen(scan, chain, view, stopProgress, out), opts, out)
 	}
 }
 
@@ -532,6 +568,22 @@ type dryRunRows struct {
 	extra map[uint32]map[uint8]*roaring64.Bitmap
 }
 
+// laneConversionSource is the store a run reads and writes through: the blockchain store itself for
+// a run that writes, and view, which lists what a run would write and refuses a batch write, for a
+// dry run and a --count-only run.
+func laneConversionSource(chain laneConversionChain, view *dryRunRows, writes bool) laneConversionChain {
+	if writes {
+		return chain
+	}
+
+	return view
+}
+
+// WriteLaneMapBatch refuses: a run reading through d writes no rows.
+func (d *dryRunRows) WriteLaneMapBatch(context.Context, lane.RowsMode, []lane.BlockRowSet) (int, error) {
+	return 0, errors.NewProcessingError("a dry run writes no lane map rows")
+}
+
 func (d *dryRunRows) sentinelAt(genesisID uint32) {
 	d.sentinel, d.genesisID = true, genesisID
 }
@@ -674,64 +726,91 @@ func planSegment(ctx context.Context, src laneConversionChain, tipID uint32, tip
 // continue it. A manifest already at path must have the same header, so a run never continues a
 // manifest written for another segment or best block.
 func openSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, error) {
-	var (
-		m   *backfill.Manifest
-		err error
-	)
+	m, err := existingSegmentManifest(path, h)
+	if err != nil || m != nil {
+		return m, err
+	}
 
+	return backfill.CreateManifest(path, h)
+}
+
+// existingSegmentManifest opens the manifest at path for writing, and returns nil when nothing is
+// there. A manifest there must have the same header.
+func existingSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, error) {
 	_, statErr := os.Stat(path)
 
 	switch {
 	case statErr == nil:
-		m, err = backfill.ResumeManifest(path)
+		m, err := backfill.ResumeManifest(path)
+		if err != nil {
+			return nil, err
+		}
+
+		if err = checkManifestHeader(path, m, h); err != nil {
+			_ = m.Close()
+
+			return nil, err
+		}
+
+		return m, nil
 	case os.IsNotExist(statErr):
-		m, err = backfill.CreateManifest(path, h)
+		return nil, nil
 	default:
-		err = errors.NewStorageError("could not read manifest %s", path, statErr)
+		return nil, errors.NewStorageError("could not read manifest %s", path, statErr)
 	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if err = checkManifestHeader(path, m, h); err != nil {
-		_ = m.Close()
-
-		return nil, err
-	}
-
-	return m, nil
 }
 
-// numberManifest writes, or continues, the manifest of the segment from the numbering index, and
-// returns its segment and how many blocks it numbers in. NumberStream refuses a continued manifest
-// the frozen source no longer gives. The set of placed transactions is built afresh under work on
-// every run, a continued one included.
-func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, seenCacheMiB int, out io.Writer) (lane.ConversionSegment, int, error) {
-	m, err := openSegmentManifest(path, h)
+// numberManifest writes the manifest of the segment from the numbering index, and returns its
+// segment and how many blocks it numbers in. Nothing at opts.manifest: it is written whole. A
+// finished manifest with this run's header, left by a run killed before it recorded the segment:
+// NumberStream checks it against the index and refuses one the frozen source no longer gives. An
+// unfinished one with this run's header, left by a tool that wrote in place, was never recorded as
+// a segment, and is replaced. A set of placed transactions is built afresh under work on every run,
+// unless the store's conversion writes positions: there the index places each transaction once.
+func numberManifest(ctx context.Context, opts laneConversionOptions, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, out io.Writer) (lane.ConversionSegment, int, error) {
+	m, err := existingSegmentManifest(opts.manifest, h)
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
 	}
 
-	defer func() { _ = m.Close() }()
-
-	seen, err := openLaneConversionSeen(filepath.Join(work, "seen"), seenCacheMiB)
-	if err != nil {
-		return lane.ConversionSegment{}, 0, err
+	if m != nil {
+		defer func() { _ = m.Close() }()
 	}
 
-	// A set that cannot close or be removed is reported, as the numbering index is, and keeps the
-	// numbering: each duplicate check read the set before adding to it, and Add refuses once a
-	// background error is stored.
-	defer func() {
-		if closeErr := seen.Close(); closeErr != nil {
-			_, _ = fmt.Fprintf(out, "could not close the set of placed transactions in %s: %v\n", work, closeErr)
+	var seen backfill.Seen
+
+	if !opts.writes {
+		disk, seenErr := openLaneConversionSeen(filepath.Join(work, "seen"), opts.seenCacheMiB)
+		if seenErr != nil {
+			return lane.ConversionSegment{}, 0, seenErr
 		}
-	}()
 
-	seg, err := index.Number(ctx, m, chain, seen)
+		seen = disk
 
-	return seg, len(m.Blocks()), err
+		// A set that cannot close or be removed is reported, as the numbering index is, and keeps the
+		// numbering: each duplicate check read the set before adding to it, and Add refuses once a
+		// background error is stored.
+		defer func() {
+			if closeErr := disk.Close(); closeErr != nil {
+				_, _ = fmt.Fprintf(out, "could not close the set of placed transactions in %s: %v\n", work, closeErr)
+			}
+		}()
+	}
+
+	number := func(m *backfill.Manifest) (lane.ConversionSegment, error) {
+		return index.Number(ctx, m, chain, seen)
+	}
+
+	switch {
+	case m == nil:
+		return backfill.WriteManifest(opts.manifest, h, number)
+	case m.Finished():
+		seg, err := number(m)
+
+		return seg, len(m.Blocks()), err
+	default:
+		return backfill.ReplaceManifest(m, number)
+	}
 }
 
 // finishEmptyManifest writes, or continues, the manifest of a segment that assigns nothing, with
@@ -846,36 +925,82 @@ func refuseReservedGrants(ctx context.Context, src laneConversionChain, height u
 	return nil
 }
 
-// runLaneConversion audits and numbers the whole store against the main chain in one scan, which
-// may fill records as it reads them (laneConversionScan). With countOnly it writes the numbering's
-// manifest and stops. Otherwise, when nothing is left to number or fill, it records an empty
-// conversion segment at the best block and completes it.
+// runLaneConversion runs one pass of the conversion (runLaneConversionPass). A pass that wrote
+// leaves a store the audit has not yet judged, so a second pass follows in the same run, reading the
+// databases afresh as a run started after the first would: it audits what was written and completes
+// the segment. A second pass that writes too means the store changed under the run, or the writes did
+// not converge, and the run stops.
 func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAuditScan, opts laneConversionOptions, out io.Writer) error {
 	started := time.Now()
 
+	wrote, err := runLaneConversionPass(ctx, src, scan, opts, started, out)
+	if err != nil || wrote == 0 {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "wrote %d rows and lane map additions in %s; the audit of the written store starts\n", wrote, time.Since(started).Round(time.Second))
+
+	wrote, err = runLaneConversionPass(ctx, src, scan, opts, started, out)
+	if err != nil {
+		return err
+	}
+
+	if wrote > 0 {
+		return errors.NewProcessingError("the audit pass of the written store wrote %d more rows and lane map additions, so the store changed under the run or the run did not converge; the segment is not complete: run %s again with the same --manifest, every teranode process stopped", wrote, laneConversionCommand)
+	}
+
+	return nil
+}
+
+// runLaneConversionPass audits and numbers the whole store against the main chain in one scan, which
+// may fill records as it reads them (laneConversionScan). With countOnly it writes the numbering's
+// manifest and stops. Otherwise, when nothing is left to number or fill, it records an empty
+// conversion segment at the best block and completes it. A pass that writes returns how many rows
+// and lane map additions it wrote, before it judges the store, which the next pass audits; one that
+// writes none goes on to complete the segment. started is when the run began, for its timings.
+func runLaneConversionPass(ctx context.Context, src laneConversionChain, scan laneAuditScan, opts laneConversionOptions, started time.Time, out io.Writer) (int64, error) {
 	// A coin step killed before its end leaves max_wal_size lowered server-wide. A writing run puts
 	// it back first, before it reads the chain, so no check that stops it later leaves it lowered.
 	if opts.writer != nil && !opts.dryRun && !opts.countOnly {
 		if err := opts.writer.RecoverCoinStep(ctx, out); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	chain, tip, err := audit.WalkMainChain(ctx, src, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	tipID := chain.Blocks[len(chain.Blocks)-1].ID
 
 	plan, err := planSegment(ctx, src, tipID, tip.Hash, opts.writes)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if plan.done != nil {
-		_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
-		return nil
+		// A build before the coinbase rows were written may have recorded this segment, so its blocks
+		// may lack the row. The segment stays complete while they are added.
+		fill, fillErr := fillCoinbaseRows(ctx, src, chain.Blocks, !opts.dryRun && !opts.countOnly, out)
+		if fillErr != nil {
+			return 0, fillErr
+		}
+
+		if err = sameBestBlock(ctx, src, tip, "the coinbase row fill"); err != nil {
+			return 0, err
+		}
+
+		switch {
+		case fill.added == 0:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
+		case opts.dryRun || opts.countOnly:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; a run would add the coinbase row of %d blocks\n", plan.done.ID, tip.Hash, tip.Height, fill.added)
+		default:
+			_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; added the coinbase row of %d blocks\n", plan.done.ID, tip.Hash, tip.Height, fill.added)
+		}
+
+		return 0, nil
 	}
 
 	if !opts.dryRun {
@@ -890,21 +1015,21 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 
 		if err = checkManifestPath(opts.manifest, headers, opts.countOnly || opts.writer != nil); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
 	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks\n", tip.Hash, tip.Height, len(chain.Blocks))
 
 	if err = refuseReservedGrants(ctx, src, tip.Height); err != nil {
-		return err
+		return 0, err
 	}
 
 	chain.Namespace = &audit.Namespace{Segments: plan.segments}
 
 	work, err := os.MkdirTemp(opts.workDir, laneConversionCommand+"-")
 	if err != nil {
-		return errors.NewStorageError("could not create a work directory in %q", opts.workDir, err)
+		return 0, errors.NewStorageError("could not create a work directory in %q", opts.workDir, err)
 	}
 
 	defer func() {
@@ -915,7 +1040,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	index, err := backfill.OpenSourceIndex(filepath.Join(work, "index"))
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	defer func() {
@@ -926,13 +1051,13 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	tally, err := scan(ctx, chain, index)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// A best block that moved during the scan means teranode is running: stop before the repair
 	// writes. It narrows the window rather than closing it; the check after the row check repeats it.
 	if err = sameBestBlock(ctx, src, tip, "the scan"); err != nil {
-		return err
+		return 0, err
 	}
 
 	// The repair writes rows only on a run that writes; otherwise it lists them in view, so the
@@ -948,26 +1073,26 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	repaired, err := repairRows(ctx, src, view, chain, tally, repairWrite, out)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	tally.DropRepairs()
 
 	if repaired > 0 && !writing && !opts.dryRun && !opts.countOnly {
-		return errors.NewProcessingError("%d block lanes need repairing and this store's run writes none; nothing was recorded", repaired)
+		return 0, errors.NewProcessingError("%d block lanes need repairing and this store's run writes none; nothing was recorded", repaired)
 	}
 
 	found, err := audit.Compare(ctx, view, tally, opts.samples)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if err = sameBestBlock(ctx, src, tip, "the repair and the row check"); err != nil {
-		return err
+		return 0, err
 	}
 
 	if err = tally.Report(out, found); err != nil {
-		return err
+		return 0, err
 	}
 
 	// A utxoset store has no fill: only the repair writes before the segment is recorded.
@@ -988,7 +1113,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if n := tally.Faults(); n > 0 {
-		return errors.NewProcessingError("%s found %d faults; %s, and %s", laneConversionCommand, n, recorded, left)
+		return 0, errors.NewProcessingError("%s found %d faults; %s, and %s", laneConversionCommand, n, recorded, left)
 	}
 
 	// A segment recorded as assigning nothing cannot take a numbering under its ID, so transactions
@@ -996,7 +1121,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	// best block that moved would.
 	if c := plan.continued; c != nil && tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix] > 0 {
 		if c.ID == ^uint32(0) {
-			return errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", c.ID)
+			return 0, errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", c.ID)
 		}
 
 		plan.header.Segment, plan.continued = c.ID+1, nil
@@ -1008,29 +1133,26 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		// A failed read can hide a transaction, so a run that numbers needs a whole scan; and a block
 		// whose mined step has not run would put its transactions in the suffix.
 		if incomplete > 0 {
-			return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
+			return 0, errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, nothing was numbered, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
 		}
 
 		if err = refuseUnwritable(ctx, src, chain, tally, out, recorded, left); err != nil {
-			return err
+			return 0, err
 		}
 
 		wrote, wErr := writeConversion(ctx, src, opts.writer, plan, index, chain, tally, work, opts, out)
 		if wErr != nil {
-			return wErr
+			return 0, wErr
 		}
 
 		if wrote > 0 {
-			_, _ = fmt.Fprintf(out, "wrote %d rows and lane map additions; run %s again with the same --manifest, every teranode process still stopped, to audit the written store and record the segment complete; took %s\n",
-				wrote, laneConversionCommand, time.Since(started).Round(time.Second))
-
-			return nil
+			return wrote, nil
 		}
 	}
 
 	allGaps, err := tally.EmptySegmentGaps()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// A failed read is no gap a later build fills: the reads are run again.
@@ -1040,7 +1162,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	if slots+copies > 0 {
 		held, err := holdsSentinelRow(ctx, view, chain.Blocks[0].ID)
 		if err != nil {
-			return err
+			return 0, err
 		}
 
 		if !held && slots > 0 {
@@ -1069,11 +1191,11 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		// The writing run's checks, with or without gaps, so a dry run never promises what it refuses.
 		// A count-only dry run checks what --count-only does, which writes no position.
 		if err = refuseUnwritable(ctx, src, chain, tally, out, recorded, left); err != nil {
-			return err
+			return 0, err
 		}
 
 		if len(gaps) > 0 {
-			return dryRunWrites(tally, plan, out)
+			return 0, dryRunWrites(tally, plan, out)
 		}
 	}
 
@@ -1083,36 +1205,41 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 			failed = fmt.Sprintf(", and %d reads failed", incomplete)
 		}
 
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled that this run did not do%s; %s, and %s", len(gaps), failed, recorded, left)
+		return 0, errors.NewProcessingError("the store needs %d kinds of record numbered or filled that this run did not do%s; %s, and %s", len(gaps), failed, recorded, left)
 	}
 
 	if incomplete > 0 {
-		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
+		return 0, errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; %s, and %s, so run it again", laneConversionCommand, incomplete, tally.ReadFailure, recorded, left)
 	}
 
 	// A main-chain block without mined_set has not finished its mined step, so its transactions may
 	// name no block and a count would put them in the suffix: with rows or without, and on a store
 	// with no rows at all.
 	if n := unfinishedBlocks(chain); opts.countOnly && n > 0 {
-		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be counted in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was recorded", n)
+		return 0, errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be counted in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was recorded", n)
 	}
 
 	if opts.countOnly {
-		return countLaneConversion(ctx, tally, plan, index, chain, work, opts, out)
+		return 0, countLaneConversion(ctx, tally, plan, index, chain, work, opts, out)
 	}
 
 	if opts.dryRun {
+		// A dry run counts the coinbase rows the run would add before it completes the segment.
+		if _, err = fillCoinbaseRows(ctx, src, chain.Blocks, false, out); err != nil {
+			return 0, err
+		}
+
 		if r := plan.resume; r != nil {
 			_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d complete: positions %d to %d, at best block %s at height %d; nothing recorded\n",
 				r.ID, r.First, r.Last, tip.Hash, tip.Height)
 
-			return nil
+			return 0, nil
 		}
 
 		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty, from position %d at best block %s at height %d; no manifest written and no segment recorded\n",
 			plan.header.Segment, plan.header.First, tip.Hash, tip.Height)
 
-		return nil
+		return 0, nil
 	}
 
 	var seg lane.ConversionSegment
@@ -1121,27 +1248,37 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		// Every write of the recorded segment is in place: this run found none left to make.
 		seg = *plan.resume
 	} else {
-		if seg, _, err = numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out); err != nil {
-			return err
+		if seg, _, err = numberManifest(ctx, opts, plan.header, index, chain, work, out); err != nil {
+			return 0, err
 		}
 
 		if seg.Last >= seg.First {
-			return errors.NewProcessingError("manifest %s assigns positions %d to %d; this store's conversion writes no positions, so it records only a segment that assigns nothing; remove the manifest before running again", opts.manifest, seg.First, seg.Last)
+			return 0, errors.NewProcessingError("manifest %s assigns positions %d to %d; this store's conversion writes no positions, so it records only a segment that assigns nothing; remove the manifest before running again", opts.manifest, seg.First, seg.Last)
 		}
 	}
 
 	if err = src.InsertLaneConversionSegment(ctx, seg); err != nil {
-		return err
+		return 0, err
 	}
 
 	if err = sameBestBlock(ctx, src, tip, "recording the segment"); err != nil {
-		return err
+		return 0, err
+	}
+
+	// Every main-chain block gets its coinbase row before the segment completes, so a run killed
+	// here leaves the segment unfinished and the next run finishes it.
+	if _, err = fillCoinbaseRows(ctx, src, chain.Blocks, true, out); err != nil {
+		return 0, err
+	}
+
+	if err = sameBestBlock(ctx, src, tip, "the coinbase row fill"); err != nil {
+		return 0, err
 	}
 
 	digest := tally.Digest(seg)
 
 	if err = src.CompleteLaneConversionSegment(ctx, seg.ID, digest); err != nil {
-		return err
+		return 0, err
 	}
 
 	if seg.Last >= seg.First {
@@ -1154,7 +1291,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	_, _ = fmt.Fprintln(out, "restart every teranode process: each decides at start whether lane input is strict")
 
-	return nil
+	return 0, nil
 }
 
 // conversionWritesClose are the counts a conversion that writes positions closes: it numbers each
@@ -1247,7 +1384,7 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 		return nil
 	}
 
-	seg, blocks, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB, out)
+	seg, blocks, err := numberManifest(ctx, opts, plan.header, index, chain, work, out)
 	if err != nil {
 		return err
 	}
