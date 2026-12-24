@@ -257,7 +257,7 @@ func TestFileOptionsToQuery(t *testing.T) {
 		// The blob server reads it back.
 		carried, err := QueryToFileOptions(query)
 		require.NoError(t, err)
-		assert.True(t, MergeOptions(NewStoreOptions(), carried).SingleAttempt)
+		require.True(t, MergeOptions(NewStoreOptions(), carried).SingleAttempt)
 
 		assert.Equal(t, "5", query.Get("dah"))
 		assert.Equal(t, "test.txt", query.Get("filename"))

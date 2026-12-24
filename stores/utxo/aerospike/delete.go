@@ -319,7 +319,9 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 }
 
 // deleteExternalBlobs deletes the external blob(s) of a transaction. Del treats a missing blob as
-// success, so this is idempotent. One attempt only — an orphan blob carries no UTXO semantics, and
+// success, so this is idempotent. No removal starts once ctx is done.
+//
+// One attempt only — an orphan blob carries no UTXO semantics, and
 // a later create of the same transaction tolerates it rather than rewriting it: the external Set
 // in create.go moves on when it gets ErrBlobAlreadyExists, so the surviving blob is kept. Same
 // txid means same bytes, so keeping it is harmless.
@@ -328,12 +330,15 @@ func (s *Store) deleteExternalBlobs(ctx context.Context, hash *chainhash.Hash, o
 		return nil
 	}
 
-	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeTx, opts...); err != nil {
-		return errors.NewStorageError("error deleting external tx blob for complete delete", err)
-	}
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeTx, fileformat.FileTypeOutputs} {
+		err := ctx.Err()
+		if err == nil {
+			err = s.externalStore.Del(ctx, hash[:], fileType, opts...)
+		}
 
-	if err := s.externalStore.Del(ctx, hash[:], fileformat.FileTypeOutputs, opts...); err != nil {
-		return errors.NewStorageError("error deleting external outputs blob for complete delete", err)
+		if err != nil {
+			return errors.NewStorageError("error deleting external %s blob for complete delete", fileType, err)
+		}
 	}
 
 	return nil

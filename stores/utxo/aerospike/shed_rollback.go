@@ -1182,11 +1182,6 @@ func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash 
 	cleanupCtx, cancel := context.WithDeadline(ctx, time.Unix(holdUntil, 0))
 	defer cancel()
 
-	// The caller was cancelled, or the claim or the caller's time ran out: no removal starts.
-	if err := cleanupCtx.Err(); err != nil {
-		return errors.NewContextCanceledError("the files of %s were not removed", hash.String(), err)
-	}
-
 	if loser != nil && loser.pages > 0 {
 		if err := s.deleteLoserPages(ctx, hash, holdUntil, loser.pages); err != nil {
 			return err
