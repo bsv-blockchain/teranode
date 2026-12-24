@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 const (
@@ -54,6 +55,8 @@ const (
 
 	msgErrorReadingSubtree      = "error reading subtree"       // error message for subtree read failures
 	msgErrorReadingHeaderNumber = "error reading header number" // error message for header number read failures
+
+	msgErrorReadingLanePositions = "error reading subtree lane positions" // error message for lane positions read failures
 )
 
 var (
@@ -191,6 +194,9 @@ func readFile(ctx context.Context, filename string, ext fileformat.FileType, log
 
 	case fileformat.FileTypeSubtreeMeta:
 		return handleSubtreeMeta(br, logger, settings, dir, filename)
+
+	case fileformat.FileTypeSubtreeLanePositions:
+		return handleSubtreeLanePositions(br)
 
 	case "":
 		return handleBlockHeader(br)
@@ -673,6 +679,40 @@ func handleSubtree(br *bufio.Reader) error {
 			} else {
 				fmt.Printf(nodeFormat, i, node.Hash)
 			}
+		}
+	}
+
+	return nil
+}
+
+// handleSubtreeLanePositions processes FileTypeSubtreeLanePositions files.
+func handleSubtreeLanePositions(br *bufio.Reader) error {
+	b, err := io.ReadAll(br)
+	if err != nil {
+		return errors.NewProcessingError(msgErrorReadingLanePositions, err)
+	}
+
+	root, positions, err := lane.DecodeSubtreePositions(b)
+	if err != nil {
+		fmt.Printf("Subtree lane positions REJECTED: %v\n", err)
+
+		return errors.NewProcessingError(msgErrorReadingLanePositions, err)
+	}
+
+	fmt.Printf("Subtree root hash: %s\n", root)
+	fmt.Printf(numTransactionsFormat, len(positions))
+	fmt.Println("Checksum: OK")
+
+	if verbose {
+		for i, packed := range positions {
+			if packed == lane.None {
+				fmt.Printf("%10d: no position\n", i)
+
+				continue
+			}
+
+			laneNumber, position := lane.Unpack(packed)
+			fmt.Printf("%10d: lane %d position %d\n", i, laneNumber, position)
 		}
 	}
 

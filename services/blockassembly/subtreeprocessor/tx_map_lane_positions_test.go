@@ -103,16 +103,16 @@ func TestSplitTxInpointsMapRecordWithoutPositionIsUnchanged(t *testing.T) {
 	require.Len(t, rec, len(plainRec)+txInpointsPositionSize, "a position costs eight bytes")
 	require.Equal(t, plainRec[3:], rec[3:len(plainRec)], "the payload and its length are as without lanes")
 
-	plainMeta, found, err := plain.AppendMetaInpoints(nil, hash)
+	plainMeta, _, found, err := plain.AppendMetaInpoints(nil, hash)
 	require.NoError(t, err)
 	require.True(t, found)
 
-	meta, found, err := withPosition.AppendMetaInpoints(nil, hash)
+	meta, _, found, err := withPosition.AppendMetaInpoints(nil, hash)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, plainMeta, meta, "the subtree meta bytes leave the position out")
 
-	serialized, found, err := withPosition.AppendSerialized(nil, hash)
+	serialized, _, found, err := withPosition.AppendSerialized(nil, hash)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, plainMeta, serialized)

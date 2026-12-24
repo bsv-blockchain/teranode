@@ -1,7 +1,9 @@
 package lane
 
 import (
+	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -9,9 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// subtreeWithMeta builds a subtree whose first node is the coinbase placeholder, then two
-// transactions: one with parents a and b, one with no parents.
-func subtreeWithMeta(t *testing.T) (*subtreepkg.Subtree, *subtreepkg.Meta) {
+// Offsets in a positions file: magic, version, root hash, node count, then the positions.
+const (
+	positionsCountAt = 4 + 1 + chainhash.HashSize
+	positionsStartAt = positionsCountAt + 4
+)
+
+// placeholderSubtree is a block's first subtree: the coinbase placeholder, then two transactions.
+func placeholderSubtree(t *testing.T) *subtreepkg.Subtree {
 	t.Helper()
 
 	st, err := subtreepkg.NewTreeByLeafCount(4)
@@ -20,168 +27,238 @@ func subtreeWithMeta(t *testing.T) (*subtreepkg.Subtree, *subtreepkg.Meta) {
 	require.NoError(t, st.AddNode(chainhash.Hash{0x11}, 1, 1))
 	require.NoError(t, st.AddNode(chainhash.Hash{0x12}, 1, 1))
 
-	meta := subtreepkg.NewSubtreeMeta(st)
-	meta.TxInpoints[1] = subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{{0xA}, {0xB}}, []uint32{1, 0, 2, 0, 1})
-	meta.TxInpoints[2] = subtreepkg.NewTxInpoints()
-
-	return st, meta
+	return st
 }
 
-// positionsOf builds a positions set node by node.
-func positionsOf(t *testing.T, root chainhash.Hash, nodes ...TxPositions) *SubtreePositions {
+// plainSubtree holds two transactions and no coinbase placeholder.
+func plainSubtree(t *testing.T) *subtreepkg.Subtree {
 	t.Helper()
 
-	s := NewSubtreePositions(root, len(nodes), 0)
-	for _, n := range nodes {
-		require.NoError(t, s.AppendNode(n.Own, n.Parents))
-	}
+	st, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, st.AddNode(chainhash.Hash{0x21}, 1, 1))
+	require.NoError(t, st.AddNode(chainhash.Hash{0x22}, 1, 1))
 
-	return s
+	return st
 }
 
-func samplePositions(t *testing.T, st *subtreepkg.Subtree) *SubtreePositions {
+func samplePositions() []uint64 {
+	return []uint64{None, Pack(7, 100), Pack(255, 2)}
+}
+
+func encodePositions(t *testing.T, root chainhash.Hash, positions []uint64) []byte {
 	t.Helper()
 
-	return positionsOf(t, *st.RootHash(),
-		TxPositions{},
-		TxPositions{Own: Pack(7, 100), Parents: []uint64{Pack(255, 2), Pack(0, 1)}},
-		TxPositions{Own: Pack(7, 101)},
-	)
+	b, err := EncodeSubtreePositions(root, positions)
+	require.NoError(t, err)
+
+	return b
+}
+
+// resum rewrites the trailing checksum, so a changed file reaches the checks after it.
+func resum(b []byte) []byte {
+	out := bytes.Clone(b)
+	body := out[:len(out)-4]
+	binary.LittleEndian.PutUint32(out[len(body):], crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)))
+
+	return out
+}
+
+func withUint32(b []byte, at int, value uint32) []byte {
+	out := bytes.Clone(b)
+	binary.LittleEndian.PutUint32(out[at:], value)
+
+	return out
+}
+
+func withPosition(b []byte, node int, position uint64) []byte {
+	out := bytes.Clone(b)
+	binary.LittleEndian.PutUint64(out[positionsStartAt+node*PositionSize:], position)
+
+	return out
 }
 
 func TestSubtreePositionsRoundTrip(t *testing.T) {
-	st, meta := subtreeWithMeta(t)
-	s := samplePositions(t, st)
+	st := placeholderSubtree(t)
+	root := *st.RootHash()
+	positions := samplePositions()
 
-	require.Equal(t, 3, s.Len())
-	require.Equal(t, []uint64{Pack(255, 2), Pack(0, 1)}, s.NodeParents(1))
-	require.Empty(t, s.NodeParents(2))
+	b := encodePositions(t, root, positions)
+	require.Equal(t, len(b), cap(b), "sized exactly")
 
-	b, err := EncodeSubtreePositions(s)
+	want := append([]byte("LNSP"), 2)
+	want = append(want, root[:]...)
+	want = binary.LittleEndian.AppendUint32(want, 3)
+	want = AppendPositions(want, positions)
+	want = binary.LittleEndian.AppendUint32(want, crc32.Checksum(want, crc32.MakeTable(crc32.Castagnoli)))
+	require.Equal(t, want, b)
+
+	gotRoot, got, err := DecodeSubtreePositions(b)
 	require.NoError(t, err)
+	require.Equal(t, root, gotRoot)
+	require.Equal(t, positions, got)
 
-	// The columns: three own positions, three parent counts, then the two parent positions.
-	head := subtreePositionsHead
-	require.Equal(t, "LNSP", string(b[:4]))
-	require.Equal(t, SubtreePositionsVersion, b[4])
-	require.Equal(t, uint32(3), binary.LittleEndian.Uint32(b[head-4:]))
-	require.Equal(t, AppendPositions(nil, []uint64{0, Pack(7, 100), Pack(7, 101)}), b[head:head+24])
-	require.Equal(t, []byte{0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0}, b[head+24:head+36])
-	require.Equal(t, AppendPositions(nil, []uint64{Pack(255, 2), Pack(0, 1)}), b[head+36:])
-
-	got, err := DecodeSubtreePositions(b)
+	got, err = SubtreePositionsFor(b, st)
 	require.NoError(t, err)
-	require.Equal(t, s.RootHash, got.RootHash)
-	require.Equal(t, s.Own, got.Own)
-	require.Equal(t, s.ParentStart, got.ParentStart)
-	require.Equal(t, s.Parents, got.Parents)
-	require.NoError(t, CheckSubtreePositions(got, st, meta))
+	require.Equal(t, positions, got)
 
-	// A node's parents are a capped view: appending to one cannot overwrite the next node's.
-	view := got.NodeParents(1)
-	require.Equal(t, len(view), cap(view))
+	encoded, err := EncodeSubtreePositionsFor(st, positions)
+	require.NoError(t, err)
+	require.Equal(t, b, encoded)
+
+	// A subtree with no placeholder has a position at node 0.
+	plain := plainSubtree(t)
+	plainPositions := []uint64{Pack(0, 1), Pack(254, 9)}
+
+	got, err = SubtreePositionsFor(encodePositions(t, *plain.RootHash(), plainPositions), plain)
+	require.NoError(t, err)
+	require.Equal(t, plainPositions, got)
+
+	require.Equal(t, 1.0, testing.AllocsPerRun(10, func() {
+		if _, err := EncodeSubtreePositions(root, positions); err != nil {
+			panic(err)
+		}
+	}), "one allocation, the file")
 }
 
-// Decoding costs four allocations, the result and its three arrays, however many nodes.
-func TestDecodeSubtreePositionsAllocatesPerSubtreeNotPerNode(t *testing.T) {
-	s := NewSubtreePositions(chainhash.Hash{1}, 10_000, 10_000)
-	for i := 0; i < 10_000; i++ {
-		require.NoError(t, s.AppendNode(Pack(3, uint64(i)+1), []uint64{Pack(4, uint64(i)+1)}))
+func TestEncodeSubtreePositionsRefusesInvalid(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		positions []uint64
+		wantErr   string
+	}{
+		{"no position after node 0", []uint64{None, Pack(7, 100), None}, "node 2"},
+		{"a lane with position 0", []uint64{None, Pack(3, 0)}, "node 1"},
+		{"a lane with position 0 at node 0", []uint64{Pack(3, 0), Pack(3, 1)}, "node 0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := EncodeSubtreePositions(chainhash.Hash{1}, tt.positions)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Nil(t, b)
+		})
 	}
+}
 
-	b, err := EncodeSubtreePositions(s)
+func TestDecodeSubtreePositionsRefuses(t *testing.T) {
+	good := encodePositions(t, chainhash.Hash{1}, samplePositions())
+	end := len(good)
+
+	for _, tt := range []struct {
+		name    string
+		file    []byte
+		wantErr string
+	}{
+		{"empty", nil, "too short"},
+		{"wrong magic", append([]byte("LNSB"), good[4:]...), "does not start with"},
+		{"version 1", resum(append(append([]byte("LNSP"), 1), good[5:]...)), "unsupported version 1"},
+		{"cut in the magic", good[:2], "too short"},
+		{"cut before the version", good[:4], "too short"},
+		{"cut in the root hash", good[:20], "too short"},
+		{"cut in the node count", good[:positionsCountAt+2], "too short"},
+		{"cut in the positions", good[:positionsStartAt+10], "claims 3 nodes"},
+		{"cut before the checksum", good[:end-4], "claims 3 nodes"},
+		{"cut in the checksum", good[:end-1], "claims 3 nodes"},
+		{"one trailing byte", append(bytes.Clone(good), 0), "claims 3 nodes"},
+		{"a count one too large", resum(withUint32(good, positionsCountAt, 4)), "claims 4 nodes"},
+		{"a count one too small", resum(withUint32(good, positionsCountAt, 2)), "claims 2 nodes"},
+		{"a count near 2^32", resum(withUint32(good, positionsCountAt, 0xFFFFFFFF)), "claims 4294967295 nodes"},
+		{"a changed position with the old checksum", withPosition(good, 1, Pack(7, 101)), "checksum"},
+		{"no position after node 0", resum(withPosition(good, 1, None)), "node 1"},
+		{"an invalid position", resum(withPosition(good, 2, Pack(3, 0))), "node 2"},
+		{"an invalid position at node 0", resum(withPosition(good, 0, Pack(3, 0))), "node 0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, positions, err := DecodeSubtreePositions(tt.file)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Nil(t, positions)
+		})
+	}
+}
+
+// Without the checksum a flipped bit in a position reads as another valid position.
+func TestDecodeSubtreePositionsRefusesEveryFlippedBit(t *testing.T) {
+	good := encodePositions(t, chainhash.Hash{1}, samplePositions())
+
+	for bit := 0; bit < len(good)*8; bit++ {
+		flipped := bytes.Clone(good)
+		flipped[bit/8] ^= 1 << (bit % 8)
+
+		_, _, err := DecodeSubtreePositions(flipped)
+		require.Error(t, err, "bit %d", bit)
+	}
+}
+
+func TestSubtreePositionsForRefusesAnotherSubtree(t *testing.T) {
+	first := placeholderSubtree(t)
+	plain := plainSubtree(t)
+
+	shorter, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, shorter.AddCoinbaseNode())
+	require.NoError(t, shorter.AddNode(chainhash.Hash{0x11}, 1, 1))
+
+	empty, err := subtreepkg.NewTreeByLeafCount(2)
 	require.NoError(t, err)
 
+	file := encodePositions(t, *first.RootHash(), samplePositions())
+
+	for _, tt := range []struct {
+		name    string
+		file    []byte
+		subtree *subtreepkg.Subtree
+		wantErr string
+	}{
+		{"another subtree's file", file, plain, "are for subtree"},
+		{"a shorter subtree", file, shorter, "are for subtree"},
+		{"an empty subtree", file, empty, "are for subtree"},
+		{"one position too few", encodePositions(t, *first.RootHash(), samplePositions()[:2]), first, "hold 2 nodes"},
+		{"no position at a transaction's node 0", encodePositions(t, *plain.RootHash(), []uint64{None, Pack(1, 2)}), plain, "node 0"},
+		{"a position at the placeholder", encodePositions(t, *first.RootHash(), []uint64{Pack(254, 9), Pack(7, 100), Pack(255, 2)}), first, "node 0"},
+		{"a file that does not decode", file[:len(file)-1], first, "claims 3 nodes"},
+		{"no subtree", file, nil, "subtree is required"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			positions, err := SubtreePositionsFor(tt.file, tt.subtree)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Nil(t, positions)
+		})
+	}
+
+	// The writer for a subtree refuses what the reader for it would.
+	for _, tt := range []struct {
+		name      string
+		subtree   *subtreepkg.Subtree
+		positions []uint64
+		wantErr   string
+	}{
+		{"no subtree", nil, samplePositions(), "root hash is required"},
+		{"one position too few", first, samplePositions()[:2], "hold 2 nodes"},
+		{"no position at a transaction's node 0", plain, []uint64{None, Pack(1, 2)}, "node 0"},
+		{"a position at the placeholder", first, []uint64{Pack(254, 9), Pack(7, 100), Pack(255, 2)}, "node 0"},
+	} {
+		t.Run("encode "+tt.name, func(t *testing.T) {
+			b, err := EncodeSubtreePositionsFor(tt.subtree, tt.positions)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Nil(t, b)
+		})
+	}
+}
+
+// Decoding costs one allocation, the positions, however many nodes.
+func TestDecodeSubtreePositionsAllocatesPerSubtreeNotPerNode(t *testing.T) {
+	positions := make([]uint64, 10_000)
+	for i := range positions {
+		positions[i] = Pack(3, uint64(i)+1)
+	}
+
+	b := encodePositions(t, chainhash.Hash{1}, positions)
+
 	allocs := testing.AllocsPerRun(10, func() {
-		if _, err := DecodeSubtreePositions(b); err != nil {
+		if _, _, err := DecodeSubtreePositions(b); err != nil {
 			panic(err)
 		}
 	})
-	require.LessOrEqual(t, allocs, float64(4), "the struct and its three arrays")
-}
-
-func TestCheckSubtreePositionsRejectsMismatch(t *testing.T) {
-	st, meta := subtreeWithMeta(t)
-
-	wrongRoot := samplePositions(t, st)
-	wrongRoot.RootHash = chainhash.Hash{9}
-	require.Error(t, CheckSubtreePositions(wrongRoot, st, meta))
-
-	missingParent := positionsOf(t, *st.RootHash(), TxPositions{}, TxPositions{Own: Pack(7, 100), Parents: []uint64{Pack(255, 2)}}, TxPositions{Own: Pack(7, 101)})
-	require.Error(t, CheckSubtreePositions(missingParent, st, meta))
-
-	extraNode := samplePositions(t, st)
-	require.NoError(t, extraNode.AppendNode(Pack(1, 1), nil))
-	require.Error(t, CheckSubtreePositions(extraNode, st, meta))
-
-	require.Error(t, CheckSubtreePositions(samplePositions(t, st), nil, meta))
-	require.Error(t, CheckSubtreePositions(nil, st, meta))
-
-	// The coinbase placeholder may carry no parents. Its own position is None, so only the parent
-	// check refuses this.
-	withParents := positionsOf(t, *st.RootHash(), TxPositions{Parents: []uint64{Pack(1, 1)}}, TxPositions{Own: Pack(7, 100), Parents: []uint64{Pack(255, 2), Pack(0, 1)}}, TxPositions{Own: Pack(7, 101)})
-	require.ErrorContains(t, CheckSubtreePositions(withParents, st, meta), "coinbase placeholder, has parent positions")
-
-	positioned := samplePositions(t, st)
-	positioned.Own[0] = Pack(254, 9)
-	require.Error(t, CheckSubtreePositions(positioned, st, meta), "the coinbase placeholder has no position yet")
-
-	// Node 0 may be position-less only when it is the coinbase placeholder.
-	plain, err := subtreepkg.NewTreeByLeafCount(2)
-	require.NoError(t, err)
-	require.NoError(t, plain.AddNode(chainhash.Hash{0x21}, 1, 1))
-	require.NoError(t, plain.AddNode(chainhash.Hash{0x22}, 1, 1))
-	plainMeta := subtreepkg.NewSubtreeMeta(plain)
-	plainMeta.TxInpoints[0] = subtreepkg.NewTxInpoints()
-	plainMeta.TxInpoints[1] = subtreepkg.NewTxInpoints()
-
-	require.Error(t, CheckSubtreePositions(positionsOf(t, *plain.RootHash(), TxPositions{}, TxPositions{Own: Pack(1, 2)}), plain, plainMeta))
-	require.NoError(t, CheckSubtreePositions(positionsOf(t, *plain.RootHash(), TxPositions{Own: Pack(1, 1)}, TxPositions{Own: Pack(1, 2)}), plain, plainMeta))
-}
-
-func TestSubtreePositionsRefusesInvalid(t *testing.T) {
-	st, _ := subtreeWithMeta(t)
-
-	bad := samplePositions(t, st)
-	bad.Own[2] = None
-	_, err := EncodeSubtreePositions(bad)
-	require.Error(t, err, "only node 0 may lack a position")
-
-	bad = samplePositions(t, st)
-	bad.Parents[1] = Pack(3, 0)
-	_, err = EncodeSubtreePositions(bad)
-	require.Error(t, err, "zero parent position")
-
-	bad = samplePositions(t, st)
-	bad.ParentStart[3] = 1
-	_, err = EncodeSubtreePositions(bad)
-	require.Error(t, err, "offsets that do not match the parents")
-
-	good, err := EncodeSubtreePositions(samplePositions(t, st))
-	require.NoError(t, err)
-
-	head := subtreePositionsHead
-	countsAt := head + 3*PositionSize
-
-	for name, b := range map[string][]byte{
-		"short":          good[:10],
-		"magic":          append([]byte("LNSB"), good[4:]...),
-		"version":        append(append([]byte("LNSP"), 9), good[5:]...),
-		"truncated":      good[:len(good)-1],
-		"trailing":       append(append([]byte{}, good...), 0),
-		"node count":     withUint32(good, head-4, 1<<30),
-		"counts too big": withUint32(good, countsAt+4, 3),
-		"counts short":   withUint32(good, countsAt+4, 1),
-	} {
-		_, err := DecodeSubtreePositions(b)
-		require.Error(t, err, name)
-	}
-
-	// A zero position written into node 2's own slot is refused on decode.
-	zeroed := append([]byte{}, good...)
-	copy(zeroed[head+2*PositionSize:], make([]byte, PositionSize))
-	_, err = DecodeSubtreePositions(zeroed)
-	require.Error(t, err)
+	require.LessOrEqual(t, allocs, 1.0, "the positions array")
 }
 
 // A positions file claiming 2^31 nodes in a few bytes is refused before anything is sized from
@@ -194,54 +271,19 @@ func TestDecodeSubtreePositionsBoundsItsAllocationByTheBuffer(t *testing.T) {
 
 	var err error
 
-	n := allocatedBy(func() { _, err = DecodeSubtreePositions(b) })
-	require.Error(t, err)
+	n := allocatedBy(func() { _, _, err = DecodeSubtreePositions(b) })
+	require.ErrorContains(t, err, "claims 2147483647 nodes")
 	require.Less(t, n, uint64(1<<20), "allocated %d bytes for a %d-byte file", n, len(b))
-
-	// Counts that sum past the parent block are refused before the parent array is made.
-	one := append([]byte(subtreePositionsMagic), SubtreePositionsVersion)
-	one = append(one, make([]byte, 32)...)
-	one = binary.LittleEndian.AppendUint32(one, 1)
-	one = AppendPosition(one, Pack(1, 1))
-	one = binary.LittleEndian.AppendUint32(one, 1<<31)
-
-	n = allocatedBy(func() { _, err = DecodeSubtreePositions(one) })
-	require.Error(t, err)
-	require.Less(t, n, uint64(1<<20), "allocated %d bytes for counts claiming 2^31 parents", n)
-
-	// Counts that sum past 2^32 are refused by the 32-bit total check, which runs before the
-	// length check. Its own error text pins it: with the check gone, this file would fail only
-	// the length check, and a parent block that matches a 2^32 total is over 34 GB.
-	two := append([]byte(subtreePositionsMagic), SubtreePositionsVersion)
-	two = append(two, make([]byte, 32)...)
-	two = binary.LittleEndian.AppendUint32(two, 2)
-	two = AppendPositions(two, []uint64{Pack(1, 1), Pack(1, 2)})
-	two = binary.LittleEndian.AppendUint32(two, 0xFFFFFFFF)
-	two = binary.LittleEndian.AppendUint32(two, 1)
-
-	_, err = DecodeSubtreePositions(two)
-	require.ErrorContains(t, err, "past 2^32")
 }
 
-func withUint32(b []byte, at int, v uint32) []byte {
-	out := append([]byte{}, b...)
-	binary.LittleEndian.PutUint32(out[at:], v)
-
-	return out
-}
-
-// BenchmarkDecodeSubtreePositions decodes a million-node subtree with one parent per node.
+// BenchmarkDecodeSubtreePositions decodes a million-node subtree.
 func BenchmarkDecodeSubtreePositions(b *testing.B) {
-	const nodes = 1 << 20
-
-	s := NewSubtreePositions(chainhash.Hash{1}, nodes, nodes)
-	for i := 0; i < nodes; i++ {
-		if err := s.AppendNode(Pack(3, uint64(i)+1), []uint64{Pack(4, uint64(i)+1)}); err != nil {
-			b.Fatal(err)
-		}
+	positions := make([]uint64, 1<<20)
+	for i := range positions {
+		positions[i] = Pack(3, uint64(i)+1)
 	}
 
-	data, err := EncodeSubtreePositions(s)
+	data, err := EncodeSubtreePositions(chainhash.Hash{1}, positions)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -251,18 +293,14 @@ func BenchmarkDecodeSubtreePositions(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		if _, err := DecodeSubtreePositions(data); err != nil {
+		if _, _, err := DecodeSubtreePositions(data); err != nil {
 			b.Fatal(err)
 		}
 	}
 }
 
 func FuzzDecodeSubtreePositions(f *testing.F) {
-	s := NewSubtreePositions(chainhash.Hash{1}, 2, 1)
-	_ = s.AppendNode(None, nil)
-	_ = s.AppendNode(Pack(1, 1), []uint64{Pack(2, 2)})
-
-	b, err := EncodeSubtreePositions(s)
+	b, err := EncodeSubtreePositions(chainhash.Hash{1}, []uint64{None, Pack(1, 1)})
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -270,13 +308,22 @@ func FuzzDecodeSubtreePositions(f *testing.F) {
 	f.Add(b)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		got, err := DecodeSubtreePositions(data)
-		if err != nil {
-			return
+		inputs := [][]byte{data}
+
+		// Also with a matching checksum, or most mutations stop there.
+		if len(data) >= 4 {
+			inputs = append(inputs, resum(data))
 		}
 
-		again, err := EncodeSubtreePositions(got)
-		require.NoError(t, err)
-		require.Equal(t, data, again)
+		for _, in := range inputs {
+			root, positions, err := DecodeSubtreePositions(in)
+			if err != nil {
+				continue
+			}
+
+			again, err := EncodeSubtreePositions(root, positions)
+			require.NoError(t, err)
+			require.Equal(t, in, again)
+		}
 	})
 }

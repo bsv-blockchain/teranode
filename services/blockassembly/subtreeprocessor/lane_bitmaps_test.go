@@ -196,6 +196,62 @@ func TestATxRemovedAndAddedAgainKeepsItsPosition(t *testing.T) {
 	}
 }
 
+// deletedTxSpy reads the deleted-tx backup when a tx is put back into the pool's map.
+type deletedTxSpy struct {
+	TxInpointsMap
+	stp      *SubtreeProcessor
+	backedUp map[chainhash.Hash]uint64
+}
+
+func (s *deletedTxSpy) SetIfNotExistsAt(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, position uint64) (*subtreepkg.TxInpoints, bool) {
+	if deleted, ok := s.stp.deletedTxs.Get(hash); ok {
+		s.backedUp[hash] = deleted.LanePosition
+	}
+
+	return s.TxInpointsMap.SetIfNotExistsAt(hash, inpoints, position)
+}
+
+// The deleted-tx backup keeps a tx's lane position, which a subtree still being stored writes to
+// its positions file: for a tx removed from the pool, and for one a re-chain takes out and puts back.
+func TestTheDeletedTxBackupKeepsTheLanePosition(t *testing.T) {
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
+			stp, _ := keptLanePoolProcessor(t, disk)
+
+			// two chained subtrees of 4 and 2 txs in the open one
+			for i := 1; i <= 9; i++ {
+				addPositioned(t, stp, i, lane.Pack(6, uint64(i))) //nolint:gosec // small test index
+			}
+
+			requireBackedUp := func(i int) {
+				t.Helper()
+
+				deleted, ok := stp.deletedTxs.Get(lanePoolTxHash(i))
+				require.True(t, ok, "tx %d is backed up", i)
+				require.Equal(t, lane.Pack(6, uint64(i)), deleted.LanePosition, "tx %d", i) //nolint:gosec // small test index
+				require.Equal(t, lanePoolInpoints(i).ParentTxHashes, deleted.Inpoints.ParentTxHashes, "tx %d", i)
+			}
+
+			// from the open subtree, then from a chained one, which re-chains the rest
+			require.NoError(t, stp.removeTxFromSubtrees(context.Background(), lanePoolTxHash(9)))
+			requireBackedUp(9)
+
+			spy := &deletedTxSpy{TxInpointsMap: stp.currentTxMap, stp: stp, backedUp: map[chainhash.Hash]uint64{}}
+			stp.currentTxMap = spy
+
+			require.NoError(t, stp.removeTxFromSubtrees(context.Background(), lanePoolTxHash(2)))
+			requireBackedUp(2)
+			require.Equal(t, lane.Pack(6, 5), spy.backedUp[lanePoolTxHash(5)], "a re-chained tx is backed up while it is out of the map")
+
+			stp.currentTxMap = spy.TxInpointsMap
+
+			require.NoError(t, stp.removeTxsFromSubtrees(context.Background(), []chainhash.Hash{lanePoolTxHash(3), lanePoolTxHash(8)}))
+			requireBackedUp(3)
+			requireBackedUp(8)
+		})
+	}
+}
+
 // Txs without a position removed from the open subtree leave the record's count of them, and one
 // added again counts once.
 func TestRemovedTxsWithoutAPositionLeaveTheCount(t *testing.T) {

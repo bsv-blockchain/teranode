@@ -17,18 +17,19 @@ import "time"
 // queue at shutdown.
 // A waiter must also watch its context.
 //
-// A subtree that existed with no meta file is reported with MetaStored false and Err nil. An
-// error returned by the store's Exists check on that meta is reported as a failure in Err; a blob
-// store that turns some of its own lookup errors into "not found" cannot be told apart from a
-// missing meta.
+// Below utxostore_laneMigration lanes, a subtree that existed with no meta file is reported with
+// MetaStored false and Err nil. An error returned by the store's Exists check on that meta is
+// reported as a failure in Err; a blob store that turns some of its own lookup errors into "not
+// found" cannot be told apart from a missing meta.
 type StoreResult struct {
 	// SubtreeStored is true when the subtree file is in the store, written by this store or
 	// found there (ExistedAlready).
 	SubtreeStored bool
 
-	// MetaStored is true when the subtree meta file is in the store. It is false, with
-	// MetaNotApplicable true, when no meta is written because blockassembly_storeTxInpointsForSubtreeMeta
-	// is off or the request has no ParentTxMap.
+	// MetaStored is true when the subtree meta file is in the store, and at utxostore_laneMigration
+	// lanes the lane positions file too. It is false, with MetaNotApplicable true, when no meta is
+	// written: the request has no ParentTxMap, or blockassembly_storeTxInpointsForSubtreeMeta is off
+	// below lanes.
 	MetaStored        bool
 	MetaNotApplicable bool
 
