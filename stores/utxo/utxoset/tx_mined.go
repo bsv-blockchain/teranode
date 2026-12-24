@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -73,11 +74,17 @@ const TxMinedPartitionBlocks = 288
 // It MUST be called before the caller opens its transaction, for the reason
 // ensureTxBodyPartition must: the DDL needs its own pool connection.
 //
+// At utxostore_laneMigration lanes it creates nothing: no create writes a tx_mined row there.
+//
 // It REFUSES a partition at or below the floor. The floor is the highest partition ever dropped
 // plus one, and a create below it can only be a block re-offered after its partition retired.
 // Recreating the partition would claim every transaction in that block afresh and double every
 // UTXO that is still live. Failing loudly here is the guard.
 func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error {
+	if s.stopsMinedWrites() {
+		return nil
+	}
+
 	window := height / s.widths.TxMined
 
 	if s.minedWindow.Load() == window+1 {
@@ -130,8 +137,8 @@ func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFlo
 		parent: "tx_mined",
 		child:  child,
 		key:    "mined_height",
-		lo:     lo,
-		hi:     hi,
+		lo:     int64(lo),
+		hi:     int64(hi),
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN tx_inpoints SET STORAGE EXTERNAL`, child)},
 	}
 	if checkFloor {
@@ -270,6 +277,18 @@ SELECT 1
                   AND i.txid = m.txid
                OFFSET 0)
  LIMIT 1`
+
+// loadOldMined records whether any tx_mined partition is attached (Store.oldMined).
+func (s *Store) loadOldMined(ctx context.Context) error {
+	windows, err := s.listTxMinedWindows(ctx)
+	if err != nil {
+		return err
+	}
+
+	s.oldMined.Store(slices.ContainsFunc(windows, func(w windowState) bool { return w.attached }))
+
+	return nil
+}
 
 // detachTimeout bounds the wait for DETACH CONCURRENTLY, which waits for every open transaction
 // on the parent. A stamp page is such a transaction, so a drop can wait for at most one page;

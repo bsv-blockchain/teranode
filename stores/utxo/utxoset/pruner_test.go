@@ -607,8 +607,8 @@ func init() {
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)
-	require.Equal(t, 7, stepErrorSeriesAtStart, "the range-ahead step, the four reclaim steps, the statistics refresh and the horizon read")
-	require.Equal(t, 7, stepSecondsSeriesAtStart, "the range-ahead step, the four reclaim steps, the statistics refresh and the horizon read")
+	require.Equal(t, 8, stepErrorSeriesAtStart, "the range-ahead step, the five reclaim steps, the statistics refresh and the horizon read")
+	require.Equal(t, 8, stepSecondsSeriesAtStart, "the range-ahead step, the five reclaim steps, the statistics refresh and the horizon read")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(stampNoWinner), 2)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(noIdentityReached), 2)
 	require.Equal(t, 1, stampSkipSeriesAtStart, "the held-lock skip")

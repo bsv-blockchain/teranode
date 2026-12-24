@@ -215,6 +215,21 @@ type Store struct {
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
 
+	// belowWidth is the positions each tx_below partition spans, and belowPartitions the ones this
+	// process has made or seen. openBelow sets the width, at utxostore_laneMigration lanes.
+	belowWidth      uint64
+	belowPartitions sync.Map
+
+	// oldMined is set at utxostore_laneMigration lanes while a tx_mined partition is attached: a
+	// database switched to lanes keeps the records written before the switch until they age out.
+	// The statements that read tx_mined on their own run only while it is set. Open and this
+	// process's prune pass set it; a process that does not prune keeps the value it opened with.
+	oldMined atomic.Bool
+
+	// laneFloors is where the pruner pass reads the lane floors it drops tx_below partitions by.
+	// Without one it drops none. See SetLaneFloorSource.
+	laneFloors LaneFloorSource
+
 	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
 	// Tests only.
 	stuckFlagReadHook func()
@@ -487,6 +502,18 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema with the node stopped",
 			tSettings.UtxoStore.LaneMigration, s.laneParentColumn, s.laneCoinColumn)
+	}
+
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		if err := s.openBelow(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
+
+		if err := s.loadOldMined(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
 	}
 
 	if s.laneShadow && (!s.laneParentColumn || !s.laneCoinColumn) {

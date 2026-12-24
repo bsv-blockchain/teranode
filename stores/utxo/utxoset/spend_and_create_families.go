@@ -367,6 +367,12 @@ SELECT t.txid
                 WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
                 ORDER BY u.ukey LIMIT 1 OFFSET 0)`
 
+// existingTxidsBelowSQL is existingTxidsSQL at lanes, where tx_below holds records too.
+var existingTxidsBelowSQL = laneStatement(existingTxidsSQL,
+	"\n    OR EXISTS (SELECT 1 FROM utxo u", `
+    OR EXISTS (SELECT 1 FROM tx_below d WHERE d.txid = t.txid LIMIT 1 OFFSET 0)
+    OR EXISTS (SELECT 1 FROM utxo u`)
+
 // familyStats is what a family write did and where its time went, for the slow-list log line.
 // The chunk timings are summed across chunks that run in parallel, so they can exceed wall time.
 type familyStats struct {
@@ -881,7 +887,12 @@ func (w *nettedWrite) probeExisting(ctx context.Context, dbTx pgx.Tx, run *chunk
 		lo[i], hi[i] = Pack(id[:], 0), Pack(id[:], ^uint32(0))
 	}
 
-	out, err := dbTx.Query(ctx, inline(existingTxidsSQL, lit{5, int64(w.s.claimFloor())}), leaves, txids, lo, hi)
+	stmt := existingTxidsSQL
+	if w.s.stopsMinedWrites() {
+		stmt = existingTxidsBelowSQL
+	}
+
+	out, err := dbTx.Query(ctx, inline(stmt, lit{5, int64(w.s.claimFloor())}), leaves, txids, lo, hi)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SpendAndCreateMulti] read existing", err)
 	}

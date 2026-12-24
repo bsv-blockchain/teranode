@@ -229,6 +229,25 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		p.store.logger.Infof("[utxoset] pruner dropped %d tx_mined partitions at height %d", windows, height)
 	}
 
+	// The reads of tx_mined at lanes stop once its last partition is gone.
+	if p.store.oldMined.Load() {
+		if err = p.store.loadOldMined(ctx); err != nil {
+			fail("containment", err)
+		}
+	}
+
+	// At lanes the netted write's records are in tx_below, dropped by the lane floors. Each drop
+	// logs its own line.
+	if p.store.stopsMinedWrites() {
+		started = time.Now()
+		_, err = p.store.dropBelowPartitions(ctx, height)
+		timed("below", started)
+
+		if err != nil {
+			fail("below", err)
+		}
+	}
+
 	// At lanes no stamp refreshes the statistics of tx_ident and utxo, so the pass does: on its first
 	// run in a process, then once every 288 blocks (TxMinedPartitionBlocks). A skipped or failed
 	// refresh is tried again on the next pass.

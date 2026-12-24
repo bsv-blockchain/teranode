@@ -115,6 +115,13 @@ func (it *consistencyScanIterator) Next(ctx context.Context) ([]*utxo.Inconsiste
 		return nil, it.err
 	}
 
+	// At lanes with no tx_mined partition no record names a block, so nothing is inconsistent.
+	if !it.started && it.store.stopsMinedWrites() && !it.store.oldMined.Load() {
+		it.done = true
+
+		return nil, nil
+	}
+
 	if !it.started {
 		it.started = true
 

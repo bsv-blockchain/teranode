@@ -192,6 +192,37 @@ SELECT (SELECT count(*) FROM (
            WHERE m.txid = ANY ($2::bytea[])
              FOR UPDATE OF m) AS b)`
 
+// The delete at utxostore_laneMigration lanes, where tx_below holds records too.
+var (
+	deleteLockBelowSQL = laneStatement(deleteLockSQL, "FOR UPDATE OF m) AS b)", `FOR UPDATE OF m) AS b)
+     + (SELECT count(*) FROM (
+          SELECT 1 FROM tx_below d
+           WHERE d.txid = ANY ($2::bytea[])
+             FOR UPDATE OF d) AS c)`)
+
+	deleteTxBelowSQL = laneStatement(deleteTxSQL,
+		"\npreserved AS (", `
+below AS (
+    DELETE FROM tx_below d
+     WHERE d.txid = ANY ($2::bytea[])
+    RETURNING d.created_height, d.txid
+),
+preserved AS (`,
+		"    SELECT created_height, txid FROM mined\n),", "    SELECT created_height, txid FROM mined\n    UNION\n    SELECT created_height, txid FROM below\n),")
+)
+
+// lockDeleted takes the identity and containment rows of one leaf's transactions (deleteLockSQL).
+func (s *Store) lockDeleted(ctx context.Context, dbTx pgx.Tx, leaf int16, txids [][]byte) error {
+	stmt := deleteLockSQL
+	if s.stopsMinedWrites() {
+		stmt = deleteLockBelowSQL
+	}
+
+	var idents, records int64
+
+	return dbTx.QueryRow(ctx, inline(stmt, lit{1, int64(leaf)}), txids).Scan(&idents, &records)
+}
+
 // deleteOnce is one attempt of Delete: the rows taken first, then the delete, in one database
 // transaction. Each leaf's transactions go through the two statements together, leaves in
 // ascending order and transactions in key order. PostgreSQL chooses the row-lock order within
@@ -211,9 +242,7 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 			txids = append(txids, group.hashes[i][:])
 		}
 
-		var idents, mined int64
-
-		if err := dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(group.leaf)}), txids).Scan(&idents, &mined); err != nil {
+		if err := s.lockDeleted(ctx, dbTx, group.leaf, txids); err != nil {
 			return errors.NewStorageError("[utxoset][Delete] lock", err)
 		}
 
@@ -284,6 +313,11 @@ func deleteLeafGroups(hashes []chainhash.Hash) []deleteLeafGroup {
 
 // deleteLeaf runs deleteTxSQL for the transactions of one leaf.
 func (s *Store) deleteLeaf(ctx context.Context, q querier, group deleteLeafGroup) error {
+	stmt := deleteTxSQL
+	if s.stopsMinedWrites() {
+		stmt = deleteTxBelowSQL
+	}
+
 	hashes := group.hashes
 	leaves := make([]int16, 0, len(hashes))
 	txids := make([][]byte, 0, len(hashes))
@@ -305,7 +339,7 @@ func (s *Store) deleteLeaf(ctx context.Context, q querier, group deleteLeafGroup
 	// mined-only delete is not silently reported as zero.
 	var removed int64
 
-	if err := q.QueryRow(ctx, inline(deleteTxSQL, lit{5, int64(group.leaf)}), leaves, txids, los, his).Scan(&removed); err != nil {
+	if err := q.QueryRow(ctx, inline(stmt, lit{5, int64(group.leaf)}), leaves, txids, los, his).Scan(&removed); err != nil {
 		return errors.NewStorageError("[utxoset][Delete] remove", err)
 	}
 
@@ -338,6 +372,14 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM tx_ident i
      + (SELECT count(*) FROM (SELECT 1 FROM utxo u
                                WHERE u.leaf = $1::smallint AND u.ukey >= $3::uuid AND u.ukey <= $4::uuid AND u.txid = $2::bytea
                                ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
+
+// unwindPresenceBelowSQL is unwindPresenceSQL at lanes, where tx_below holds records too.
+var unwindPresenceBelowSQL = laneStatement(unwindPresenceSQL,
+	"\n     + (SELECT count(*) FROM (SELECT 1 FROM utxo u", `
+     + (SELECT count(*) FROM (SELECT 1 FROM tx_below d
+                               WHERE d.txid = $2::bytea
+                                 FOR SHARE OF d) AS d2)
+     + (SELECT count(*) FROM (SELECT 1 FROM utxo u`)
 
 // unwindHistoricalSQL counts the spends among $1 (packed keys) of parents $2 that the journal recorded
 // for spender $3 at or below $4, inlined so the planner prunes every journal partition above it.
@@ -466,9 +508,7 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 	leaf := LeafFor(hash[:])
 
 	if created {
-		var idents, mined int64
-
-		if err = dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(leaf)}), [][]byte{hash[:]}).Scan(&idents, &mined); err != nil {
+		if err = s.lockDeleted(ctx, dbTx, leaf, [][]byte{hash[:]}); err != nil {
 			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] lock", err)
 		}
 
@@ -478,7 +518,12 @@ func (s *Store) deleteAndUnspendOnce(ctx context.Context, hash chainhash.Hash, r
 	} else {
 		var held int64
 
-		if err = dbTx.QueryRow(ctx, inline(unwindPresenceSQL, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
+		stmt := unwindPresenceSQL
+		if s.stopsMinedWrites() {
+			stmt = unwindPresenceBelowSQL
+		}
+
+		if err = dbTx.QueryRow(ctx, inline(stmt, lit{1, int64(leaf)}, lit{5, int64(s.claimFloor())}),
 			hash[:], Pack(hash[:], 0), Pack(hash[:], ^uint32(0))).Scan(&held); err != nil {
 			return false, false, false, res, errors.NewStorageError("[utxoset][DeleteCompleteAndUnspend] presence", err)
 		}

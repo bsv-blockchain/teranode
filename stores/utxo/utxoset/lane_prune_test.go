@@ -883,9 +883,48 @@ func newLanesRetireStore(t *testing.T) (*Store, context.Context, retireFixture) 
 
 // moveToLanes moves an open store to utxostore_laneMigration lanes without opening it again.
 func moveToLanes(s *Store) {
+	// What New does when it opens at lanes.
+	if err := s.openBelow(context.Background()); err != nil {
+		panic(err)
+	}
+
+	if err := s.loadOldMined(context.Background()); err != nil {
+		panic(err)
+	}
+
 	ts := *s.settings
 	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 	s.settings = &ts
+
+	// The daemon's floor source; this one has no floors.
+	s.SetLaneFloorSource(&belowFloorSource{})
+}
+
+// At lanes a create that carries a block writes an identity row, which the pass retires like any
+// other once the block that took its position has settled, leaving the coins.
+func TestLanesRetiresTheRowsOfCreatesWithABlock(t *testing.T) {
+	s, ctx, _ := newLanesRetireStore(t)
+
+	coinbase := mkTx(t, 1, 6_000)
+	_, err := s.Create(ctx, coinbase, 1_000, utxo.WithSetCoinbase(true), minedAt(1_000, 150),
+		utxo.WithLanePosition(retireLatePos))
+	require.NoError(t, err)
+
+	single := mkTx(t, 1, 7_000)
+	_, err = s.Create(ctx, single, 1_000, minedAt(1_000, 150), utxo.WithLanePosition(retireEdgePos))
+	require.NoError(t, err)
+
+	for _, tx := range []*bt.Tx{coinbase, single} {
+		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", tx))
+		require.Zero(t, rowCount(t, s, ctx, "tx_mined", tx))
+	}
+
+	pruneAt(t, s, ctx, 1_728, 1_728)
+
+	for _, tx := range []*bt.Tx{coinbase, single} {
+		require.Zero(t, rowCount(t, s, ctx, "tx_ident", tx))
+		require.Equal(t, 1, rowCount(t, s, ctx, "utxo", tx))
+	}
 }
 
 // rowCount counts the rows of table holding tx's txid.

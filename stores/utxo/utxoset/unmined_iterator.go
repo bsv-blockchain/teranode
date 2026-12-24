@@ -82,6 +82,32 @@ SELECT i.txid, i.fee, i.size_in_bytes, i.tx_inpoints, i.created_at, i.off_chain_
    AND i.off_chain_since <= $2
    AND (i.flags & $1::smallint) = 0`
 
+// The iterators' statements at utxostore_laneMigration lanes with no tx_mined partition left, when
+// no record names a block.
+var (
+	unminedNoBlockSQL      = withNoBlocks(unminedSQL)
+	unminedNoBlockLaneSQL  = withNoBlocks(unminedLaneSQL)
+	unminedNoBlockBelowSQL = withNoBlocks(unminedBelowSQL)
+	conflictingNoBlockSQL  = withNoBlocks(conflictingSQL)
+)
+
+func withNoBlocks(stmt string) string {
+	return laneStatement(stmt, ` CROSS JOIN LATERAL (
+   SELECT array_agg(m.block_id ORDER BY m.mined_height, m.block_id) AS ids
+     FROM tx_mined m
+    WHERE m.txid = i.txid
+ ) AS b`, ` CROSS JOIN (SELECT NULL::integer[] AS ids) AS b`)
+}
+
+// iteratorStatement picks plain, or noBlock when no record names a block.
+func (s *Store) iteratorStatement(plain, noBlock string) string {
+	if s.stopsMinedWrites() && !s.oldMined.Load() {
+		return noBlock
+	}
+
+	return plain
+}
+
 // unminedIterator streams the answer rather than materialising it.
 //
 // Block assembly rebuilds its entire unmined set from this at startup and after every reorg, so
@@ -252,9 +278,9 @@ func (it *unminedIterator) Close() error {
 func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 	withLane := s.laneShadow && s.laneColumn
 
-	query := unminedSQL
+	query := s.iteratorStatement(unminedSQL, unminedNoBlockSQL)
 	if withLane {
-		query = unminedLaneSQL
+		query = s.iteratorStatement(unminedLaneSQL, unminedNoBlockLaneSQL)
 	}
 
 	rows, err := s.pool.Query(context.Background(), query, FlagConflicting)
@@ -272,7 +298,7 @@ func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 // that a transaction still waiting after a long time does not lose the UTXOs it intends to
 // spend.
 func (s *Store) GetPrunableUnminedTxIterator(cutoffHeight uint32) (utxo.UnminedTxIterator, error) {
-	rows, err := s.pool.Query(context.Background(), unminedBelowSQL,
+	rows, err := s.pool.Query(context.Background(), s.iteratorStatement(unminedBelowSQL, unminedNoBlockBelowSQL),
 		FlagConflicting, int32(cutoffHeight)) //nolint:gosec // a chain height fits int32
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetPrunableUnminedTxIterator]", err)
@@ -325,7 +351,7 @@ func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
 	}
 
 	scanCtx, cancel := context.WithCancel(context.Background())
-	rows, err := dbTx.Query(scanCtx, conflictingSQL, FlagConflicting, FlagCoinbase)
+	rows, err := dbTx.Query(scanCtx, s.iteratorStatement(conflictingSQL, conflictingNoBlockSQL), FlagConflicting, FlagCoinbase)
 	if err != nil {
 		cancel()
 		rollbackScanTx(dbTx)

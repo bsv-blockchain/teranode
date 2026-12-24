@@ -51,6 +51,12 @@ func dropIdentityRow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
 func atLanes(t *testing.T, s *Store) {
 	t.Helper()
 
+	// What New does when it opens at lanes.
+	require.NoError(t, s.openBelow(context.Background()))
+	require.NoError(t, s.loadOldMined(context.Background()))
+	// The daemon's floor source; this one has no floors.
+	s.SetLaneFloorSource(&belowFloorSource{})
+
 	prev := s.settings.UtxoStore.LaneMigration
 	s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 

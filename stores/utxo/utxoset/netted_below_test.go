@@ -3,15 +3,23 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -527,4 +535,495 @@ func TestNettedBelowRepeatWithChunksMixingNewAndExisting(t *testing.T) {
 	}
 
 	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
+}
+
+// belowSource gives consecutive positions of one lane.
+type belowSource struct {
+	lane uint8
+	n    atomic.Uint64
+}
+
+func (b *belowSource) Next(context.Context) (uint64, error) {
+	return lane.Pack(b.lane, b.n.Add(1)), nil
+}
+
+// newBelowStore is a store at utxostore_laneMigration lanes, opened as a node opens it, with a
+// position source on lane 5 and tx_below partitions of width positions.
+func newBelowStore(t *testing.T, width uint64, tune ...func(*settings.Settings)) (*Store, context.Context, *belowSource) {
+	t.Helper()
+
+	shadow, ctx := newTestStoreWith(t, func(ts *settings.Settings) {
+		ts.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		for _, set := range tune {
+			set(ts)
+		}
+	})
+	require.NoError(t, shadow.PrepareLaneSchema(ctx))
+
+	ts := *shadow.settings
+	ts.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	u, err := url.Parse(storeDSN(t, shadow))
+	require.NoError(t, err)
+
+	s, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+	require.NoError(t, err)
+	closeOnCleanup(t, s)
+	rememberDSN(t, s, storeDSN(t, shadow))
+
+	s.belowWidth = width
+
+	source := &belowSource{lane: 5}
+	s.SetLanePositionSource(source)
+
+	return s, ctx, source
+}
+
+// belowOptions is belowCheckpointOptions with the mark of one attempt at the block at height.
+func belowOptions(height uint32, token byte) []utxo.CreateOption {
+	return append(belowCheckpointOptions(height),
+		utxo.WithBlockAttempt(chainhash.HashH([]byte(fmt.Sprintf("block %d", height))), [16]byte{token}))
+}
+
+// belowRecords is the lane positions of the tx_below rows of each of txs.
+func belowRecords(t *testing.T, s *Store, ctx context.Context, txs []*bt.Tx) [][]uint64 {
+	t.Helper()
+
+	records := make([][]uint64, len(txs))
+
+	for i, tx := range txs {
+		rows, err := s.pool.Query(ctx, `SELECT lane_position FROM tx_below WHERE txid = $1`, tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		positions, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		require.NoError(t, err)
+
+		for _, p := range positions {
+			records[i] = append(records[i], lane.FromSigned(p))
+		}
+	}
+
+	return records
+}
+
+// requireNetBelow asserts the net effect of txs at lanes: the coins expectedNetState gives, one
+// tx_below row per transaction, no tx_mined row, and no coin with a block or without its
+// transaction's lane position.
+func requireNetBelow(t *testing.T, s *Store, ctx context.Context, roots, txs []*bt.Tx, height uint32) [][]uint64 {
+	t.Helper()
+
+	require.Equal(t, expectedNetState(roots, txs).coins, readNetState(t, s, ctx, roots, txs, height).coins)
+
+	records := belowRecords(t, s, ctx, txs)
+
+	for i, tx := range txs {
+		require.Len(t, records[i], 1, "tx %d", i)
+
+		var wrong int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo
+			 WHERE txid = $1 AND (mined_height <> 0 OR block_id <> 0 OR lane_position IS DISTINCT FROM $2)`,
+			tx.TxIDChainHash()[:], lane.ToSigned(records[i][0])).Scan(&wrong))
+		require.Zero(t, wrong, "coins of tx %d", i)
+	}
+
+	var mined int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined`).Scan(&mined))
+	require.Zero(t, mined, "tx_mined rows")
+
+	return records
+}
+
+// A retry under a new token writes only what the earlier attempt did not: each transaction keeps
+// the one tx_below row and the position it was first written with, and no spent output returns.
+func TestBelowRetryWritesOnlyWhatIsMissing(t *testing.T) {
+	const height = 900
+
+	withNettedBelowChunkTxs(t, 1)
+
+	// Each mask is the set of chunks (one transaction each, in list order) that may commit.
+	for _, mask := range []uint64{0, 1, 0b1111, 1 << 7, 0x5555, 0xFFFF} {
+		t.Run(fmt.Sprintf("mask %#x", mask), func(t *testing.T) {
+			s, ctx, _ := newBelowStore(t, 16)
+
+			w := tests.BuildMultiWorkload(t, 0x74, 4, 4)
+			w.StoreRoots(t, s, height-1)
+
+			nettedBelowFault = func(chunk []int) error {
+				if mask&(1<<uint(chunk[0])) == 0 { //nolint:gosec // test positions
+					return errors.NewProcessingError("injected crash")
+				}
+
+				return nil
+			}
+
+			t.Cleanup(func() { nettedBelowFault = nil })
+
+			_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, belowOptions(height, 1)...)
+			if mask != 0xFFFF {
+				require.Error(t, err)
+			}
+
+			nettedBelowFault = nil
+			list := outpointOnly(w.Txs)
+			first := belowRecords(t, s, ctx, list)
+
+			results, err := s.SpendAndCreateMulti(ctx, list, height, belowOptions(height, 2)...)
+			require.NoError(t, err)
+
+			after := requireNetBelow(t, s, ctx, w.Roots, list, height)
+
+			for i, r := range results {
+				if len(first[i]) == 0 {
+					require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+					continue
+				}
+
+				require.Equal(t, utxo.MultiTxExisted, r.Status, "tx %d: %v", i, r.Err)
+				require.Equal(t, first[i], after[i], "tx %d keeps its first position", i)
+				require.NotNil(t, r.Meta, "tx %d", i)
+				require.Equal(t, first[i][0], r.Meta.LanePosition, "tx %d reports its first position", i)
+			}
+		})
+	}
+}
+
+// A list under the token already on record writes without looking, so a caller must take a new
+// token for each attempt. A repeat under the old one writes a transaction whose inputs are all in
+// the list again, and only a stored body's primary key stops it.
+func TestBelowRepeatWithTheSameTokenWritesAgain(t *testing.T) {
+	const height = 900
+
+	withNettedBelowChunkTxs(t, 1)
+
+	for _, tc := range []struct {
+		name     string
+		skipBody bool
+		rows     int
+		want     string
+	}{
+		{name: "bodies skipped below the checkpoint", skipBody: true, rows: 2, want: "not a spendable coin"},
+		{name: "bodies stored", rows: 1, want: "tx_body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx, _ := newBelowStore(t, 16, func(ts *settings.Settings) { ts.UtxoStore.SkipTxBodyBelowCheckpoint = tc.skipBody })
+
+			w := tests.BuildMultiWorkload(t, 0x75, 2, 1)
+			w.StoreRoots(t, s, height-1)
+
+			_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, belowOptions(height, 1)...)
+			require.NoError(t, err)
+
+			// Holding the parent's lock keeps its chunk waiting while the child's runs to its end.
+			held, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			defer func() { _ = held.Rollback(ctx) }()
+
+			require.NoError(t, s.lockTxids(ctx, held, [][]byte{w.Txs[0].TxIDChainHash()[:]}))
+
+			childDone := make(chan struct{})
+
+			nettedBelowFault = func(chunk []int) error {
+				if chunk[0] == 1 {
+					defer close(childDone)
+				}
+
+				return nil
+			}
+
+			t.Cleanup(func() { nettedBelowFault = nil })
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, belowOptions(height, 1)...)
+				done <- err
+			}()
+
+			// The child's chunk either reaches its commit or fails before it, ending the list.
+			select {
+			case <-childDone:
+				require.Eventually(t, func() bool { return len(belowRecords(t, s, ctx, w.Txs)[1]) == tc.rows }, 30*time.Second, 10*time.Millisecond)
+				require.NoError(t, held.Rollback(ctx))
+				err = <-done
+			case err = <-done:
+			}
+
+			require.ErrorContains(t, err, tc.want)
+
+			records := belowRecords(t, s, ctx, w.Txs)
+			require.Len(t, records[0], 1, "the parent's repeat rolled back on its missing input")
+			require.Len(t, records[1], tc.rows)
+			require.Equal(t, tc.rows, readNetState(t, s, ctx, w.Roots, w.Txs, height).coins[coinLabel(w.Txs[1].TxIDChainHash(), 0)])
+		})
+	}
+}
+
+func TestBelowRefusals(t *testing.T) {
+	const height = 900
+
+	for _, tc := range []struct {
+		name    string
+		plant   string
+		options []utxo.CreateOption
+		source  bool
+		want    string
+	}{
+		{name: "a block at the refused height", plant: `UPDATE tx_below_state SET refused_height = 900`,
+			options: belowOptions(height, 1), source: true, want: "have been dropped"},
+		{name: "a block below the refused height", plant: `UPDATE tx_below_state SET refused_height = 901`,
+			options: belowOptions(height, 1), source: true, want: "have been dropped"},
+		{name: "a write into a dropped partition", plant: `INSERT INTO tx_below_lane (lane, dropped) VALUES (5, 1000)`,
+			options: belowOptions(height, 1), source: true, want: "lane 5 has dropped every position below 1000"},
+		{name: "a list without a mark", options: belowCheckpointOptions(height), source: true, want: "needs utxo.WithBlockAttempt"},
+		{name: "a list without positions", options: belowOptions(height, 1), want: "needs a lane position"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx, _ := newBelowStore(t, 16)
+
+			w := tests.BuildMultiWorkload(t, 0x76, 2, 2)
+			w.StoreRoots(t, s, height-1)
+
+			if tc.plant != "" {
+				_, err := s.pool.Exec(ctx, tc.plant)
+				require.NoError(t, err)
+			}
+
+			if !tc.source {
+				s.SetLanePositionSource(nil)
+			}
+
+			before := readNetState(t, s, ctx, w.Roots, w.Txs, height)
+
+			_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, tc.options...)
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorIs(t, err, errors.ErrProcessing)
+
+			require.Equal(t, before, readNetState(t, s, ctx, w.Roots, w.Txs, height))
+
+			for i, records := range belowRecords(t, s, ctx, w.Txs) {
+				require.Empty(t, records, "tx %d", i)
+			}
+		})
+	}
+}
+
+// Lanes 128 to 255 are negative positions, and a lane's last partition ends at its last position.
+func TestBelowPartitionsOfEveryLane(t *testing.T) {
+	const height = 900
+
+	for _, tc := range []struct {
+		lane uint8
+		from uint64
+		part uint64
+	}{
+		{lane: 0, from: 0, part: 0},
+		{lane: 127, from: 0, part: 0},
+		{lane: 128, from: 0, part: 0},
+		{lane: 255, from: 0, part: 0},
+		{lane: 127, from: lane.MaxPosition - 100, part: lane.MaxPosition / 1024},
+		{lane: 255, from: lane.MaxPosition - 100, part: lane.MaxPosition / 1024},
+	} {
+		t.Run(fmt.Sprintf("lane %d from %d", tc.lane, tc.from), func(t *testing.T) {
+			s, ctx, source := newBelowStore(t, 1024)
+
+			w := tests.BuildMultiWorkload(t, 0x77, 1, 2)
+			w.StoreRoots(t, s, height-1)
+
+			source.lane = tc.lane
+			source.n.Store(tc.from)
+
+			_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, belowOptions(height, 1)...)
+			require.NoError(t, err)
+
+			records := requireNetBelow(t, s, ctx, w.Roots, w.Txs, height)
+			require.Equal(t, lane.Pack(tc.lane, tc.from+1), records[0][0])
+
+			var in string
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT tableoid::regclass::text FROM tx_below WHERE txid = $1`,
+				w.Txs[0].TxIDChainHash()[:]).Scan(&in))
+			require.Equal(t, fmt.Sprintf("tx_below_l%d_p%d", tc.lane, tc.part), in)
+		})
+	}
+}
+
+// At lanes SetLocked updates tx_below in place of tx_mined, and a closed partition refuses it with
+// an error the caller can retry.
+func TestBelowSetLocked(t *testing.T) {
+	const height = 900
+
+	s, ctx, _ := newBelowStore(t, 4)
+
+	w := tests.BuildMultiWorkload(t, 0x7a, 3, 4)
+	w.StoreRoots(t, s, height-1)
+
+	_, err := s.SpendAndCreateMulti(ctx, outpointOnly(w.Txs), height, append(belowOptions(height, 1), utxo.WithLocked(true))...)
+	require.NoError(t, err)
+
+	lockedRows := func() (n int) {
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_below WHERE flags & $1::smallint <> 0`, FlagLocked).Scan(&n))
+		return n
+	}
+
+	hashes := make([]chainhash.Hash, len(w.Txs))
+	for i, tx := range w.Txs {
+		hashes[i] = *tx.TxIDChainHash()
+	}
+
+	require.Equal(t, len(w.Txs), lockedRows())
+
+	var partition string
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT tableoid::regclass::text FROM tx_below WHERE txid = $1`, hashes[0][:]).Scan(&partition))
+
+	_, err = s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %[1]s ADD CONSTRAINT %[1]s_closed CHECK (false) NOT VALID`, partition))
+	require.NoError(t, err)
+
+	err = s.SetLocked(ctx, hashes, false)
+	require.Error(t, err)
+	require.True(t, errors.IsRetryableError(err), "%v", err)
+	require.Equal(t, len(w.Txs), lockedRows(), "a refused unlock changes no record")
+
+	_, err = s.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE %[1]s DROP CONSTRAINT %[1]s_closed`, partition))
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetLocked(ctx, hashes, false))
+	require.Zero(t, lockedRows())
+
+	locked, all := lockedCoins(t, s, ctx, w.Txs)
+	require.Positive(t, all)
+	require.Zero(t, locked)
+
+	require.NoError(t, s.SetLocked(ctx, hashes, true))
+	require.Equal(t, len(w.Txs), lockedRows())
+
+	t.Cleanup(func() { closedPartitionHook = nil })
+
+	closed := func(add bool) {
+		ddl := `ALTER TABLE %[1]s DROP CONSTRAINT %[1]s_closed`
+		if add {
+			ddl = `ALTER TABLE %[1]s ADD CONSTRAINT %[1]s_closed CHECK (false) NOT VALID`
+		}
+
+		_, err := s.pool.Exec(ctx, fmt.Sprintf(ddl, partition))
+		require.NoError(t, err)
+	}
+
+	// Closed for good: each call runs its transaction again a bounded number of times.
+	closed(true)
+
+	runs := 0
+	closedPartitionHook = func() { runs++ }
+
+	for range 2 {
+		err = s.SetLocked(ctx, hashes, false)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, "SQLSTATE 23514")
+	}
+
+	require.Equal(t, 2*closedPartitionRetries, runs)
+	require.Equal(t, len(w.Txs), lockedRows())
+
+	// Reopened between two runs: the call succeeds.
+	runs = 0
+	closedPartitionHook = func() {
+		if runs++; runs == 2 {
+			closed(false)
+		}
+	}
+
+	require.NoError(t, s.SetLocked(ctx, hashes, false))
+	require.Equal(t, 2, runs)
+	require.Zero(t, lockedRows())
+}
+
+// The lookup reaches tx_below by its primary key in every partition, on partitions with rows.
+func TestBelowLookupProbesByKey(t *testing.T) {
+	const (
+		width = uint64(1 << 20)
+		rows  = 40_000
+	)
+
+	s, ctx, _ := newBelowStore(t, width)
+
+	require.NoError(t, s.ensureBelowPartitions(ctx, []uint64{lane.Pack(5, 1), lane.Pack(5, width+1)}))
+	populateBelow(t, s, ctx, rows, width)
+
+	_, err := s.pool.Exec(ctx, "ANALYZE")
+	require.NoError(t, err)
+
+	conn, err := s.pool.Acquire(ctx)
+	require.NoError(t, err)
+
+	defer conn.Release()
+
+	// The generic plan the pool's connections make, which is the one the chunks run.
+	root, raw := explainGeneric(t, ctx, conn, pinnedStatement{name: "belowHeldSQL", sql: belowHeldSQL})
+	probed := map[string]bool{}
+
+	walkPinPlan(root, func(n pinNode) {
+		require.NotContains(t, []string{"Hash Join", "Merge Join"}, n.NodeType, raw)
+
+		if strings.HasPrefix(n.RelationName, "tx_below") {
+			require.Contains(t, []string{"Index Scan", "Index Only Scan"}, n.NodeType, raw)
+			require.Contains(t, n.IndexCond, "txid", raw)
+			probed[n.RelationName] = true
+		}
+	})
+
+	require.Equal(t, map[string]bool{"tx_below_l5_p0": true, "tx_below_l5_p1": true}, probed)
+}
+
+// The mark and the lookup ride in statements the netted write already runs, so a list at lanes
+// takes as many round trips as one below lanes, and a repeated list no more.
+func TestBelowAddsNoStatementToAList(t *testing.T) {
+	const height = 800
+
+	withNettedBelowChunkTxs(t, 4)
+
+	count := func(at settings.LaneMigration) (first, repeat int) {
+		shadow, ctx := newLaneStore(t)
+		require.NoError(t, shadow.PrepareLaneSchema(ctx))
+
+		ts := *shadow.settings
+		ts.UtxoStore.LaneMigration = at
+		ts.UtxoStore.NettedBelowWorkers = 1
+
+		u, err := url.Parse(storeDSN(t, shadow))
+		require.NoError(t, err)
+
+		tracer := &stmtTracer{}
+		poolTracer = tracer
+		s, err := New(ctx, ulogger.TestLogger{}, &ts, u)
+		poolTracer = nil
+
+		require.NoError(t, err)
+		closeOnCleanup(t, s)
+		s.SetLanePositionSource(&belowSource{lane: 5})
+
+		warm := tests.BuildMultiWorkload(t, 0x78, 3, 4)
+		warm.StoreRoots(t, s, height-1)
+		w := tests.BuildMultiWorkload(t, 0x79, 3, 4)
+		w.StoreRoots(t, s, height-1)
+
+		statements := func(txs []*bt.Tx, token byte) int {
+			tracer.begin()
+			_, err := s.SpendAndCreateMulti(ctx, outpointOnly(txs), height, belowOptions(height, token)...)
+			snap := tracer.end()
+			require.NoError(t, err)
+			t.Logf("%s: %d statements %v", at, snap.statements, snap.count)
+
+			return snap.statements
+		}
+
+		statements(warm.Txs, 1)
+
+		return statements(w.Txs, 1), statements(w.Txs, 2)
+	}
+
+	firstShadow, repeatShadow := count(settings.LaneMigrationShadow)
+	firstLanes, repeatLanes := count(settings.LaneMigrationLanes)
+
+	require.Equal(t, firstShadow, firstLanes, "a first attempt")
+	require.LessOrEqual(t, repeatLanes, repeatShadow, "a repeated list")
 }

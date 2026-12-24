@@ -284,8 +284,8 @@ func (s *Store) ensureJournalLeafPartitions(ctx context.Context, leaf uint32) er
 		parent:   "spend_journal",
 		child:    journal,
 		key:      "spent_height",
-		lo:       lo,
-		hi:       hi,
+		lo:       int64(lo),
+		hi:       int64(hi),
 		with:     journalLeafStorage(spendJournalHashWays),
 		after:    []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
 		hashKey:  "txid",
@@ -299,8 +299,8 @@ func (s *Store) ensureJournalLeafPartitions(ctx context.Context, leaf uint32) er
 		parent: "conflict_children",
 		child:  notes,
 		key:    "noted_height",
-		lo:     lo,
-		hi:     hi,
+		lo:     int64(lo),
+		hi:     int64(hi),
 		after:  []string{fmt.Sprintf(`CREATE UNIQUE INDEX %s_pair ON %s (parent_txid, child_txid)`, notes, notes)},
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create conflict-children partition %d", leaf, err)

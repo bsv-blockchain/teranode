@@ -84,8 +84,8 @@ func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) 
 		parent: "tx_body",
 		child:  child,
 		key:    "created_height",
-		lo:     lo,
-		hi:     hi,
+		lo:     int64(lo),
+		hi:     int64(hi),
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN raw_tx SET STORAGE EXTERNAL`, child)},
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_body partition %d", window, err)

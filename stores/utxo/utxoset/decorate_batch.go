@@ -364,7 +364,9 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 // mid-flight still sees them agree: never a transaction whose identity row is locked and whose UTXO or
 // membership row is not, or the reverse.
 func (s *Store) setLockedDirect(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
-	return withDeadlockRetry(ctx, "set_locked", func() error { return s.setLockedOnce(ctx, txHashes, value) })
+	return withClosedPartitionRetry(ctx, func() error {
+		return withDeadlockRetry(ctx, "set_locked", func() error { return s.setLockedOnce(ctx, txHashes, value) })
+	})
 }
 
 // setLockedOnce is one attempt of setLockedDirect, in one database transaction.
@@ -421,11 +423,21 @@ func (s *Store) setLockedInFloor(ctx context.Context, dbTx pgx.Tx, txHashes []ch
 		sites = append(sites, "[utxoset][SetLocked] ident")
 	}
 
+	// At lanes the netted write's records are tx_below rows, and tx_mined has rows only while a
+	// partition from before the switch is attached.
+	lanes := s.stopsMinedWrites()
+	if lanes {
+		batch.Queue(setLockedBelowSQL, txids, value, FlagLocked)
+		sites = append(sites, "[utxoset][SetLocked] tx_below")
+	}
+
 	// The containment arm carries the lookup floor, so it plans and locks the same partitions
 	// at any stamp lag. A row below the floor never supplies the locked bit to a reader (see
 	// the tier-2 read, which masks it), so a copy of the bit left stale there loses nothing.
-	batch.Queue(inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, value, FlagLocked)
-	sites = append(sites, "[utxoset][SetLocked] containment")
+	if !lanes || s.oldMined.Load() {
+		batch.Queue(inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, value, FlagLocked)
+		sites = append(sites, "[utxoset][SetLocked] containment")
+	}
 
 	batch.Queue(setLockedSQL, leaves, txids, los, his, value, FlagLocked)
 	sites = append(sites, "[utxoset][SetLocked]")

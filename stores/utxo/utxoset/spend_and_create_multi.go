@@ -305,6 +305,7 @@ const (
 	listBurnRolledBack
 	listBurnParentFailed
 	listBurnListFailed
+	listBurnRefused
 	listBurnError
 )
 
@@ -316,6 +317,7 @@ var listBurnReasons = [...]string{
 	listBurnRolledBack:     utxo.LaneBurnRolledBack,
 	listBurnParentFailed:   utxo.LaneBurnParentFailed,
 	listBurnListFailed:     utxo.LaneBurnListFailed,
+	listBurnRefused:        utxo.LaneBurnRefused,
 	listBurnError:          utxo.LaneBurnError,
 }
 

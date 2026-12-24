@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,7 +20,7 @@ type partitionSpec struct {
 	parent string   // the partitioned table
 	child  string   // the partition's name
 	key    string   // the column the parent is ranged on
-	lo, hi uint32   // the partition's range, lo inclusive and hi exclusive
+	lo, hi int64    // the partition's range, lo inclusive and hi exclusive
 	with   string   // storage parameters for the child, without the WITH keyword; may be empty
 	after  []string // statements run on the standalone child before it is attached
 
@@ -32,6 +33,8 @@ type partitionSpec struct {
 	hashKey     string
 	hashWays    int
 	minedWindow *uint32 // when set, skip creation at or below the stamp-complete floor
+	// below, when set, holds a tx_below partition to its lane's dropped mark.
+	below *belowEnsure
 }
 
 // partitionStateSQL reports whether the named table exists and, if so, whether it is an
@@ -162,8 +165,27 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		if err := tx.QueryRow(ctx, `SELECT stamp_complete_floor FROM tx_mined_floor WHERE id = 0`).Scan(&complete); err != nil {
 			return errors.NewStorageError("[utxoset] read tx_mined stamp-complete floor", err)
 		}
-		if spec.hi <= complete {
+		if spec.hi <= int64(complete) {
 			return nil
+		}
+	}
+
+	// Read under the partition's lock, which the drop holds while it records itself. The mark is
+	// judged whether or not the partition is there.
+	if spec.below != nil {
+		l := spec.below.partition.lane
+
+		var mark int64
+		if err := tx.QueryRow(ctx, belowDroppedSQL, int16(l)).Scan(&mark); err != nil {
+			return errors.NewStorageError("[utxoset] read the dropped mark for %s", spec.child, err)
+		}
+
+		if dropped := uint64(mark); spec.below.at < dropped { //nolint:gosec // an in-lane position
+			return errors.NewProcessingError("[utxoset] refusing position %d of %s: lane %d has dropped every position below %d",
+				spec.below.at, spec.child, l, dropped)
+		} else if dropped > spec.below.from {
+			spec.below.from = dropped
+			spec.lo = lane.ToSigned(lane.Pack(l, dropped))
 		}
 	}
 
@@ -259,7 +281,7 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 		if err := tx.QueryRow(ctx, `SELECT stamp_complete_floor FROM tx_mined_floor WHERE id = 0 FOR SHARE NOWAIT`).Scan(&complete); err != nil {
 			return errors.NewStorageError("[utxoset] recheck tx_mined stamp-complete floor", err)
 		}
-		if spec.hi <= complete {
+		if spec.hi <= int64(complete) {
 			return nil // rollback removes the partition created above
 		}
 	}
@@ -300,6 +322,22 @@ func isConcurrentCreate(err error) bool {
 	default:
 		return false
 	}
+}
+
+// isCheckViolation reports whether err is a row no constraint or partition accepts: a write into a
+// closed tx_below partition, or into one that is gone. The message is checked too, because a storage
+// error keeps the message of the *pgconn.PgError it wraps and not the value (see isDeadlock).
+func isCheckViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+		return true
+	}
+
+	return strings.Contains(err.Error(), "(SQLSTATE 23514)")
 }
 
 // partitionAttached reports whether spec's partition is attached to its parent with no detach

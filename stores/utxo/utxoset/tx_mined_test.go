@@ -553,17 +553,18 @@ func TestUnstampedDropInterruptedAtLanesFinishesBelowLanes(t *testing.T) {
 	require.Equal(t, uint32(288), floors.StampCompleteFloor)
 }
 
-// Below the checkpoint a create still writes containment at lanes, and that partition drops too.
+// Containment written below the checkpoint before the switch to lanes drops at lanes too.
 func TestBelowCheckpointPartitionDropsAtLanes(t *testing.T) {
 	shadow, ctx := newCheckpointLaneStore(t)
 	require.NoError(t, shadow.PrepareLaneSchema(ctx))
 	s := reopenWithFlag(t, shadow, true)
-	moveToLanes(s)
 
 	tx := mkTx(t, 1, 5_000)
 	_, err := s.Create(ctx, tx, 100, minedAt(100, 1), utxo.WithLanePosition(retireSettledPos))
 	require.NoError(t, err)
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_mined", tx))
+
+	moveToLanes(s)
 
 	require.NoError(t, s.SetBlockHeight(1_439))
 

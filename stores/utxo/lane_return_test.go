@@ -332,7 +332,7 @@ func (l *returningLaneSpender) SpendWithLanePosition(ctx context.Context, tx *bt
 
 var allLaneBurnReasons = []string{
 	LaneBurnExists, LaneBurnSpendRejected, LaneBurnOutcomeUnknown, LaneBurnRolledBack,
-	LaneBurnParentFailed, LaneBurnListFailed, LaneBurnTakeFailed, LaneBurnError,
+	LaneBurnParentFailed, LaneBurnListFailed, LaneBurnTakeFailed, LaneBurnError, LaneBurnRefused,
 }
 
 // burnedFor reads the burn counter of one store for every reason, for the unknown caller.
