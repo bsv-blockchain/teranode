@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"net"
 	"time"
 
 	p2pMessageBus "github.com/bsv-blockchain/go-p2p-message-bus"
@@ -77,6 +78,43 @@ func (m *MockServerP2PClient) GetPeers() []p2pMessageBus.PeerInfo {
 	peers = append(peers, p2pMessageBus.PeerInfo{})
 
 	return peers
+}
+
+func (m *MockServerP2PClient) PeerAddrs(peerID string) []string {
+	args := m.Called(peerID)
+	addrs, _ := args.Get(0).([]string)
+
+	return addrs
+}
+
+func (m *MockServerP2PClient) BlockAddr(ip net.IP) error {
+	args := m.Called(ip)
+	return args.Error(0)
+}
+
+func (m *MockServerP2PClient) UnblockAddr(ip net.IP) error {
+	args := m.Called(ip)
+	return args.Error(0)
+}
+
+func (m *MockServerP2PClient) BlockSubnet(ipnet *net.IPNet) error {
+	args := m.Called(ipnet)
+	return args.Error(0)
+}
+
+func (m *MockServerP2PClient) UnblockSubnet(ipnet *net.IPNet) error {
+	args := m.Called(ipnet)
+	return args.Error(0)
+}
+
+func (m *MockServerP2PClient) BlockPeer(peerID string) error {
+	args := m.Called(peerID)
+	return args.Error(0)
+}
+
+func (m *MockServerP2PClient) UnblockPeer(peerID string) error {
+	args := m.Called(peerID)
+	return args.Error(0)
 }
 
 // MockBanList is a mock implementation of BanListI interface for testing purposes.

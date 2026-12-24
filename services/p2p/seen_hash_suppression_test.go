@@ -266,7 +266,7 @@ func TestHandleBlockNotification_SuppressesConsecutiveDuplicateTip(t *testing.T)
 
 	s, p2pClient := newGateTestServer(t, mockBlockchain)
 	p2pClient.peerID = mustNewPeerID(t)
-	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer"}}
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer", Addrs: []string{"/ip4/127.0.0.1/tcp/9905"}}}
 	s.notificationCh = make(chan *notificationMsg, 64)
 	s.AssetHTTPAddressURL = "http://asset.example"
 
@@ -308,7 +308,7 @@ func TestHandleBlockNotification_EmptyMeshDoesNotArmSuppression(t *testing.T) {
 
 	s, p2pClient := newGateTestServer(t, mockBlockchain)
 	p2pClient.peerID = mustNewPeerID(t)
-	p2pClient.peers = []p2pMessageBus.PeerInfo{}
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "disconnected-peer"}}
 	s.notificationCh = make(chan *notificationMsg, 64)
 	s.AssetHTTPAddressURL = "http://asset.example"
 
@@ -324,14 +324,15 @@ func TestHandleBlockNotification_EmptyMeshDoesNotArmSuppression(t *testing.T) {
 
 	tip := chainhash.HashH([]byte("startup tip"))
 
-	// Nobody connected: the publish reaches no one and must not arm the guard.
+	// A recently seen author remains listed without any live address. The
+	// publish reaches no one and must not arm the guard.
 	require.NoError(t, s.handleBlockNotification(context.Background(), &tip))
 	require.NoError(t, s.handleBlockNotification(context.Background(), &tip))
 	require.Equal(t, 2, countBlockPublishes(), "a publish nobody heard must not suppress the re-announcement")
 
 	// A peer connects: the next announcement is recorded, later replays
 	// suppressed. Reset the cached probe so the connection is seen at once.
-	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer"}}
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer", Addrs: []string{"/ip4/127.0.0.1/tcp/9905"}}}
 	s.connectedPeersProbe.Store(nil)
 	require.NoError(t, s.handleBlockNotification(context.Background(), &tip))
 	require.NoError(t, s.handleBlockNotification(context.Background(), &tip))
@@ -348,7 +349,7 @@ func TestHandleSubtreeNotification_SuppressesConsecutiveDuplicate(t *testing.T) 
 
 	s, p2pClient := newGateTestServer(t, mockBlockchain)
 	p2pClient.peerID = mustNewPeerID(t)
-	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer"}}
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "disconnected-peer"}}
 	s.AssetHTTPAddressURL = "http://asset.example"
 
 	countSubtreePublishes := func() int {
@@ -364,11 +365,18 @@ func TestHandleSubtreeNotification_SuppressesConsecutiveDuplicate(t *testing.T) 
 	subtreeA := chainhash.HashH([]byte("subtree A"))
 	subtreeB := chainhash.HashH([]byte("subtree B"))
 
+	// A retained author without an address cannot hear either publish.
+	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeA))
+	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeA))
+	require.Equal(t, 2, countSubtreePublishes())
+
+	p2pClient.peers = []p2pMessageBus.PeerInfo{{ID: "connected-peer", Addrs: []string{"/ip4/127.0.0.1/tcp/9905"}}}
+	s.connectedPeersProbe.Store(nil)
 	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeA))
 	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeA), "replayed subtree notification")
-	require.Equal(t, 1, countSubtreePublishes(), "a replayed subtree notification must not re-announce")
+	require.Equal(t, 3, countSubtreePublishes(), "a replayed subtree notification must not re-announce")
 
 	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeB))
 	require.NoError(t, s.handleSubtreeNotification(context.Background(), &subtreeA), "a re-notified earlier subtree is not a consecutive duplicate")
-	require.Equal(t, 3, countSubtreePublishes())
+	require.Equal(t, 5, countSubtreePublishes())
 }
