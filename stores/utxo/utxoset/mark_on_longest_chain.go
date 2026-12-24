@@ -236,18 +236,29 @@ func (s *Store) unlocksOnMark() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
 }
 
-// markOnOnly clears the markers, one statement per leaf group, and returns the rows it reached.
+// markOnOnly clears the markers, one statement per leaf group, and returns the rows it reached. A
+// statement locks several rows in no set order, so it can deadlock with another writer of them; it is
+// run again from the first group, which writes the same values.
 func (s *Store) markOnOnly(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
 	var reached []chainhash.Hash
 
-	for _, g := range leafGroups(txids) {
-		// NULL, because the chain contains these transactions.
-		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+	err := withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+		reached = reached[:0]
+
+		for _, g := range leafGroups(txids) {
+			// NULL, because the chain contains these transactions.
+			marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, nil)
+			if err != nil {
+				return errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+			}
+
+			reached = append(reached, marked...)
 		}
 
-		reached = append(reached, marked...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return reached, nil
@@ -329,13 +340,23 @@ func (s *Store) markOff(ctx context.Context, txids [][]byte) ([]chainhash.Hash, 
 
 	var reached []chainhash.Hash
 
-	for _, g := range leafGroups(txids) {
-		marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, height)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+	// Run again from the first group on a deadlock, as markOnOnly is.
+	err := withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+		reached = reached[:0]
+
+		for _, g := range leafGroups(txids) {
+			marked, err := queryTxids(ctx, s.pool, inline(markOnLongestChainSQL, lit{1, int64(g.leaf)}), g.txids, height)
+			if err != nil {
+				return errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+			}
+
+			reached = append(reached, marked...)
 		}
 
-		reached = append(reached, marked...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if len(reached) == len(txids) {

@@ -3,12 +3,14 @@ package blockassembly
 import (
 	"context"
 	"net/url"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
@@ -148,11 +150,33 @@ func testResetHistoricalConflict(t *testing.T, commonWinner, pruneWinner bool) {
 	}
 }
 
+// conflictResolvedTxs is the double spend setupConflictResolvedAtX resolved, and wrap, when set,
+// stands between block assembly's subtree processor and the store.
+type conflictResolvedTxs struct {
+	wrap                   func(*utxosql.Store) utxo.Store
+	funding, winner, loser *bt.Tx
+}
+
+// failingReverseStore fails the next failures conflict runs before they write anything.
+type failingReverseStore struct {
+	*utxosql.Store
+	failures atomic.Int32
+}
+
+func (s *failingReverseStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
+	if s.failures.Load() > 0 {
+		s.failures.Add(-1)
+		return errors.NewStorageError("conflict run refused by the test")
+	}
+
+	return s.Store.BeginConflictIntent(ctx, intent)
+}
+
 // setupConflictResolvedAtX puts block assembly on X, at height 2 above A1, where X's subtree
 // resolved a double spend: winner and loser both spend funding, and winner is mined in X. The
 // returned check fails once winner no longer holds funding's output. Coinbase maturity is 100, so
 // moving X back stays below maturity and the coinbase rule never restamps.
-func setupConflictResolvedAtX(t *testing.T) (items *baTestItems, a1, x *model.BlockHeader, assertWinnerKeepsInput func()) {
+func setupConflictResolvedAtX(t *testing.T, txs ...*conflictResolvedTxs) (items *baTestItems, a1, x *model.BlockHeader, assertWinnerKeepsInput func()) {
 	t.Helper()
 	initPrometheusMetrics()
 	items = setupBlockAssemblyTest(t, func(s *settings.Settings) { s.BlockAssembly.OnRestartValidateParentChain = false }, withCoinbaseMaturity(testCoinbaseMaturity))
@@ -160,7 +184,12 @@ func setupConflictResolvedAtX(t *testing.T) (items *baTestItems, a1, x *model.Bl
 	ba.subtreeProcessor.Stop(context.Background())
 	store, ok := items.utxoStore.(*utxosql.Store)
 	require.True(t, ok)
-	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, ba.settings, items.blobStore, items.blockchainClient, store, items.newSubtreeChan)
+	var processorStore utxo.Store = store
+	if len(txs) > 0 && txs[0].wrap != nil {
+		processorStore = txs[0].wrap(store)
+	}
+
+	stp, err := subtreeprocessor.NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, ba.settings, items.blobStore, items.blockchainClient, processorStore, items.newSubtreeChan)
 	require.NoError(t, err)
 	ba.subtreeProcessor = stp
 	stp.Start(t.Context())
@@ -226,7 +255,46 @@ func setupConflictResolvedAtX(t *testing.T) (items *baTestItems, a1, x *model.Bl
 	}
 	assertWinnerKeepsInput()
 
+	if len(txs) > 0 {
+		txs[0].funding, txs[0].winner, txs[0].loser = funding, winner, loser
+	}
+
 	return items, a1, x, assertWinnerKeepsInput
+}
+
+// TestReplayBestTipChanges_FailedConflictReverseIsRetried: a reorg whose reversal of the moved-back
+// block's double spend fails is tried again, with no new block to ask for it.
+func TestReplayBestTipChanges_FailedConflictReverseIsRetried(t *testing.T) {
+	var failing *failingReverseStore
+	txs := &conflictResolvedTxs{wrap: func(store *utxosql.Store) utxo.Store {
+		failing = &failingReverseStore{Store: store}
+		return failing
+	}}
+	items, a1, x, assertWinnerKeepsInput := setupConflictResolvedAtX(t, txs)
+	ba := items.blockAssembler
+	startReplayAt(t, items, x, 2)
+
+	y := buildChain(a1, 2, 32000)
+	for _, h := range y {
+		addBlockWithMinedSet(t.Context(), t, items, h)
+	}
+
+	failing.failures.Store(1)
+	ba.processNewBlockAnnouncement(t.Context())
+	require.Zero(t, failing.failures.Load())
+	assertWinnerKeepsInput()
+	require.True(t, ba.idleReconcileNeeded(t.Context()), "the idle tick starts another pass")
+
+	ba.processNewBlockAnnouncement(t.Context())
+	requireBlockAssemblyTip(t, items, y[1])
+
+	parent, err := items.utxoStore.Get(t.Context(), txs.funding.TxIDChainHash(), fields.Utxos)
+	require.NoError(t, err)
+	require.NotNil(t, parent.SpendingDatas[0])
+	require.Equal(t, txs.loser.TxIDChainHash(), parent.SpendingDatas[0].TxID)
+	winner, err := items.utxoStore.Get(t.Context(), txs.winner.TxIDChainHash(), fields.Conflicting)
+	require.NoError(t, err)
+	require.True(t, winner.Conflicting)
 }
 
 // TestReplayBestTipChanges_PastChangeOverResolvedConflictOnBestChain replays a past change whose

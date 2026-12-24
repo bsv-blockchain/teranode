@@ -206,23 +206,25 @@ type Store struct {
 	creatingConflictEvictor func([]chainhash.Hash)
 
 	// laneSlotWrites is whether the server records a spend's lane position in the parent's slot,
-	// which the start-up probe checks with lane positions on. It only decides how spends are
-	// counted; a spend carries its position either way.
+	// which the start-up probe checks with lane positions on. Below lanes it only decides how spends
+	// are counted, as a spend carries its position either way; at lanes the store does not open
+	// without it, on any node (requireLaneSlotsOnEveryNode).
 	laneSlotWrites atomic.Bool
 
 	// lanesDAHProven is whether the server set a delete height on a fully spent unmined record when
 	// the spend carried lanesDAH, which the same start-up probe checks at
-	// utxostore_laneMigration lanes. It only decides what the probe logs.
+	// utxostore_laneMigration lanes, on every node. It only decides what the probe logs.
 	lanesDAHProven atomic.Bool
 
 	// laneParentReplies is whether the server reports the spent record's own lane position in a
-	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
-	// counted (countLaneParentPositions).
+	// spend reply, which the same start-up probe checks. Below lanes it only decides how a spend
+	// without one is counted (countLaneParentPositions); at lanes the store does not open without it.
 	laneParentReplies atomic.Bool
 
 	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
 	// spender, the position the slot holds, which the same start-up probe checks. Without it two
-	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition),
+	// so at lanes the store does not open without it.
 	laneSlotReplies atomic.Bool
 
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
@@ -349,6 +351,10 @@ type Store struct {
 	// batchOperateFn is a test-only override for s.client.BatchOperate; nil means use the real client.
 	batchOperateFn func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
 
+	// shedWriteFn is a test-only wrapper around each write of a shed rollback to the backend; nil
+	// means the write runs as it is.
+	shedWriteFn func(step string, write func() aerospike.Error) aerospike.Error
+
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
@@ -366,6 +372,10 @@ type Store struct {
 	// stuckFlagRecheckFn is a test-only override for the stuck-flag clear's master recheck read
 	// (s.client.Get); nil means use the real client.
 	stuckFlagRecheckFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
+
+	// masterReadFn is a test-only override for s.client.Get on the master reads that find the lane
+	// position for the pages (finalize and duplicate-create recovery); nil means use the real client.
+	masterReadFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
 
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
@@ -414,6 +424,17 @@ func (s *Store) batchOperateWithin(ctx context.Context, policy *aerospike.BatchP
 	return true, s.batchOperate(policy, records)
 }
 
+// batchOperateInChunks is batchOperate in batches of at most maxBatchKeys.
+func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) error {
+	for start := 0; start < len(records); start += maxBatchKeys {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records[start:min(start+maxBatchKeys, len(records))]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // resolveBatcherMaxConcurrent returns the effective per-batcher concurrency cap.
 // A per-batcher override > 0 takes precedence; otherwise the shared
 // BatcherMaxConcurrent is used. A non-positive perBatcher value is treated as
@@ -437,6 +458,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
 		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
+
+	// Expression spends (useExpressionSpend) record no spender lane position in the parent's slot,
+	// which lanes needs, so a store that would send them does not open there.
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() && tSettings.Aerospike.EnableSpendFilterExpressions && tSettings.UtxoStore.UtxoBatchSize == 1 {
+		return nil, errors.NewConfigurationError("utxostore_laneMigration=lanes cannot run with aerospike_enable_spend_filter_expressions on and utxostore_utxoBatchSize 1: those spends record no lane position. Turn aerospike_enable_spend_filter_expressions off")
 	}
 
 	if tSettings.Aerospike.Debug {
@@ -680,9 +707,19 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	s.publishNativeRouting()
 
 	// With lane positions on, check that the server records a spender's lane position in the
-	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
-	// positions off it does not run. At lanes it also logs whether the server honours lanesDAH.
-	if s.laneShadow() {
+	// parent's slot, on the route spends take; with them off it does not run. At shadow it probes
+	// one server and only decides how spends are counted. At lanes every node must pass, or the
+	// store does not open, and it also logs whether each honours lanesDAH.
+	switch {
+	case tSettings.UtxoStore.LaneMigration.StopsMinedWrites():
+		if err = s.requireLaneSlotsOnEveryNode(ctx); err != nil {
+			// Closed in full even when ctx has ended: Close evicts the client every store on the host
+			// shares, and a later open could otherwise pick it up first.
+			_ = s.Close(context.WithoutCancel(ctx))
+
+			return nil, err
+		}
+	case s.laneShadow():
 		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
 
@@ -815,6 +852,11 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	return s, nil
 }
 
+// Logger is the store's logger, which a conflict run borrows to end a record it finds stopped.
+func (s *Store) Logger() ulogger.Logger {
+	return s.logger
+}
+
 // SetLogger updates the logger instance used by the store.
 // This method is safe to call concurrently.
 func (s *Store) SetLogger(logger ulogger.Logger) {
@@ -896,6 +938,21 @@ func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
 	}
 
 	return s.effectiveBlockHeight(blockHeight) + retention, true
+}
+
+// conflictingDeleteAtHeight is the delete height of a record marked conflicting, or held by a block
+// check, at blockHeight: deleteAtHeightFor's, and at utxostore_laneMigration lanes the loser delete
+// height, which is never below blockHeight plus the lane depth, nor below the height at which the
+// subtree files of blockHeight are gone. The second return is false when retention is 0.
+func (s *Store) conflictingDeleteAtHeight(blockHeight uint32) (uint32, bool) {
+	deleteAt, enabled := s.deleteAtHeightFor(blockHeight)
+	if !enabled || !s.lanesDAH() {
+		return deleteAt, enabled
+	}
+
+	height := s.effectiveBlockHeight(blockHeight)
+
+	return max(deleteAt, height+s.settings.LaneDepth(), height+s.settings.GetSubtreeValidationBlockHeightRetention()+1), true
 }
 
 // reportedDeleteAtHeight returns the master record's stamped DAH when the Lua package
@@ -1055,6 +1112,10 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		if s.finalizeBatcher != nil {
 			s.finalizeBatcher.Close()
+		}
+
+		if s.externalTxCache != nil {
+			s.externalTxCache.Stop()
 		}
 
 		// The outpoint batcher has drained, so nothing reads this cache any more.

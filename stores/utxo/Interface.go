@@ -206,6 +206,10 @@ type Spend struct {
 	// transaction converge on one position (AdoptedLanePosition).
 	SlotLaneHeld bool `json:"-"`
 
+	// Written is true when this call's own write recorded the spend. It is false for a match of an
+	// earlier spend of the same spender, and where the store does not say. Only Aerospike sets it.
+	Written bool `json:"-"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -244,6 +248,7 @@ func (s *Spend) Clone() *Spend {
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
 		SlotLanePosition:        s.SlotLanePosition,
 		SlotLaneHeld:            s.SlotLaneHeld,
+		Written:                 s.Written,
 	}
 
 	if s.TxID != nil {
@@ -894,15 +899,41 @@ type Store interface {
 	DeleteComplete(ctx context.Context, hash *chainhash.Hash) error
 
 	// DeleteCompleteAndUnspend takes back what one submission of a transaction wrote. With created
-	// true it removes the record as DeleteComplete does, then reverses spends, the spends that
-	// submission made. With created false (the submission spent and created nothing) it removes
-	// nothing and reverses the spends only while the store holds no record of the transaction,
-	// because such a record belongs to another submission. A store that can delete and reverse in
-	// one database transaction does so, under the lock every create of the transaction takes, and
-	// then no crash can leave one done without the other. The others run DeleteCompleteThenUnspend,
-	// which reads that the record is gone before it reverses, but cannot exclude a create that lands
-	// between that read and the reversal. A failure is an *UnwindError naming where the call stopped.
+	// true it removes the record and reverses spends, the spends that submission made. With created
+	// false (the submission spent and created nothing) it removes nothing and reverses the spends
+	// only while the store holds no record of the transaction, because such a record belongs to
+	// another submission. A store that can delete and reverse in one database transaction does so,
+	// under the lock every create of the transaction takes, and then no crash can leave one done
+	// without the other. The Aerospike store claims the record, rolling back, with one conditional
+	// write, reverses the spends and leaves a hold. Both refuse a record that is relied on
+	// (UnwindRefused): marked by MarkBlockSeen, with a spent output, conflicting, mined or no longer
+	// locked; Aerospike also keeps one with pagination records (UnwindKeptLarge). The others run
+	// DeleteCompleteThenUnspend, which reads that the record is gone before it reverses, but cannot
+	// exclude a create that lands between that read and the reversal. A failure is an *UnwindError
+	// naming where the call stopped.
 	DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*Spend, created bool) error
+
+	// MarkBlockSeen records on each transaction that a block or announced subtree relies on it, so
+	// DeleteCompleteAndUnspend refuses it. missing[i] is true when the store holds no usable record,
+	// or holds one that DeleteCompleteAndUnspend would still take because this call did not mark it.
+	// A store whose DeleteCompleteAndUnspend does not order itself against this call writes nothing
+	// and reports nothing missing.
+	MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) (missing []bool, err error)
+
+	// FinishShedRollback continues the rollback of a shed transaction whose record carries the shed
+	// token attempt (IsShedAttempt): it reverses spends, removes the files of the record and leaves a
+	// hold for the txid. Each write of the record or of an input is sent once, and none starts at or
+	// after the end of the claim or the deadline of ctx, or once ctx is done. A write of the record is
+	// filtered on the claim the call holds. The counter and delete-at-height updates on a parent with
+	// pagination records, which follow an unspend, keep their own retries and waits and are not bounded
+	// by that. A failure keeps the claim. A store that never writes a shed token does nothing.
+	//
+	// While the rollback is open or reversed, spends given must hold a spend of every input of the
+	// transaction: the inputs are recorded as free once the ones given are, and a reversed rollback
+	// given any is opened again, since a submission may have spent an input since the reversal. Use
+	// FinishRollBackCreating there with reversed false, which builds them from the transaction. A hold
+	// may be given any of them. With none given, a reversed rollback or a hold has nothing freed.
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 
 	// BeginCreateFirstRollback claims the rollback of a record that is still creating, by
 	// marking it as rolling back, so no concurrent roll-forward can finalize it. attempt is the

@@ -223,6 +223,10 @@ type Store struct {
 	// Tests only.
 	markReleaseHook func()
 
+	// markSeenLookupHook, when set, runs in MarkBlockSeen between its update and its lookup. Tests
+	// only.
+	markSeenLookupHook func()
+
 	// lookupStepHook, when set, runs in lookupManyLane after step 1 (the identity and first
 	// containment reads) and after step 2 (the UTXO read), with the step's number. Tests only.
 	lookupStepHook func(step int)

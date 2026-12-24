@@ -1,14 +1,18 @@
 package utxoset
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -764,4 +768,213 @@ func TestSetConflictingIsLinearInOutputs(t *testing.T) {
 	t.Logf("SetConflicting over %d outputs: %v, over %d outputs: %v, ratio %.1f",
 		small*perTx, tSmall, large*perTx, tLarge, ratio)
 	require.Less(t, ratio, 10.0, "4x the outputs took %.1fx the time (%v vs %v)", ratio, tLarge, tSmall)
+}
+
+// TestLanesSetConflictingAgainstALoserRemoval: a change of a loser's flag that meets its removal
+// answers not found and writes nothing, whichever flag the loser had.
+func TestLanesSetConflictingAgainstALoserRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value bool
+		// height is the height the change notes its parents at, against a loss noted at 1,000.
+		height uint32
+		// after runs the change once the removal has committed, not while it is open.
+		after bool
+	}{
+		{name: "cleared in the partition of the loss", height: 1_000},
+		{name: "cleared in an earlier partition", height: 400},
+		{name: "set again in an earlier partition", value: true, height: 400},
+		{name: "set again after the removal", value: true, height: 1_728, after: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			longLoserLockTimeout(t)
+
+			parent := loserParent(t, s, ctx, 3)
+			loser := childOf(t, parent, 0)
+			conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			change := func() error {
+				_, _, err := s.SetConflicting(ctx, []chainhash.Hash{*loser.TxIDChainHash()}, tc.value)
+
+				return err
+			}
+
+			var changeErr error
+
+			if tc.after {
+				require.NoError(t, prune(s, ctx, 1_728))
+				require.NoError(t, s.SetBlockHeight(tc.height))
+				changeErr = change()
+			} else {
+				release := pauseStatements(t, s, ctx, "BEFORE DELETE", "tx_ident", isTx("OLD", loser))
+
+				var removeErr error
+
+				removeErr, changeErr = race(t, s, ctx, release, func() error { return prune(s, ctx, 1_728) }, func() error {
+					if err := s.SetBlockHeight(tc.height); err != nil {
+						return err
+					}
+
+					return change()
+				})
+				require.NoError(t, removeErr)
+			}
+
+			require.ErrorIs(t, changeErr, errors.ErrTxNotFound)
+			require.False(t, isStored(t, s, ctx, loser))
+			require.Empty(t, conflictChildrenOf(t, s, ctx, hashBytes(parent)), "no name left")
+
+			children, err := s.GetConflictingChildren(ctx, *parent.TxIDChainHash())
+			require.NoError(t, err)
+			require.Empty(t, children)
+		})
+	}
+}
+
+// TestLanesSetConflictingFindsATransactionByItsBlockRow: at lanes a named transaction with a block
+// row and no identity row is held, not reported missing.
+func TestLanesSetConflictingFindsATransactionByItsBlockRow(t *testing.T) {
+	s, ctx := newLoserStore(t)
+	parent := loserParent(t, s, ctx, 3)
+	mined := childOf(t, parent, 0)
+	spendAt(t, s, ctx, mined, loserPos(1), loserPos(0))
+
+	plantMined(t, s, ctx, hashBytes(mined), 7, 900, 0)
+	_, err := s.pool.Exec(ctx, "UPDATE tx_mined m SET tx_inpoints = i.tx_inpoints FROM tx_ident i WHERE m.txid = $1 AND i.txid = $1", hashBytes(mined))
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, "DELETE FROM tx_ident WHERE txid = $1", hashBytes(mined))
+	require.NoError(t, err)
+
+	_, _, err = s.SetConflicting(ctx, []chainhash.Hash{*mined.TxIDChainHash()}, true)
+	require.NoError(t, err)
+}
+
+// prunesBeforeMarking runs a pruner pass before the first SetConflicting of a conflict run.
+type prunesBeforeMarking struct {
+	*Store
+	ran *bool
+	run func() error
+}
+
+func (p prunesBeforeMarking) SetConflicting(ctx context.Context, hashes []chainhash.Hash, value bool) ([]*utxo.Spend, []chainhash.Hash, error) {
+	if !*p.ran {
+		*p.ran = true
+
+		if err := p.run(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return p.Store.SetConflicting(ctx, hashes, value)
+}
+
+// TestLanesProcessConflictingHoldsADueLoser: a conflict run holds the due loser it is about to
+// reprieve before it plans, so a pruner pass in the middle of it removes nothing.
+func TestLanesProcessConflictingHoldsADueLoser(t *testing.T) {
+	s, ctx := newLoserStore(t)
+	parent := loserParent(t, s, ctx, 3)
+
+	first := spendParentTx(t, parent, nil, 1_000, 0)
+	_, _, err := s.SpendAndCreate(ctx, first, 1_000, utxo.WithLanePosition(loserPos(1)), utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+	require.NoError(t, err)
+
+	winner := spendParentTx(t, parent, nil, 2_000, 0, 1)
+	_, _, err = s.SpendAndCreate(ctx, winner, 1_000, utxo.WithCreateOnly(), utxo.WithConflicting(true),
+		utxo.WithLanePosition(loserPos(2)), utxo.WithParentLanePositions([]uint64{loserPos(0)}))
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	ran := false
+	store := prunesBeforeMarking{Store: s, ran: &ran, run: func() error { return prune(s, ctx, 1_728) }}
+	removed := losersCounted(t, "removed")
+
+	losers, _, err := utxo.ProcessConflicting(ctx, store, 1_728, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxo.NoAncestryGuard)
+	require.NoError(t, err)
+	require.True(t, ran)
+	require.True(t, losers.Exists(*first.TxIDChainHash()))
+	require.Equal(t, removed, losersCounted(t, "removed"))
+	require.Equal(t, winner.TxIDChainHash(), spenderOf(t, s, ctx, parent, 0))
+}
+
+// TestLoserRemovalIsOffBelowLanes: only a store at lanes holds losers and removes them.
+func TestLoserRemovalIsOffBelowLanes(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
+			s, ctx := newLoserStore(t)
+			at := *s.settings
+			at.UtxoStore.LaneMigration = step
+			s.settings = &at
+
+			parent := loserParent(t, s, ctx, 3)
+			loser := childOf(t, parent, 0)
+			conflictingAt(t, s, ctx, loser, loserPos(1), loserPos(0))
+
+			atLanes := step == settings.LaneMigrationLanes
+			require.Equal(t, atLanes, utxo.HoldsLosers(s))
+
+			require.NoError(t, prune(s, ctx, 1_728))
+			require.Equal(t, !atLanes, isStored(t, s, ctx, loser))
+		})
+	}
+}
+
+// statementCounter counts the statements the pool runs.
+type statementCounter struct{ n atomic.Int64 }
+
+func (c *statementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.n.Add(1)
+
+	return ctx
+}
+
+func (c *statementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestLanesOrdinaryWritesRunNoExtraStatement: a create, a spend and a block check of transactions
+// that lost nothing run the same number of statements at lanes as at shadow.
+func TestLanesOrdinaryWritesRunNoExtraStatement(t *testing.T) {
+	count := func(t *testing.T, step settings.LaneMigration) []int64 {
+		tracer := &statementCounter{}
+		poolTracer = tracer
+		t.Cleanup(func() { poolTracer = nil })
+
+		s, ctx := newLoserStore(t)
+		at := *s.settings
+		at.UtxoStore.LaneMigration = step
+		s.settings = &at
+
+		parent := loserParent(t, s, ctx, 3)
+		// Partitions are ensured by the first write of a kind.
+		spendAt(t, s, ctx, childOf(t, parent, 0), loserPos(1), loserPos(0))
+
+		child := childOf(t, parent, 1)
+
+		var counts []int64
+
+		measure := func(run func()) {
+			before := tracer.n.Load()
+			run()
+			counts = append(counts, tracer.n.Load()-before)
+		}
+
+		measure(func() { storeAt(t, s, ctx, child, loserPos(2), []uint64{loserPos(0)}) })
+		measure(func() {
+			_, err := spendOnly(ctx, s, child, 1_000)
+			require.NoError(t, err)
+		})
+		measure(func() {
+			_, err := s.MarkBlockSeen(ctx, []chainhash.Hash{*child.TxIDChainHash(), *parent.TxIDChainHash()})
+			require.NoError(t, err)
+		})
+
+		return counts
+	}
+
+	var shadow, lanes []int64
+
+	t.Run("shadow", func(t *testing.T) { shadow = count(t, settings.LaneMigrationShadow) })
+	t.Run("lanes", func(t *testing.T) { lanes = count(t, settings.LaneMigrationLanes) })
+	require.Equal(t, shadow, lanes, "create, spend, MarkBlockSeen")
 }

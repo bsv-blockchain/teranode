@@ -267,6 +267,12 @@ var (
 	// that per-txid serialisation is needed.
 	prometheusValidatorShedUnwindUnownedRecord prometheus.Counter
 
+	// prometheusValidatorShedUnwindRefused counts shed unwinds the store refused, so the
+	// transaction stays stored with its inputs spent. reason is block_or_child when a block
+	// check or a child spend relies on the record, or it is no longer locked and unmined, and
+	// large when it has pagination records.
+	prometheusValidatorShedUnwindRefused *prometheus.CounterVec
+
 	// prometheusValidatorHandoffDeadlineTotal counts block-assembly handoffs that hit
 	// the validator's own handoff deadline instead of returning a shed or a success. A
 	// recurring non-zero value points at a settings skew between this process's copy of
@@ -707,6 +713,16 @@ func _initPrometheusMetrics() {
 			Name:      "shed_unwind_unowned_record_total",
 			Help:      "Number of shed unwinds aborted on the spend-only (SkipUtxoCreation) shape because a record this call did not create is present, or on utxoset the journal recorded a spend to restore at least half the retention below the store's height, so its inputs are left spent",
 		},
+	)
+
+	prometheusValidatorShedUnwindRefused = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "shed_unwind_refused_total",
+			Help:      "Number of shed unwinds the store refused, so the transaction stays stored with its inputs spent, by reason: block_or_child or large",
+		},
+		[]string{"reason"},
 	)
 
 	prometheusValidatorHandoffDeadlineTotal = promauto.NewCounter(

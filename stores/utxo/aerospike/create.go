@@ -259,20 +259,37 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 
 	txMeta.Creating = createOptions.Creating
 
-	var attempt []byte
+	// At lanes a conflicting create writes its record unfinished, then puts its name on its
+	// parents' lists, then finalizes it (finishConflictingCreate): the pruner removes no parent
+	// whose list names a stored record, and a record it cannot name is never readable.
+	nameAfterRecord := txMeta.Conflicting && !createOptions.Creating && s.lanesDAH() &&
+		(createOptions.TxID == nil || createOptions.TxID.IsEqual(tx.TxIDChainHash()))
 
-	if createOptions.Creating {
+	var (
+		attempt []byte
+		// leaseBy is read before the record is queued, so it is no later than the time the lease
+		// the record is written with holds.
+		leaseBy time.Time
+	)
+
+	if nameAfterRecord {
+		leaseBy = time.Now().Add(time.Duration(s.holdSeconds()) * time.Second)
+	}
+
+	if createOptions.Creating || nameAfterRecord {
 		attempt = make([]byte, attemptTokenLength)
 		if _, err = rand.Read(attempt); err != nil {
 			return nil, errors.NewProcessingError("failed to generate the create-first attempt token", err)
 		}
+	}
 
+	if createOptions.Creating {
 		txMeta.Attempt = attempt
 	}
 
 	// when creating conflicting transactions, we must set the conflictingChildren in all the parents
 	// we should do this before we store the transaction, so we are sure the parents have been updated properly
-	if txMeta.Conflicting {
+	if txMeta.Conflicting && !nameAfterRecord {
 		if err = s.updateParentConflictingChildren(tx); err != nil {
 			return nil, errors.NewProcessingError("failed to update parent conflicting children", err)
 		}
@@ -324,7 +341,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		locked:       createOptions.Locked,
 		skipExtended: createOptions.SkipExtendedInputs,
 		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions, createOptions.SlotMovesOwed),
-		creating:     createOptions.Creating,
+		creating:     createOptions.Creating || nameAfterRecord,
 		createdAfter: createOptions.CreatedAfter,
 		attempt:      attempt,
 		group:        group,
@@ -358,6 +375,12 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 	if item.result != nil {
 		// return raw err, should already be wrapped
 		return nil, item.result
+	}
+
+	if nameAfterRecord {
+		if err = s.finishConflictingCreate(ctx, tx, item.parentLanes(), attempt, leaseBy); err != nil {
+			return nil, err
+		}
 	}
 
 	prometheusUtxostoreCreate.Inc()
@@ -751,7 +774,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 		}
 
 		if bItem.conflicting {
-			if dah, ok := s.deleteAtHeightFor(bItem.blockHeight); ok {
+			if dah, ok := s.conflictingDeleteAtHeight(bItem.blockHeight); ok {
 				putOps = append(putOps, aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), dah)))
 			}
 		}
@@ -1224,8 +1247,8 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
 	// The lane position goes on the master record here. A page record gets it later, in the write
-	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
-	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// that clears its creating bin (clearCreatingFlag, clearStuckRecord), and always the master's,
+	// so a page never holds another position. lane.None writes no bin,
 	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
@@ -1656,7 +1679,7 @@ func (s *Store) storeExternallyWithLock(
 		}
 
 		if idx == 0 && bItem.conflicting {
-			if dah, ok := s.deleteAtHeightFor(bItem.blockHeight); ok {
+			if dah, ok := s.conflictingDeleteAtHeight(bItem.blockHeight); ok {
 				putOps = append(putOps, aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), dah)))
 			}
 		}
@@ -1756,10 +1779,19 @@ func (s *Store) storeExternallyWithLock(
 			s.logger.Warnf("[%s] Transaction %s exists but its child records could not be given the token of its master: %v", funcName, bItem.txHash, alignErr)
 		}
 
-		if masterToken := s.masterAttempt(bItem.txHash); len(masterToken) == 0 {
-			// The master is another attempt's, so this one does not know its lane position: the
-			// pages it clears get none.
-			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), lane.None, masterToken, nil))
+		// This call did not write the master, so the pages it clears take the position the master
+		// holds, from the same read as its token.
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if len(master.attempt) == 0 {
+			var clearErr error
+
+			if readErr != nil && s.laneShadow() && len(binsToStore) > 1 {
+				// A page cleared without a position gets none later, so nothing is cleared.
+				clearErr = errors.NewStorageError("[%s] the lane position of the master of %s could not be read", funcName, bItem.txHash, readErr)
+			} else {
+				clearErr = unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), master.lanePosition, master.attempt, nil))
+			}
+
 			if clearErr != nil {
 				// A mined create's caller may read ErrTxExists as done: the seeder and
 				// block assembly's coinbase store do. See creatingNotClearedError.
@@ -2072,7 +2104,7 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 //
 // A pageLanePosition other than lane.None is written onto each page record in the same write, so
 // a page holds the master's position before it can be spent. A create that wrote the master passes
-// its own position, and a finalize reads the position from the master.
+// its own position; the recovery of a duplicate create and a finalize read it from the master.
 func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, pageLanePosition uint64, attempt, lease []byte) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
@@ -2401,21 +2433,21 @@ func (s *Store) masterRollingBack(txHash *chainhash.Hash) bool {
 	return getErr == nil && state.rollingBack
 }
 
-// masterAttempt returns the token of the attempt that wrote the master record of txHash, nil
-// when the record is absent, unreadable or carries none. The recovery of a duplicate create
-// completes whatever attempt wrote the records it finds, so it clears under that token.
-func (s *Store) masterAttempt(txHash *chainhash.Hash) []byte {
+// recoveryMasterState reads the master record of txHash for the recovery of a duplicate create,
+// which completes whatever attempt wrote the records it finds: it clears under that attempt's
+// token, nil when the record is absent or carries none. The state is zero when the read fails.
+func (s *Store) recoveryMasterState(txHash *chainhash.Hash) (creatingState, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if err != nil {
-		return nil
+		return creatingState{}, err
 	}
 
-	state, getErr := s.readCreatingState(key)
-	if getErr != nil {
-		return nil
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
 	}
 
-	return state.attempt
+	return s.readCreatingStateWith(get, key)
 }
 
 // refuseForeignMaster returns ErrTxNotFound when the master record of txHash is rolling back or

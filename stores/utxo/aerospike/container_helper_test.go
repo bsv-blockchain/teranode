@@ -213,6 +213,11 @@ func initAerospikeOnOwnSet(t *testing.T, tSettings *settings.Settings) (*uaerosp
 	return client, store, ctx, &storeURL
 }
 
+// isStoreCall reports whether record is a call of a store function, on either route.
+func isStoreCall(record aerospike.BatchRecordIfc) bool {
+	return teranode_aerospike.IsStoreCall(record)
+}
+
 // startOwnAerospikeServer gives the test a server of its own (see AcquireOwnTestServer).
 func startOwnAerospikeServer(t *testing.T, image string) (string, int) {
 	t.Helper()

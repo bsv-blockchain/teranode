@@ -29,7 +29,7 @@ import (
 
 // storeCachedSubtreeOf stores a blessed subtree holding the coinbase placeholder
 // followed by txHashes, and returns its root hash.
-func storeCachedSubtreeOf(t *testing.T, server *Server, txHashes []chainhash.Hash) chainhash.Hash {
+func storeCachedSubtreeOf(t testing.TB, server *Server, txHashes []chainhash.Hash) chainhash.Hash {
 	t.Helper()
 
 	st, err := subtreepkg.NewIncompleteTreeByLeafCount(len(txHashes) + 1)

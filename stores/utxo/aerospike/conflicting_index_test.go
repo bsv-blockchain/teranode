@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -15,9 +17,12 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,7 +74,7 @@ func conflictingIndexTx(t *testing.T, parent *bt.Tx, vouts []uint32, outputs int
 }
 
 // conflictingIndexParent creates and stores a transaction with n outputs to spend.
-func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, seed, n int) *bt.Tx {
+func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, seed, n int, opts ...utxo.CreateOption) *bt.Tx {
 	t.Helper()
 
 	parent := bt.NewTx()
@@ -79,7 +84,7 @@ func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_a
 		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
 	}
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := store.Create(ctx, parent, 100, opts...)
 	require.NoError(t, err)
 
 	return parent
@@ -184,6 +189,63 @@ func TestConflictingTxHashes_TracksTheFlag(t *testing.T) {
 
 	require.NoError(t, readErr)
 	require.False(t, indexedEmpty, "an indexed answer while the index was dropped listed nothing conflicting")
+}
+
+// conflictingGauge reads the conflicting transactions gauge, -1 when it is not registered.
+func conflictingGauge(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_aerospike_conflicting_transactions" {
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+
+	return -1
+}
+
+// At lanes a read of the list reports its size as a gauge; below lanes
+// the gauge is left alone. Not parallel: the gauge is the process's.
+func TestConflictingTxHashes_GaugeAtLanes(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	_, store, ctx, cleanup := initAerospikeOwnServer(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(cleanup)
+
+	awaitConflictingIndex(t, store)
+
+	txs := make([]chainhash.Hash, 0, 3)
+
+	for seed := uint32(1); seed <= 3; seed++ {
+		tx := laneParent(t, seed, 1)
+		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(lane.Pack(7, uint64(seed))))
+		require.NoError(t, err)
+
+		txs = append(txs, *tx.TxIDChainHash())
+	}
+
+	setConflicting := func(value bool, hashes ...chainhash.Hash) {
+		_, _, err := store.SetConflicting(ctx, hashes, value)
+		require.NoError(t, err)
+	}
+
+	setConflicting(true, txs[0], txs[1])
+	require.Len(t, conflictingSet(t, ctx, store), 2)
+	require.Equal(t, float64(2), conflictingGauge(t))
+
+	setConflicting(false, txs[0])
+	require.Len(t, conflictingSet(t, ctx, store), 1)
+	require.Equal(t, float64(1), conflictingGauge(t))
+
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
+	setConflicting(true, txs[2])
+	require.Len(t, conflictingSet(t, ctx, store), 2)
+	require.Equal(t, float64(1), conflictingGauge(t), "not set below lanes")
 }
 
 // TestConflictingTxHashes_MatchesTheFlagOnEveryRecord is the contract the
@@ -337,4 +399,226 @@ func TestConflictingIndex_NotTrustedWhenItMissesTheFlag(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, indexed)
 	require.Nil(t, hashes)
+}
+
+// A spend that lands while a loser is being marked is returned as its child or refused, and a loser
+// whose output a non-loser holds is kept with it.
+func TestSetConflictingMissesNoChildAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+
+	for _, tc := range []struct {
+		name  string
+		after bool
+	}{
+		{name: "a spend just before the flag write"},
+		{name: "a spend just after the flag write", after: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+
+			loser := loserSpending(t, f.minedParent(1), 1)
+			f.spend(loser)
+			child := laneChild(t, loser, 0)
+			position := f.position()
+
+			key, keyErr := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
+			require.NoError(t, keyErr)
+
+			var (
+				spent    atomic.Bool
+				spendErr error
+			)
+
+			spend := func() {
+				_, _, spendErr = f.store.SpendAndCreate(f.ctx, child, 1000, utxo.WithLanePosition(position))
+			}
+
+			f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				stall := false
+
+				for _, record := range records {
+					switch record.(type) {
+					case *aerospike.BatchWrite, *aerospike.BatchUDF:
+						if record.BatchRec().Key.Equals(key) {
+							stall = spent.CompareAndSwap(false, true)
+						}
+					}
+				}
+
+				if stall && !tc.after {
+					spend()
+				}
+
+				batchErr := f.client.Client.BatchOperate(policy, records)
+
+				if stall && tc.after {
+					spend()
+				}
+
+				return batchErr
+			})
+			t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+			_, children, err := f.store.SetConflicting(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()}, true)
+			f.store.SetBatchOperateFn(nil)
+			require.NoError(t, err)
+			require.True(t, spent.Load(), "the mark writes the loser's record in a batch")
+
+			if spendErr == nil {
+				f.copies.Add(child)
+				require.Contains(t, children, *child.TxIDChainHash(), "a spend that landed is returned as a child")
+			} else {
+				require.Nil(t, f.spenderOf(loser, 0), "a refused spend leaves the output free")
+			}
+
+			f.agree("the mark")
+		})
+	}
+
+	t.Run("a child that is not a loser keeps both", func(t *testing.T) {
+		f.use(t)
+
+		loser := loserSpending(t, f.minedParent(1), 1)
+		position := f.spend(loser)
+		child := laneChild(t, loser, 0)
+		childPosition := f.spend(child)
+		f.setConflicting(true, loser)
+		f.agree("marking the loser alone")
+
+		_, control, _ := f.dueLoser(1)
+
+		for pass := 1; pass <= 2; pass++ {
+			f.prune()
+
+			f.requireKept(loser, position, "the loser whose output is held")
+			bins := f.record(child, 0)
+			require.NotNil(t, bins, "pass %d keeps the child", pass)
+			require.Equal(t, int(lane.ToSigned(childPosition)), bins[fields.LanePosition.String()])
+			require.Equal(t, child.TxIDChainHash(), f.spenderOf(loser, 0))
+		}
+
+		f.requireRemoved(control, "control: a loser with no child")
+	})
+}
+
+// SetConflicting reports a parent that refused the loser's name, and marks a loser whose parent is
+// gone. At lanes it is refused on a record claimed for removal, and every page ends up flagged.
+func TestSetConflictingWritesEveryRecordOrSaysSo(t *testing.T) {
+	const batchSize, pagedOutputs = 128, 300
+
+	f := newLanesLosers(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = batchSize })
+
+	key := func(t *testing.T, tx *bt.Tx, recordIdx uint32) *aerospike.Key {
+		t.Helper()
+
+		k, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+		require.NoError(t, err)
+
+		return k
+	}
+
+	t.Run("a parent's name write fails, and a missing parent does not", func(t *testing.T) {
+		f.use(t)
+
+		// Two parents, so the batch of name writes answers for each record, not for the whole call.
+		parent, other := f.minedParent(1), f.minedParent(1)
+		loser := loserSpending(t, parent, 1)
+		require.NoError(t, loser.FromUTXOs(&bt.UTXO{TxIDHash: other.TxIDChainHash(), Vout: 0,
+			LockingScript: other.Outputs[0].LockingScript, Satoshis: other.Outputs[0].Satoshis}))
+		f.spend(loser)
+
+		// An overloaded device refuses this parent's write for now, and lets the others through.
+		refused := key(t, parent, 0)
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			sent := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+			for _, record := range records {
+				if write, ok := record.(*aerospike.BatchWrite); ok && write.Key.Equals(refused) {
+					write.BatchRec().ResultCode = types.DEVICE_OVERLOAD
+					write.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}
+
+					continue
+				}
+
+				sent = append(sent, record)
+			}
+
+			if len(sent) == 0 {
+				return nil
+			}
+
+			return f.client.Client.BatchOperate(policy, sent)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+		hashes := []chainhash.Hash{*loser.TxIDChainHash()}
+		_, _, err := f.store.SetConflicting(f.ctx, hashes, true)
+		require.Error(t, err)
+		require.NotEqual(t, true, f.record(loser, 0)[fields.Conflicting.String()], "the loser is not marked")
+		f.store.SetBatchOperateFn(nil)
+
+		require.NoError(t, f.store.DeleteComplete(f.ctx, parent.TxIDChainHash()))
+
+		_, _, err = f.store.SetConflicting(f.ctx, hashes, true)
+		require.NoError(t, err)
+		require.Equal(t, true, f.record(loser, 0)[fields.Conflicting.String()])
+
+		// Out of the way of the next pass.
+		require.NoError(t, f.store.DeleteComplete(f.ctx, loser.TxIDChainHash()))
+	})
+
+	t.Run("a record claimed for removal", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, _ := f.dueLoser(1)
+
+		crash := &lanecopies.Crash{Step: "claim", Nth: 1}
+		disarm := crash.Arm(t, f.store)
+		_, _ = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+		disarm()
+		require.True(t, crash.Fired(), "fixture: the removal stops after its claim")
+		require.NotNil(t, f.record(loser, 0)[fields.RollingBack.String()], "fixture: the claim is this loser's")
+
+		for _, value := range []bool{false, true} {
+			_, _, err := f.store.SetConflicting(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()}, value)
+			require.Error(t, err, "value %t", value)
+			require.Equal(t, true, f.record(loser, 0)[fields.Conflicting.String()], "value %t: the claimed record keeps its flag", value)
+		}
+	})
+
+	t.Run("a later delete height write reaches a page before the flag", func(t *testing.T) {
+		f.use(t)
+
+		loser := loserSpending(t, f.minedParent(1), pagedOutputs)
+		f.spend(loser)
+
+		page := key(t, loser, 1)
+
+		var overtaken atomic.Bool
+
+		// Just before the flag write of the first page arrives, the master takes a later version and
+		// the page takes it too, as after a spend's delete height write.
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				write, ok := record.(*aerospike.BatchWrite)
+				if ok && write.Key.Equals(page) && len(write.Ops) == 3 && overtaken.CompareAndSwap(false, true) {
+					for _, k := range []*aerospike.Key{key(t, loser, 0), page} {
+						require.NoError(t, f.client.PutBins(nil, k, aerospike.NewBin(fields.DAHVersion.String(), 50)))
+					}
+				}
+			}
+
+			return f.client.Client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+		f.setConflicting(true, loser)
+		f.store.SetBatchOperateFn(nil)
+
+		require.True(t, overtaken.Load(), "fixture: the flag is written to the pages")
+
+		for _, recordIdx := range []uint32{1, 2} {
+			require.Equal(t, true, f.record(loser, recordIdx)[fields.Conflicting.String()], "page %d carries the flag", recordIdx)
+		}
+	})
 }

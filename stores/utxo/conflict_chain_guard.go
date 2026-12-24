@@ -6,6 +6,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -304,6 +305,21 @@ type chainProtectedConflictStore struct {
 	guard      CurrentChainGuard
 	winners    map[chainhash.Hash]struct{}
 	ownBlockID uint32
+}
+
+// Logger passes the wrapped store's logger on to a conflict run, which embedding Store alone does
+// not.
+func (s *chainProtectedConflictStore) Logger() ulogger.Logger {
+	if lender, ok := findIn[loggingStore](s.Store); ok {
+		return lender.Logger()
+	}
+
+	return ulogger.TestLogger{}
+}
+
+// HoldsLosers passes utxo.HoldsLosers on, which embedding Store alone does not.
+func (s *chainProtectedConflictStore) HoldsLosers() bool {
+	return HoldsLosers(s.Store)
 }
 
 func (s *chainProtectedConflictStore) checkUnconfirmed(ctx context.Context, hashes []chainhash.Hash) error {

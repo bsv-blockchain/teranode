@@ -30,6 +30,8 @@ type fakeSequentialStore struct {
 	// finalizeErrs is popped once per FinalizeTransaction call; finalizeErr applies when exhausted.
 	finalizeErrs []error
 	deleteErr    error
+	// holds is what HoldsLosers answers.
+	holds bool
 	// beginDeclined makes BeginCreateFirstRollback report that the record was no longer creating.
 	beginDeclined bool
 	beginErr      error
@@ -40,6 +42,13 @@ type fakeSequentialStore struct {
 	// spendsSeq and spendErrs are popped once per Spend call; spends and spendErr apply when exhausted.
 	spendsSeq [][]*Spend
 	spendErrs []error
+	// shedSeq is popped once per FinishShedRollback call; ShedRollbackBusy applies when exhausted.
+	// shedErr is the error of every call, and shedSpends records the spends each call was given.
+	shedSeq    []ShedRollbackStep
+	shedErr    error
+	shedSpends [][]*Spend
+	// shedDetached: the last call had a live context with a deadline.
+	shedDetached bool
 	// takeSeq is popped once per TakeRollbackHold call; takeDeclined applies when exhausted.
 	takeSeq []bool
 	// clearSeq is popped once per ClearCreateFirstHold call; clearResult applies when exhausted.
@@ -271,6 +280,8 @@ func (f *fakeSequentialStore) FinalizeTransaction(_ context.Context, _ *bt.Tx, a
 	return f.finalizeErr
 }
 
+func (f *fakeSequentialStore) HoldsLosers() bool { return f.holds }
+
 func (f *fakeSequentialStore) SetConflicting(_ context.Context, _ []chainhash.Hash, _ bool) ([]*Spend, []chainhash.Hash, error) {
 	f.callSeq = append(f.callSeq, "conflicting")
 
@@ -372,6 +383,20 @@ func (f *fakeSequentialStore) TakeRollbackHold(_ context.Context, _ *chainhash.H
 	}
 
 	return !f.takeDeclined, nil
+}
+
+func (f *fakeSequentialStore) FinishShedRollback(ctx context.Context, _ *chainhash.Hash, _ []byte, spends []*Spend) (ShedRollbackStep, error) {
+	_, bounded := ctx.Deadline()
+	f.shedDetached = bounded && ctx.Err() == nil
+	f.shedSpends = append(f.shedSpends, spends)
+	f.callSeq = append(f.callSeq, "finishShed")
+
+	step := ShedRollbackBusy
+	if len(f.shedSeq) > 0 {
+		step, f.shedSeq = f.shedSeq[0], f.shedSeq[1:]
+	}
+
+	return step, f.shedErr
 }
 
 func (f *fakeSequentialStore) ReleaseRollbackHold(_ context.Context, _ *chainhash.Hash, _ []byte) error {
@@ -1295,6 +1320,51 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		require.Equal(t, [][]byte{{4}}, f.beginTokens)
 	})
 
+	t.Run("outside block context no create takes over the hold of a shed rollback", func(t *testing.T) {
+		shed, err := NewShedAttempt()
+		require.NoError(t, err)
+
+		held := meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed}
+		open := meta.Data{Creating: true, RollingBack: true, Attempt: shed}
+
+		for name, tc := range map[string]struct {
+			createFirst bool
+			opts        []CreateOption
+			existing    meta.Data
+			seq         []string
+		}{
+			"spend first over a hold": {existing: held, seq: []string{"spend", "create", "getmeta", "getmeta", "clear", "finishShed"}},
+			// A spend-first call finishes an open rollback, which frees its own spends too.
+			"spend first over an open rollback": {existing: open, seq: []string{"spend", "create", "getmeta", "getmeta", "finishShed"}},
+			"create first over a hold":          {createFirst: true, existing: held, seq: []string{"create", "getmeta", "clear"}},
+			"create first over an open rollback": {createFirst: true, existing: open,
+				seq: []string{"create", "getmeta", "finishShed", "clear"}},
+			"create only over a hold": {opts: []CreateOption{WithCreateOnly()}, existing: held,
+				seq: []string{"create", "getmeta", "clear"}},
+			"create only over an open rollback": {opts: []CreateOption{WithCreateOnly()}, existing: open,
+				seq: []string{"create", "getmeta"}},
+		} {
+			step := ShedRollbackReversed
+			if tc.existing.Hold {
+				step = ShedRollbackFreed
+			}
+
+			f := &fakeSequentialStore{
+				spends:     []*Spend{{}},
+				createErrs: []error{errors.NewTxExistsError("held")},
+				createMeta: &meta.Data{},
+				existing:   tc.existing,
+				shedSeq:    []ShedRollbackStep{step},
+			}
+
+			_, _, err := SequentialSpendAndCreate(ctx, logger, f, scriptedTwoInputTx(t), 100, tc.createFirst, tc.opts...)
+			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
+			require.NotErrorIs(t, err, errors.ErrTxExists, name)
+			require.Equal(t, tc.seq, f.callSeq, name)
+			require.NotContains(t, f.clearAdopt, true, name)
+		}
+	})
+
 	t.Run("create over a hold adopts it in block context only", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			opts  []CreateOption
@@ -1512,6 +1582,20 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			require.NoError(t, err, "%s, as a list's call", name)
 			require.Equal(t, tc.seq, inList.callSeq, "%s: a list's create-only call finishes the rollback too", name)
 		}
+	})
+
+	t.Run("a spend-first call in block context finishes the open rollback of a failed create, and spends again", func(t *testing.T) {
+		f := &fakeSequentialStore{
+			createErrs:  []error{errors.NewTxExistsError("rolling back")},
+			createMeta:  &meta.Data{},
+			existing:    meta.Data{Creating: true, RollingBack: true, Attempt: []byte{7}},
+			clearResult: true,
+			spends:      []*Spend{{}},
+		}
+
+		_, _, err := SequentialSpendAndCreate(ctx, logger, f, scriptedTwoInputTx(t), 100, false, WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, []string{"spend", "create", "getmeta", "take", "leases", "unspend", "release", "delete", "clear", "spend", "create"}, f.callSeq)
 	})
 
 	t.Run("a create-only call in block context that cannot finish the open rollback returns a transient error, not ErrTxExists", func(t *testing.T) {
@@ -1829,12 +1913,15 @@ type fakeRollForwarder struct {
 	conflictingMarked   [][]chainhash.Hash
 	conflictEvicted     [][]chainhash.Hash
 	conflictingCtxErr   error
-	spends              []*Spend
-	spendErr            error
-	finalizeErr         error
-	finalizeErrs        []error
-	finalizeLease       []byte
-	finalizeCalls       int
+	// holds is what HoldsLosers answers.
+	holds         bool
+	spends        []*Spend
+	spendErr      error
+	nameErr       error
+	finalizeErr   error
+	finalizeErrs  []error
+	finalizeLease []byte
+	finalizeCalls int
 	// finalizeCtxErr and finalizeLeaseBound describe the context of the finalize. afterSpend runs
 	// when the spend has returned.
 	finalizeCtxErr     error
@@ -1966,6 +2053,14 @@ func (f *fakeRollForwarder) SetConflicting(ctx context.Context, txHashes []chain
 	f.conflictingChildren = f.conflictingChildren[1:]
 
 	return nil, children, nil
+}
+
+func (f *fakeRollForwarder) HoldsLosers() bool { return f.holds }
+
+func (f *fakeRollForwarder) NameConflictingChild(context.Context, *bt.Tx) error {
+	f.callSeq = append(f.callSeq, "name")
+
+	return f.nameErr
 }
 
 func (f *fakeRollForwarder) CreatingConflictEvictor() func([]chainhash.Hash) {
@@ -2179,6 +2274,66 @@ func TestRollForwardCreating(t *testing.T) {
 			require.Contains(t, err.Error(), "spend failed", name)
 			require.False(t, completed, name)
 			require.Equal(t, tc.seq, f.callSeq, "%s: the mark is repeated for a record that is marked already, and then it is finalized", name)
+		}
+	})
+
+	t.Run("on a store that holds losers a conflicting record is completed without a re-spend", func(t *testing.T) {
+		attempt := []byte{1}
+		hash := *tx.TxIDChainHash()
+		child := chainhash.HashH([]byte("child"))
+
+		for name, children := range map[string][][]chainhash.Hash{
+			"it has no descendant": nil,
+			"a mark stopped short": {{child}, {child}},
+		} {
+			f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, existing: meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}, conflictingChildren: children}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
+			require.True(t, IsEndedConflicting(err), "%s: %v", name, err)
+			require.ErrorIs(t, err, errors.ErrTxConflicting, name)
+			require.False(t, completed, name)
+			require.Zero(t, f.spendCalls, "%s: nothing is spent", name)
+
+			want := [][]chainhash.Hash{{hash}}
+			seq := []string{"getmeta", "lease", "conflicting", "finalize"}
+			if children != nil {
+				want = append(want, []chainhash.Hash{child})
+				seq = []string{"getmeta", "lease", "conflicting", "conflicting", "finalize"}
+			}
+
+			require.Equal(t, want, f.conflictingMarked, name)
+			require.Equal(t, seq, f.callSeq, name)
+		}
+	})
+
+	t.Run("on a store that holds losers a record that cannot be read before the lease is not spent for", func(t *testing.T) {
+		f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, getMetaErr: errors.NewStorageError("read failed")}
+
+		_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+		require.True(t, errors.IsRetryableError(err), "it may be an unfinished conflicting record: %v", err)
+		require.False(t, completed)
+		require.Equal(t, []string{"getmeta"}, f.callSeq)
+	})
+
+	t.Run("a block's conflicting record keeps the lease while its name may still be written", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			nameErr error
+			seq     []string
+		}{
+			"the name is written":   {nil, []string{"getmeta", "lease", "spend", "name", "finalize"}},
+			"the name is refused":   {errors.NewStorageError("refused"), []string{"getmeta", "lease", "spend", "name", "unlease"}},
+			"the answer is unknown": {MarkCreateOutcomeUnknown(errors.NewStorageError("lost")), []string{"getmeta", "lease", "spend", "name"}},
+		} {
+			f := &fakeRollForwarder{
+				holds:    true,
+				spends:   []*Spend{{}, {}},
+				nameErr:  tc.nameErr,
+				existing: meta.Data{Creating: true, Conflicting: true, MarkOwed: true, Attempt: []byte{1}},
+			}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+			require.Equal(t, tc.nameErr == nil, completed, "%s: %v", name, err)
+			require.Equal(t, tc.seq, f.callSeq, name)
 		}
 	})
 
@@ -3694,6 +3849,156 @@ func TestFinishRollBackCreating(t *testing.T) {
 		})
 	}
 
+	t.Run("the rollback of a shed transaction is finished under its claim", func(t *testing.T) {
+		shed, err := NewShedAttempt()
+		require.NoError(t, err)
+
+		// A reversed rollback is given no spends, so it is only ended; an open one is given every input.
+		for reversed, given := range map[bool]int{false: 2, true: 0} {
+			for step, finished := range map[ShedRollbackStep]bool{ShedRollbackReversed: true, ShedRollbackCleaned: true, ShedRollbackBusy: false} {
+				f := &fakeSequentialStore{shedSeq: []ShedRollbackStep{step}}
+
+				got, err := FinishRollBackCreating(ctx, logger, f, tx, shed, reversed)
+				require.NoError(t, err)
+				require.Equal(t, finished, got, "step %d", step)
+				require.Equal(t, []string{"finishShed"}, f.callSeq, "no hold take and no lease read")
+				require.Len(t, f.shedSpends[0], given, "reversed %t", reversed)
+			}
+		}
+
+		f := &fakeSequentialStore{shedErr: errors.NewStorageError("claim kept")}
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+
+		got, err := FinishRollBackCreating(cancelled, logger, f, tx, shed, false)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.False(t, got)
+		require.True(t, f.shedDetached, "the rollback has its own bound, not the caller's cancel")
+
+		// The rollback runs on its own time, so running out of it is a retryable error for the
+		// caller, whose context is live, on both routes to FinishShedRollback.
+		outOfTime := errors.NewStorageError("claim kept", context.DeadlineExceeded)
+
+		f = &fakeSequentialStore{shedErr: outOfTime}
+		got, err = FinishRollBackCreating(ctx, logger, f, tx, shed, false)
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+		require.False(t, got)
+
+		f = &fakeSequentialStore{
+			createErrs: []error{errors.NewTxExistsError("rolling back")},
+			existing:   meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed},
+			shedErr:    outOfTime,
+			spends:     []*Spend{{}},
+		}
+		_, _, err = SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
+		require.Len(t, f.shedSpends, 1, "settle had the spends freed on the hold")
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.False(t, errors.IsContextError(err), "%v", err)
+
+		// A block that finds another holder at work looks again until the rollback ends, then
+		// clears the hold and spends again.
+		// The call spent, so a reversed rollback is opened again to free what it spent.
+		for _, reversed := range []bool{false, true} {
+			waiting := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				createMeta:  &meta.Data{},
+				existing:    meta.Data{Creating: true, RollingBack: true, Reversed: reversed, Attempt: shed},
+				shedSeq:     []ShedRollbackStep{ShedRollbackBusy, ShedRollbackReversed},
+				clearResult: true,
+				spends:      []*Spend{{}},
+			}
+
+			_, _, err = SequentialSpendAndCreate(ctx, logger, waiting, tx, 100, false, WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Equal(t, []string{"spend", "create", "getmeta", "finishShed", "getmeta", "finishShed", "clear", "spend", "create"}, waiting.callSeq)
+			require.Len(t, waiting.shedSpends[0], 2, "every input of the tx, reversed %t", reversed)
+			require.Len(t, waiting.shedSpends[1], 2, "every input of the tx, reversed %t", reversed)
+		}
+
+		// An open or reversed rollback is finished only with every input of the transaction, which frees
+		// the call's own spends, here one of two, with them. A txid the transaction does not hash to
+		// finishes nothing: the call waits for the hold and has its own spends freed on it.
+		open := meta.Data{Creating: true, RollingBack: true, Attempt: shed}
+		reversed := meta.Data{Creating: true, RollingBack: true, Reversed: true, Attempt: shed}
+		hold := meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed}
+
+		for name, tc := range map[string]struct {
+			opts  []CreateOption
+			found meta.Data
+			steps []ShedRollbackStep
+			seq   []string
+			given []int // the number of spends of each FinishShedRollback
+		}{
+			"an open rollback of its own txid": {
+				found: open,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
+			},
+			"a reversed rollback of its own txid": {
+				found: reversed,
+				steps: []ShedRollbackStep{ShedRollbackReversed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "finishShed"},
+				given: []int{2},
+			},
+			"a txid it does not hash to": {
+				opts:  []CreateOption{WithTXID(&chainhash.Hash{1})},
+				found: reversed,
+				steps: []ShedRollbackStep{ShedRollbackFreed},
+				seq:   []string{"spend", "create", "getmeta", "getmeta", "getmeta", "clear", "finishShed"},
+				given: []int{1},
+			},
+		} {
+			f := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				existingSeq: []meta.Data{hold, tc.found, hold},
+				shedSeq:     tc.steps,
+				createMeta:  &meta.Data{},
+				spends:      []*Spend{{}},
+			}
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false, tc.opts...)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
+			require.Equal(t, tc.seq, f.callSeq, name)
+
+			given := make([]int, 0, len(f.shedSpends))
+			for _, spends := range f.shedSpends {
+				given = append(given, len(spends))
+			}
+
+			require.Equal(t, tc.given, given, name)
+		}
+
+		// While a live holder keeps the hold, the call has its own spends freed under the claim and is
+		// told to retry.
+		for name, steps := range map[string][]ShedRollbackStep{
+			"beside a hold":            {ShedRollbackFreed},
+			"behind another holder":    {ShedRollbackBusy, ShedRollbackFreed},
+			"beside a finished unwind": {ShedRollbackReversed},
+		} {
+			f := &fakeSequentialStore{
+				createErrs: []error{errors.NewTxExistsError("rolling back")},
+				existing:   meta.Data{Creating: true, RollingBack: true, Hold: true, Attempt: shed},
+				shedSeq:    steps,
+				spends:     []*Spend{{}},
+			}
+			calls := len(steps)
+
+			_, spends, err := SequentialSpendAndCreate(ctx, logger, f, tx, 100, false)
+			require.ErrorIs(t, err, errors.ErrStorageError, name)
+			require.True(t, errors.IsRetryableError(err), "%s: %v", name, err)
+			require.Nil(t, spends, "%s: nothing is left for the caller to reverse", name)
+			require.NotContains(t, f.clearAdopt, true, "%s: outside block context no hold is taken over", name)
+			require.NotEmpty(t, f.clearAdopt, name)
+			require.Len(t, f.shedSpends, calls, name)
+			require.Equal(t, f.spends, f.shedSpends[0], "%s: the spends of this call", name)
+			require.Zero(t, f.unspendCalls, "%s: nothing is freed outside the claim", name)
+		}
+	})
+
 	t.Run("a reversed record is only ended", func(t *testing.T) {
 		f := &fakeSequentialStore{takeDeclined: true, leasesLive: -1}
 
@@ -4225,6 +4530,16 @@ func TestSettleTentativeInTheWay(t *testing.T) {
 			require.True(t, settled, "%s: the record is final, and the conflicting fallback of the block finds it", name)
 			require.Equal(t, []string{"lease", "spend", "getmeta", "conflicting", "finalize"}, f.callSeq, "%s: no lease is read and no rollback is claimed", name)
 		}
+	})
+
+	t.Run("on a store that holds losers a conflicting record is settled without a re-spend", func(t *testing.T) {
+		existing := meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}
+		f := &fakeSequentialStore{holds: true, spends: []*Spend{{}, {}}, existing: existing, beginDeclined: true}
+
+		settled, err := settle(f, &existing)
+		require.NoError(t, err)
+		require.True(t, settled, "the record is final, and the conflicting fallback of the block finds it")
+		require.Equal(t, []string{"getmeta", "lease", "conflicting", "finalize"}, f.callSeq)
 	})
 
 	t.Run("a failed read of the leases is an error and nothing is rolled back", func(t *testing.T) {

@@ -588,6 +588,11 @@ func (g *S3) Exists(ctx context.Context, key []byte, fileType fileformat.FileTyp
 	return true, nil
 }
 
+// singleAttempt turns off the client's retries for one call: the SDK retries 3 times by default.
+func singleAttempt(o *s3.Options) {
+	o.RetryMaxAttempts = 1
+}
+
 func (g *S3) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
 	ctx, span, endSpan := tracing.Tracer("s3").Start(ctx, "s3:Del")
 	defer endSpan()
@@ -601,10 +606,16 @@ func (g *S3) Del(ctx context.Context, key []byte, fileType fileformat.FileType, 
 
 	cache.Delete(*objectKey)
 
+	var optFns []func(*s3.Options)
+
+	if merged.SingleAttempt {
+		optFns = append(optFns, singleAttempt)
+	}
+
 	_, err = g.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(g.bucket),
 		Key:    objectKey,
-	})
+	}, optFns...)
 	if err != nil {
 		err = errors.NewStorageError("[S3] [%s/%s] unable to del data", g.bucket, aws.ToString(objectKey), err)
 		span.RecordError(err)

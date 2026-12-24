@@ -509,6 +509,13 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			}
 		}
 
+		// Where the pruner removes losers, the names it reads must outlive the partition.
+		if l.parent == "conflict_children" && s.HoldsLosers() {
+			if err := s.carryLoserNotes(ctx, l.name, cutoff); err != nil {
+				return dropped, err
+			}
+		}
+
 		switch {
 		case l.detachPending:
 			// FINALIZE is the only way out of this state, and until it runs no other
@@ -864,3 +871,55 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 
 	return copied, nil
 }
+
+// carryLoserNotes copies from a retiring conflict partition into partition leaf, the oldest the
+// pass keeps, the names of a stored child under a stored loser, which removeLoser reads to remove
+// the child first. A copy is stamped at leaf's first height, at least the journal keep below the
+// pruner's height, so it does not make the child look recently used. A rerun copies nothing twice.
+func (s *Store) carryLoserNotes(ctx context.Context, partition string, leaf uint32) error {
+	if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
+		return err
+	}
+
+	tx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] begin the carry of conflict names", err)
+	}
+
+	defer rollbackScanTx(tx)
+
+	keepFrom := int32(leaf * s.widths.SpendJournal) //nolint:gosec // a height fits int32
+
+	if _, err := tx.Exec(ctx, fmt.Sprintf(carryLoserNotesSQL, partition), keepFrom, FlagConflicting); err != nil {
+		return errors.NewStorageError("[utxoset] carry the conflict names of %s", partition, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return errors.NewStorageError("[utxoset] commit the carry of conflict names", err)
+	}
+
+	return nil
+}
+
+// carryLoserNotesSQL reads one retiring conflict partition (%s) whole and copies at height $1 the
+// names whose parent has an identity row flagged $2 and whose child the store holds. Each probe is
+// fenced, one primary-key descent per name.
+const carryLoserNotesSQL = `
+INSERT INTO conflict_children (noted_height, parent_txid, child_txid)
+SELECT $1::int, c.parent_txid, c.child_txid
+  FROM %s AS c
+ CROSS JOIN LATERAL (
+       SELECT 1 FROM tx_ident p
+        WHERE p.leaf = (get_byte(c.parent_txid, 0) & 7)::smallint AND p.txid = c.parent_txid
+          AND (p.flags & $2::smallint) <> 0
+        LIMIT 1 OFFSET 0) AS loser
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM tx_ident i
+        WHERE i.leaf = (get_byte(c.child_txid, 0) & 7)::smallint AND i.txid = c.child_txid
+        LIMIT 1 OFFSET 0) a ON TRUE
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM tx_mined m WHERE m.txid = c.child_txid LIMIT 1 OFFSET 0) b ON TRUE
+  LEFT JOIN LATERAL (
+       SELECT 1 AS hit FROM preserved_parent pp WHERE pp.txid = c.child_txid LIMIT 1 OFFSET 0) d ON TRUE
+ WHERE a.hit IS NOT NULL OR b.hit IS NOT NULL OR d.hit IS NOT NULL
+ON CONFLICT DO NOTHING`

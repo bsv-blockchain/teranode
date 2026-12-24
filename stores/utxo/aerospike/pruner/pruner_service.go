@@ -76,6 +76,7 @@ var (
 	prometheusUtxoRecordErrors                prometheus.Counter
 	prometheusUtxoBatchQueryError             prometheus.Counter
 	prometheusUtxoRecordsDeleted              prometheus.Counter
+	prometheusUtxoLosers                      *prometheus.CounterVec
 	prometheusUtxoRecordsDeletedSkipped       prometheus.Counter
 	prometheusUtxoExternalFilesDeleted        prometheus.Counter
 	prometheusUtxoExternalFilesDeletedSkipped prometheus.Counter
@@ -114,6 +115,11 @@ type Options struct {
 	// deleted. In defensive mode the pruner calls it for every conflicting record it reaps and
 	// keeps a record whose references could not be cleared.
 	ClearParentRefs func(ctx context.Context, txHash *chainhash.Hash) error
+
+	// RemoveLoser removes the conflict loser txHash, whose position lanePosition the lane rule lets go,
+	// for a pass pruning at height, at utxostore_laneMigration lanes, where no delete batch takes a
+	// loser by key (removeLosers). nil keeps every loser there.
+	RemoveLoser func(ctx context.Context, txHash *chainhash.Hash, lanePosition uint64, height uint32) (LoserResult, error)
 
 	// MoveOwedSlots moves each slot to its spender's own lane position and removes it from the slot
 	// moves the spender's record owes. The lane rule's slot check calls it for a parent it keeps for
@@ -155,6 +161,8 @@ type Service struct {
 	verifyChildren                 bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
 	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
+	removeLoser                    func(ctx context.Context, txHash *chainhash.Hash, lanePosition uint64, height uint32) (LoserResult, error)
+	maxLoserRounds                 int // 0 means maxLoserRounds; see SetMaxLoserRounds
 	defensiveBatchReadSize         int
 	chunkSize                      int
 	chunkGroupLimit                int
@@ -255,6 +263,10 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 			Name: "utxo_pruner_batch_query_errors_total",
 			Help: "Total number of Aerospike batch query errors during child verification",
 		})
+		prometheusUtxoLosers = promauto.NewCounterVec(prometheus.CounterOpts{
+			Name: "utxo_pruner_losers_total",
+			Help: "Conflict losers the pruner handled at utxostore_laneMigration lanes, by outcome (removed; mined, a block took its position, pushed back; unjudged, the lane rule cannot say yet or the record changed under the pass; has_child, a listed child has a record or the list may not name every child; held_output, an output is spent, pushed back when a spender is not a loser; no_body, pushed back; no_slot, a spend of its txid has an empty slot it does not owe, pushed back; failed)",
+		}, []string{"outcome"})
 		prometheusUtxoRecordsDeleted = promauto.NewCounter(prometheus.CounterOpts{
 			Name: "utxo_pruner_records_deleted_total",
 			Help: "Total number of UTXO records deleted during pruning (updated incrementally)",
@@ -325,6 +337,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		verifyChildren:                 verifyChildren,
 		clearParentRefs:                opts.ClearParentRefs,
 		moveOwedSlots:                  opts.MoveOwedSlots,
+		removeLoser:                    opts.RemoveLoser,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
 		chunkSize:                      settings.Pruner.UTXOChunkSize,
 		chunkGroupLimit:                settings.Pruner.UTXOChunkGroupLimit,
@@ -917,7 +930,14 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	chunk, _, clears := s.dropUnminedRecords(chunk, s.laneGate)
 	s.clearUnminedDAH(ctx, clears)
 
-	if len(chunk) == 0 {
+	// At lanes a conflict loser goes only through removeLosers, children first, never by key.
+	var losers []conflictLoser
+
+	if s.unminedSinceStale && lanes != nil {
+		chunk, losers = lanes.takeLosers(chunk)
+	}
+
+	if len(chunk) == 0 && len(losers) == 0 {
 		if s.laneGate {
 			lanes.gate(ctx, nil)
 			lanes.finish()
@@ -1157,6 +1177,12 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		lanes.abandon()
 
 		return 0, 0, err
+	}
+
+	if len(losers) > 0 {
+		removed, kept := lanes.removeLosers(ctx, losers)
+		processedCount += removed
+		skippedCount += kept
 	}
 
 	if s.laneGate {
