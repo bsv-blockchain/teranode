@@ -134,7 +134,13 @@ func openQuickLaneUtxosetWith(t *testing.T, tSettings *settings.Settings, prepar
 	defer func() { tSettings.GlobalBlockHeightRetention = retention }()
 
 	if prepare {
+		// At lanes the store refuses to open before the schema is prepared, so this one is off.
+		step := tSettings.UtxoStore.LaneMigration
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff
+
 		first, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+		tSettings.UtxoStore.LaneMigration = step
+
 		require.NoError(t, err)
 		require.NoError(t, first.PrepareLaneSchema(context.Background()))
 		require.NoError(t, first.Close(context.Background()))
@@ -184,8 +190,15 @@ func openQuickLaneAerospike(t *testing.T, tSettings *settings.Settings, native b
 func newQuickLaneHarness(t *testing.T, kind quickLaneStore) (*BlockValidation, utxo.Store, *quickLaneSource) {
 	t.Helper()
 
+	return newQuickLaneHarnessAt(t, kind, settings.LaneMigrationShadow)
+}
+
+// newQuickLaneHarnessAt is newQuickLaneHarness at the given lane migration step.
+func newQuickLaneHarnessAt(t *testing.T, kind quickLaneStore, step settings.LaneMigration) (*BlockValidation, utxo.Store, *quickLaneSource) {
+	t.Helper()
+
 	tSettings := quickTestSettings(t, true)
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.LaneMigration = step
 
 	store := kind.open(t, tSettings)
 
@@ -1512,4 +1525,147 @@ func quickRows(t testing.TB, bv *BlockValidation, ctx context.Context, block *mo
 	require.NoError(t, err)
 
 	return built.Rows
+}
+
+// markHookStore runs before ahead of the first mark, and records what it was asked to mark.
+type markHookStore struct {
+	utxo.Store
+	before func()
+	marked []chainhash.Hash
+}
+
+func (s *markHookStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *markHookStore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	if before := s.before; before != nil {
+		s.before = nil
+
+		before()
+	}
+
+	s.marked = append(s.marked, hashes...)
+
+	return s.Store.MarkBlockSeen(ctx, hashes)
+}
+
+// At lanes a block is applied without the mined stamp. A transaction it found already stored stays,
+// with its input spent, whichever side of the mark block assembly's refusal lands, and a replayed
+// block applies again.
+func TestQuickValidationAtLanesKeepsWhatABlockHolds(t *testing.T) {
+	stores := quickLaneStores()[:3]
+	// At lanes utxoset opens only on a database with the lane columns.
+	stores[0].open = openQuickLaneUtxosetPrepared
+
+	for _, kind := range stores {
+		for _, skipLock := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s skip lock %t", kind.name, skipLock), func(t *testing.T) {
+				bv, store, _ := newQuickLaneHarnessAt(t, kind, settings.LaneMigrationLanes)
+				bv.settings.BlockValidation.QuickValidateSkipUtxoLock = skipLock
+
+				hook := &markHookStore{Store: store}
+				bv.utxoStore = hook
+
+				apply := func(t *testing.T, block *model.Block, layout [][]*bt.Tx) error {
+					t.Helper()
+
+					ctx := bv.withQuickLanePositions(context.Background())
+
+					return bv.createAndSpendUTXOsForBatch(ctx, block, quickLaneBatch(t, bv, block, layout, 0, len(layout), kind.outpointOnly))
+				}
+
+				// fixture is a block whose transaction shed spends output 1 of root and has no child
+				// in it, and a second spender of that output.
+				fixture := func(t *testing.T, seed string) (layout [][]*bt.Tx, txs []*bt.Tx, block *model.Block, shed, other *bt.Tx) {
+					t.Helper()
+
+					root, key := seedRoot(t, store, 4, seed+kind.name)
+					layout, txs, block = quickLaneBlock(t, key, root)
+
+					return layout, txs, block, txs[2], spendOf(t, key, root, 1, 60_000)
+				}
+
+				// storedByValidator stores tx as the validator does before block assembly takes it.
+				storedByValidator := func(t *testing.T, tx *bt.Tx) []*utxo.Spend {
+					t.Helper()
+
+					_, spends, err := store.SpendAndCreate(context.Background(), tx, 101, utxo.WithLocked(true))
+					require.NoError(t, err)
+
+					return spends
+				}
+
+				requireRefused := func(t *testing.T, err error) {
+					t.Helper()
+
+					unwind, ok := utxo.AsUnwindError(err)
+					require.True(t, ok, "the delete of a transaction a block holds is refused, got %v", err)
+					require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", err)
+				}
+
+				requireHeld := func(t *testing.T, tx, other *bt.Tx) {
+					t.Helper()
+
+					_, err := store.Get(context.Background(), tx.TxIDChainHash())
+					require.NoError(t, err, "the transaction the block holds is stored")
+
+					_, _, err = store.SpendAndCreate(context.Background(), other, 101)
+					require.ErrorIs(t, err, errors.ErrSpent, "its input stays spent")
+				}
+
+				t.Run("refused after the block", func(t *testing.T) {
+					layout, _, block, shed, other := fixture(t, "LANES_HELD_AFTER_")
+					spends := storedByValidator(t, shed)
+
+					require.NoError(t, apply(t, block, layout))
+
+					requireRefused(t, store.DeleteCompleteAndUnspend(context.Background(), shed.TxIDChainHash(), spends, true))
+					requireHeld(t, shed, other)
+				})
+
+				t.Run("refused between the list and the mark", func(t *testing.T) {
+					layout, _, block, shed, other := fixture(t, "LANES_HELD_BETWEEN_")
+					spends := storedByValidator(t, shed)
+
+					var (
+						fired     bool
+						deleteErr error
+					)
+
+					hook.before = func() {
+						fired = true
+						deleteErr = store.DeleteCompleteAndUnspend(context.Background(), shed.TxIDChainHash(), spends, true)
+					}
+
+					err := apply(t, block, layout)
+					require.True(t, fired, "the apply marks what it found stored")
+
+					// utxoset's netted list records the block of a transaction it found stored unmined,
+					// which refuses the delete before the mark. On Aerospike only the mark does.
+					if kind.name == "utxoset" {
+						requireRefused(t, deleteErr)
+						require.NoError(t, err)
+					} else {
+						require.NoError(t, deleteErr, "nothing refuses the delete before the mark")
+						require.ErrorIs(t, err, errors.ErrServiceError, "the block is retried")
+						require.NoError(t, apply(t, block, layout), "the retry stores the transaction again")
+					}
+
+					requireHeld(t, shed, other)
+				})
+
+				t.Run("replayed", func(t *testing.T) {
+					layout, txs, block, shed, other := fixture(t, "LANES_REPLAYED_")
+
+					require.NoError(t, apply(t, block, layout))
+
+					hook.marked = nil
+
+					require.NoError(t, apply(t, block, layout), "a replayed block applies again")
+					require.ElementsMatch(t, txidsOf(txs), hook.marked, "the replay marks every transaction of the block")
+
+					requireHeld(t, shed, other)
+				})
+			})
+		}
+	}
 }
