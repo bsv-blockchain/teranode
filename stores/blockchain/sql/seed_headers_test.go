@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/stretchr/testify/require"
 )
@@ -278,9 +279,12 @@ func TestStoreSeedHeadersRefusesWhatItCannotStore(t *testing.T) {
 	tests := []struct {
 		name string
 		// run builds the run to store from the chain, with chain[:3] stored by StoreBlock first.
-		run     func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block
-		opts    []options.StoreBlockOption
-		wantErr string
+		run  func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block
+		opts []options.StoreBlockOption
+		// wantErr is a substring of the error; wantErrIs, when set, is the type it must have and wantErrNames the block it must name.
+		wantErr      string
+		wantErrIs    error
+		wantErrNames func(chain []*model.Block) *model.Block
 	}{
 		{
 			name: "a gap in the run",
@@ -299,6 +303,20 @@ func TestStoreSeedHeadersRefusesWhatItCannotStore(t *testing.T) {
 			run: func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block {
 				return []*model.Block{seedHeaderBlock(t, 3, 3, chain[1].Hash(), 1_500_000_000)}
 			},
+		},
+		{
+			name: "a block in the run that is stored already, off its chain",
+			run: func(t *testing.T, ctx context.Context, s *SQL, chain []*model.Block) []*model.Block {
+				// A row of the hash of chain[5] under no chain: the run cannot reach it by walking its parents.
+				_, err := s.db.ExecContext(ctx, `INSERT INTO blocks (parent_id, version, hash, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id)
+					SELECT parent_id, version, $1, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id FROM blocks WHERE id = 0`, chain[5].Hash()[:])
+				require.NoError(t, err)
+
+				return chain[3:8]
+			},
+			wantErr:      "block already exists in the database",
+			wantErrIs:    errors.ErrBlockExists,
+			wantErrNames: func(chain []*model.Block) *model.Block { return chain[5] },
 		},
 		{
 			name: "a hash with a reservation in memory and in the table",
@@ -380,6 +398,14 @@ func TestStoreSeedHeadersRefusesWhatItCannotStore(t *testing.T) {
 				require.ErrorContains(t, err, test.wantErr)
 			} else {
 				require.NoError(t, err)
+			}
+
+			if test.wantErrIs != nil {
+				require.ErrorIs(t, err, test.wantErrIs)
+			}
+
+			if test.wantErrNames != nil {
+				require.ErrorContains(t, err, test.wantErrNames(chain).Hash().String(), "the error names the block")
 			}
 
 			require.False(t, stored)
@@ -483,30 +509,6 @@ func TestStoreSeedHeadersWaitsForTheSlowPathMutex(t *testing.T) {
 		require.Equal(t, 6, blockRowCount(t, s))
 		require.True(t, s.slowPathMu.TryLock(), "the call left slowPathMu free")
 		s.slowPathMu.Unlock()
-	})
-}
-
-// A run holding a block that is stored already, though not at its start, is answered with the error
-// StoreBlock gives for it, ErrBlockExists, which the seeder falls back to StoreBlock on, and writes
-// nothing.
-func TestStoreSeedHeadersAnswersAStoredBlockInTheRunWithBlockExists(t *testing.T) {
-	runSeedHeaderTests(t, "stored block in the run", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
-		s := newStore()
-		chain := seedHeaderChain(t, ctx, s, 10, 0, 0)
-		storeBlocksOneByOne(t, ctx, s, chain[:3])
-
-		// A row of the hash of chain[5] under no chain: the run cannot reach it by walking its parents.
-		_, err := s.db.ExecContext(ctx, `INSERT INTO blocks (parent_id, version, hash, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id)
-			SELECT parent_id, version, $1, previous_hash, merkle_root, block_time, n_bits, nonce, height, chain_work, tx_count, size_in_bytes, subtree_count, subtrees, coinbase_tx, peer_id FROM blocks WHERE id = 0`, chain[5].Hash()[:])
-		require.NoError(t, err)
-
-		before := dumpSeedBlocks(t, ctx, s)
-
-		stored, err := s.StoreSeedHeaders(ctx, chain[3:8], "headers", seedHeaderOptions()...)
-		require.ErrorIs(t, err, errors.ErrBlockExists)
-		require.ErrorContains(t, err, chain[5].Hash().String(), "the error names the block that exists")
-		require.False(t, stored)
-		require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "nothing is written")
 	})
 }
 
@@ -636,11 +638,10 @@ func TestStoreSeedHeadersFromABlockWithNoParentRow(t *testing.T) {
 	})
 }
 
-// A commit that fails (a constraint checked at commit, on PostgreSQL) with a duplicate-key error leaves
-// nothing stored, an empty median cache, and an error that names the run's first block, no block of
-// the run being the one that failed.
-func TestStoreSeedHeadersCommitFailure(t *testing.T) {
-	runSeedHeaderTests(t, "commit failure", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
+// On PostgreSQL a commit that fails with a duplicate-key error leaves nothing stored, an empty median
+// cache and an error naming the run's first block; a deadlock at the first insert is retried and the run stored.
+func TestStoreSeedHeadersTransactionFailures(t *testing.T) {
+	runSeedHeaderTests(t, "transaction failures", func(t *testing.T, ctx context.Context, newStore func() *SQL) {
 		s := newStore()
 		if s.engine != util.Postgres {
 			t.Skip("SQLite has no constraint that is checked at commit")
@@ -664,5 +665,22 @@ func TestStoreSeedHeadersCommitFailure(t *testing.T) {
 		_, err = s.db.ExecContext(ctx, `DROP TRIGGER injected_commit_failure ON blocks`)
 		require.NoError(t, err)
 		require.Equal(t, before, dumpSeedBlocks(t, ctx, s), "nothing is written")
+
+		// The first insert statement raises a deadlock; the sequence is not rolled back, so it counts the retry.
+		for _, q := range []string{
+			`CREATE SEQUENCE block_conflicts`,
+			`CREATE FUNCTION conflict_once() RETURNS trigger AS 'BEGIN IF nextval(''block_conflicts'') = 1 THEN RAISE EXCEPTION ''injected conflict'' USING ERRCODE = ''deadlock_detected''; END IF; RETURN NULL; END' LANGUAGE plpgsql`,
+			`CREATE TRIGGER conflict_once BEFORE INSERT ON blocks FOR EACH STATEMENT EXECUTE FUNCTION conflict_once()`,
+		} {
+			_, err = s.db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+
+		// Retries are off on PostgreSQL unless postgres_retryEnabled is set.
+		s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
+
+		storeSeedRun(t, ctx, s, chain[:5], 5)
+		require.Equal(t, 6, blockRowCount(t, s), "the run is stored")
+		require.Greater(t, countRows(t, s, `SELECT last_value FROM block_conflicts`), 1, "the insert ran again after the conflict")
 	})
 }
