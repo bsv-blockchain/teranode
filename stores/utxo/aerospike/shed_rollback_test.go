@@ -1744,14 +1744,22 @@ func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
 			_, loser, _ := f.dueLoser(max(tc.outputs, 1))
 			drop(t, loser)
 
-			var attempted atomic.Bool
+			var (
+				attempted atomic.Bool
+				claimed   as.BinMap
+			)
 
 			f.store.SetShedWriteFn(func(step string, write func() as.Error) as.Error {
 				if step == "claim" && attempted.CompareAndSwap(false, true) && tc.value != nil {
 					put(t, loser, tc.bin, tc.value())
 				}
 
-				return write()
+				err := write()
+				if step == "claim" && err == nil {
+					claimed = f.record(loser, 0)
+				}
+
+				return err
 			})
 			t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
 
@@ -1773,7 +1781,9 @@ func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
 			require.True(t, attempted.Load(), "the pass claims the loser")
 
 			if tc.removed {
+				require.Equal(t, loserPruneHeight, claimed[fields.LoserSince.String()], "the claim keeps its own height")
 				f.requireRemoved(loser, "the loser the claim takes")
+
 				return
 			}
 

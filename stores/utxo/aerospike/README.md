@@ -927,9 +927,9 @@ its `conflictingChildren` names, then claims the loser with one write filtered o
 Before the claim, the loser is kept when a parent records a spend under its txid with an empty lane
 position slot and the loser does not owe that slot move, since nothing then says which record of that
 txid made the spend. The claim sets `creating`, `rollingBack`, and `loserSince` and `unminedSince`
-to the height of the claim. The loser's own spends are told by their slot or by the owed list, and a
-spend recorded at or after `loserSince` was made while the claim was open, by a block that brought the
-transaction back. The finisher then,
+to the height of the claim. The loser's own spends are told by their slot or by the owed list. A spend
+under its txid recorded at or after `loserSince` counts as the record's in any slot, which covers one
+made by a block that brings the transaction back during the claim. The finisher then,
 in order: frees the outputs the loser spent, takes its name off each parent's
 `conflictingChildren`, records the reversal, deletes its page records, removes its external files and
 rewrites the master as a hold. The creating sweep, or a block that stores the transaction, finishes a
@@ -939,8 +939,9 @@ A parent that the name removal leaves conflicting, due, unspent and without chil
 same pass, so a chain of losers goes children first, up to 64 rounds. A loser with a child that has a
 record, or with a spent output, stays. So does one marked `childrenFull`, since a child's name could be
 refused and the child then not be listed. A name write sets that bin on a parent whose record has
-reached 512 KiB, and a parent that refuses a name for its size gets it by a write of its own. When
-the record has no room left even for that bin, the write takes the last name off the list. `SetConflicting` and
+reached 512 KiB. When a parent refuses the name of a child being created for its size, a second write
+sets the bin, and takes the last name off the list if the bin does not fit either. `SetConflicting`
+returns such a refusal as an error. `SetConflicting` and
 `MarkBlockSeen` move a loser's delete height ahead, and `SetConflicting` refuses a record claimed for
 removal with a retryable error.
 

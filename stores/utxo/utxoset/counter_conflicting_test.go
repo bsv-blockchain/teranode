@@ -13,8 +13,8 @@ import (
 // This store bounds serialized transaction bytes by a retention horizon and drops them by
 // partition, so a metadata read returns a record whose transaction is nil for anything older.
 // That is the ordinary steady state rather than an error, and a transaction that lost a
-// double-spend race is kept until it is due and has no child with a record, while its bytes age
-// out, so the combination is not exotic.
+// double-spend race is kept for good below lanes while its bytes age out, so the combination is
+// not exotic.
 //
 // The shared walk that finds who else spent a transaction's inputs read those inputs off the
 // transaction body. With the body gone that is a nil pointer dereference, in a worker with
@@ -73,8 +73,7 @@ func TestCounterConflictingSurvivesABodyThatHasAgedOut(t *testing.T) {
 // TestReverseConflictReachesATransactionWhoseBytesHaveGone.
 //
 // This store throws transaction bytes away after a couple of days, but keeps a transaction that
-// lost a double-spend until it is due and has no child with a record, because it may still need
-// promoting. So the two conditions meet routinely rather than rarely.
+// lost a double-spend for good below lanes, because it may still need promoting. So the two conditions meet routinely rather than rarely.
 //
 // Undoing a conflict used to skip such a transaction outright, and silently: it read the
 // transaction to find out what it spends, found nothing, and moved on. The demotion did not
