@@ -132,9 +132,12 @@ type Data struct {
 	// Nil means the read found no copy, not that none exists anywhere. A record
 	// has none when it was created before lanes, or on utxoset as mined at or
 	// below the checkpoint. A read also answers nil for a stored value the SQL or
-	// utxoset store cannot decode (on Aerospike that is the read's error), on a
-	// database without the column, and on utxoset when a coin row or an undo copy
-	// answers, which carry none.
+	// utxoset store cannot decode, on a database without the column, and on
+	// utxoset when a coin row or an undo copy answers, which carry none. On
+	// Aerospike a malformed list is the error of a read that fills this field. The
+	// restart window (utxo.LaneWindowRecord) does not fill it: there a malformed
+	// list reads as none, and the reload refuses a record it keeps whose list does
+	// not match its parent count.
 	ParentLanePositions []uint64 `json:"parentLanePositions,omitempty"`
 
 	// Frozen is a flag indicating if the transaction is frozen
