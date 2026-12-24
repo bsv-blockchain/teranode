@@ -23,15 +23,14 @@ func (s *validateInputsServer) CheckBlockAssemblyValidateInputs(context.Context,
 	return &blockassembly_api.EmptyMessage{}, s.err
 }
 
-// The command succeeds when block assembly answers OK and fails when it reports an error.
+// The command succeeds when block assembly answers OK, and a refusal keeps block assembly's reason.
 func TestCheckBlockAssembly(t *testing.T) {
 	tests := []struct {
 		name      string
 		serverErr error
-		want      error
 	}{
 		{name: "OK"},
-		{name: "processing error", serverErr: errors.WrapGRPC(errors.NewProcessingError("bad inputs")), want: errors.ErrProcessing},
+		{name: "still loading", serverErr: errors.WrapGRPC(errors.NewServiceNotReadyError("loading"))},
 	}
 
 	for _, tc := range tests {
@@ -50,12 +49,13 @@ func TestCheckBlockAssembly(t *testing.T) {
 			tSettings.BlockAssembly.GRPCAddress = lis.Addr().String()
 
 			err = CheckBlockAssembly(ulogger.TestLogger{}, tSettings)
-			if tc.want == nil {
+			if tc.serverErr == nil {
 				require.NoError(t, err)
 				return
 			}
 
-			require.ErrorIs(t, err, tc.want)
+			require.ErrorIs(t, err, errors.ErrProcessing)      // the command's own wrapper
+			require.ErrorIs(t, err, errors.ErrServiceNotReady) // block assembly's reason
 		})
 	}
 }

@@ -134,6 +134,14 @@ func TestJoinCapped(t *testing.T) {
 		err := JoinCapped(2, nil, NewStorageError("a"), nil, NewStorageError("b"), nil)
 		require.NotNil(t, err)
 		require.NotContains(t, err.Error(), "more errors")
+
+		var typedNil *Error
+		only := NewStorageError("real")
+
+		err = JoinCapped(1, typedNil, only)
+		require.Error(t, err)
+		require.Equal(t, only.Error(), err.Error())
+		require.Same(t, only, err)
 	})
 
 	t.Run("non-positive cap keeps one", func(t *testing.T) {

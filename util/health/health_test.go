@@ -545,11 +545,19 @@ func TestCheckAllEscapesStrings(t *testing.T) {
 		check   string
 		message string
 		err     error
+		nested  []interface{} // set when the message is a report, to be nested instead of quoted
 	}{
 		{name: "message", check: "db", message: hostile},
 		{name: "error", check: "db", message: "down", err: errors.NewProcessingError(hostile)},
 		{name: "resource name", check: hostile, message: "connected"},
 		{name: "braces around invalid JSON", check: "db", message: `{not "json}`},
+		{
+			name:    "nested report",
+			check:   hostile,
+			message: `{"service": "auth"}`,
+			err:     errors.NewProcessingError(hostile),
+			nested:  []interface{}{map[string]interface{}{"service": "auth"}},
+		},
 	}
 
 	for _, tc := range tests {
@@ -570,8 +578,15 @@ func TestCheckAllEscapesStrings(t *testing.T) {
 
 			dep := report.Dependencies[0]
 			require.Equal(t, tc.check, dep["resource"])
-			require.Equal(t, tc.message, dep["message"])
 			require.Equal(t, fmt.Sprintf("%v", tc.err), dep["error"])
+
+			if tc.nested == nil {
+				require.Equal(t, tc.message, dep["message"])
+				return
+			}
+
+			require.NotContains(t, dep, "message")
+			require.Equal(t, tc.nested, dep["dependencies"])
 		})
 	}
 }

@@ -1209,6 +1209,17 @@ func ErrorCodeToGRPCCode(code ERR) codes.Code {
 	}
 }
 
+// isNilError reports whether err is nil, or a nil *Error inside a non-nil error interface.
+func isNilError(err error) bool {
+	if err == nil {
+		return true
+	}
+
+	typed, ok := err.(*Error)
+
+	return ok && typed == nil
+}
+
 // Join combines multiple errors into a single error. Nil arguments, a nil *Error included, are
 // ignored in any position. When the first non-nil error is an *Error the others are attached to it
 // and it is returned.
@@ -1224,7 +1235,7 @@ func Join(errs ...error) error {
 	nonNil := make([]error, 0, len(errs))
 
 	for _, err := range errs {
-		if typed, ok := err.(*Error); err == nil || (ok && typed == nil) {
+		if isNilError(err) {
 			continue
 		}
 
@@ -1279,7 +1290,7 @@ func JoinCapped(maxErrs int, errs ...error) error {
 	total := 0
 
 	for _, err := range errs {
-		if err == nil {
+		if isNilError(err) {
 			continue
 		}
 

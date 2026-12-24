@@ -1822,6 +1822,30 @@ func TestJoin(t *testing.T) {
 	})
 }
 
+// A nil error matches only nil, and Is, As and AsData neither report a hit on it nor panic.
+func TestNilErrorMatching(t *testing.T) {
+	tests := []struct {
+		name  string
+		check func(t *testing.T)
+	}{
+		{"Is nil nil", func(t *testing.T) { require.True(t, Is(nil, nil)) }},
+		{"Is nil sentinel", func(t *testing.T) { require.False(t, Is(nil, ErrProcessing)) }},
+		{"As", func(t *testing.T) {
+			var target *Error
+			require.False(t, As(nil, &target))
+			require.Nil(t, target)
+		}},
+		{"AsData", func(t *testing.T) {
+			var target *UtxoSpentErrData
+			require.NotPanics(t, func() { require.False(t, AsData(nil, &target)) })
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, tc.check)
+	}
+}
+
 // TestError_Format tests the formatting of the Error type using fmt.Sprintf.
 func TestError_Format(t *testing.T) {
 	base := &Error{
