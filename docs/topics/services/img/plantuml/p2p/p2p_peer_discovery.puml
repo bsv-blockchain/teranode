@@ -32,7 +32,7 @@ entity "Topic" as Topic
 Node -> P2PClient: Start(ctx, topicNames...)
 activate P2PClient
 
-P2PClient -> DHT: initDHT(ctx) or initPrivateDHT(ctx)
+P2PClient -> DHT: initDHT(ctx)
 activate DHT
 DHT --> P2PClient: DHT Instance
 deactivate DHT

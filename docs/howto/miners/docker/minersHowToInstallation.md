@@ -145,21 +145,24 @@ reverse-proxy configuration remain the operator's responsibility.
 ## P2P DHT Mode
 
 The `p2p_dht_mode` setting in `.env` controls how the node uses the libp2p DHT
-for peer discovery:
+for peer discovery. The DHT is the message bus library's own, not the public
+IPFS one:
 
-- `off` (default) — connect only to bootstrap and topic peers. No DHT scanning.
-- `client` — query the DHT but do not advertise. Opens 100+ peer connections.
-- `server` — full DHT participation: advertises records, routes queries.
+- `off` (default): connect only to bootstrap and topic peers. No DHT lookups.
+- `client`: advertise its topics and query the DHT, but store no records and
+  answer no queries for other peers.
+- `server`: full DHT participation. Also stores records and answers queries for
+  other peers.
 
 Most operators should keep `off`. `server` is only appropriate for nodes
 operating as bootstrap or relay points with a publicly reachable
 `p2p_advertise_addresses`.
 
-> **Warning**: `server` mode probes 100+ peers to build its routing table. Some
-> hosting providers (Hetzner, OVH, and other abuse-sensitive networks) may flag
-> this traffic as port scanning and issue abuse reports or suspend the server.
-> Stay on `off` or `client` on those providers unless you have cleared the
-> behaviour with them in advance.
+> **Warning**: `server` and `client` modes connect to peers found through the
+> DHT. Some hosting providers (Hetzner, OVH, and other abuse-sensitive networks)
+> may flag this traffic as port scanning and issue abuse reports or suspend the
+> server. Stay on `off` on those providers unless you have cleared the behaviour
+> with them in advance.
 
 ## Pruning and Archival
 
