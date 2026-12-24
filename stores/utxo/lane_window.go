@@ -14,9 +14,10 @@ import (
 // dry run reads it beside today's reload and only counts. Each store reads it by what it can bound a
 // read with.
 type LaneWindow struct {
-	// From is the window's start: the cap time, when the blockchain database first stored a block at
-	// or above the cap height (lane.Cap.Time), or the cap grants' earliest hand-out when every one is
-	// later and no lane is unknown. Aerospike reads every record last updated at or after From.
+	// From is the window's start: the cap grants' earliest hand-out (lane.CapGrant.HandedAt), before
+	// or after the cap time, or the cap time (lane.Cap.Time), when the blockchain database first
+	// stored a block at or above the cap height, when a lane is unknown or no grant has a hand-out
+	// time. It is no later than the cap time when a lane is capped whole. Aerospike reads every record last updated at or after From.
 	From time.Time
 
 	// FromHeight is the window's start as a height: utxoset reads every tx_body row created at or
@@ -37,6 +38,12 @@ type LaneWindow struct {
 	// a Skip record carrying its hash, as utxo.MissingExternalSkipper's scan does, instead of failing
 	// the read. Only Aerospike has external records.
 	SkipMissingExternal bool
+
+	// Only, when not empty, makes the store read just these transactions' records, by hash, instead
+	// of the window. Each is built and returned as a window record is (Wants, SkipMissingExternal and
+	// the parents included); a hash with no record comes back as a Missing record carrying its hash.
+	// From and FromHeight are not read then.
+	Only []chainhash.Hash
 }
 
 // LaneWindowRecord is one record a window read returned, with what the restart judges it by and,

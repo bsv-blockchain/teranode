@@ -1921,7 +1921,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		itemsByParent[parentTxID] = append(itemsByParent[parentTxID], item)
 	}
 
-	binNames := fields.FieldNamesToStrings(outpointReadBins(laneShadow, wantCreatedAt))
+	binNames := fields.FieldNamesToStrings(outpointReadBins(laneShadow, laneShadow && !s.stopsMinedWrites(), wantCreatedAt))
 
 	// Create a batch of records to read from the txHashes
 	for txHash := range itemsByParent {
@@ -2034,6 +2034,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		}
 
 		// Only outpointLaneBins asks for the flag, so it is read with lane positions on and no other time.
+		// unminedSince is asked for below lanes only (outpointReadBins), so at lanes no parent is unmined here.
 		if coinbase, _ := bins[fields.IsCoinbase.String()].(bool); coinbase {
 			if txCoinbases == nil {
 				txCoinbases = make(map[chainhash.Hash]bool)
@@ -2815,11 +2816,16 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 	}
 }
 
-// outpointReadBins is the bin list for one outpoint batch.
-func outpointReadBins(laneShadow, wantCreatedAt bool) []fields.FieldName {
+// outpointReadBins is the bin list for one outpoint batch. unminedMarker asks for unminedSince,
+// which answers utxo.ParentOutput.Unmined below lanes with lane positions on.
+func outpointReadBins(laneShadow, unminedMarker, wantCreatedAt bool) []fields.FieldName {
 	bins := outpointBins
 	if laneShadow {
 		bins = outpointLaneBins
+	}
+
+	if unminedMarker {
+		bins = append(slices.Clone(bins), fields.UnminedSince)
 	}
 
 	if wantCreatedAt {
@@ -2833,12 +2839,12 @@ func outpointReadBins(laneShadow, wantCreatedAt bool) []fields.FieldName {
 // uses. BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
 // keyed to their creation height, and so parent-output items can report it. With lane positions on
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
-// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase), and its unmined marker
-// (utxo.ParentOutput.Unmined). CreatedAt is added by outpointReadBins when a parent-output item is
+// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase). Below lanes its
+// unmined marker (utxo.ParentOutput.Unmined) is added by outpointReadBins; CreatedAt is added by outpointReadBins when a parent-output item is
 // in the batch, for the validator to stamp the child after it (utxo.ParentOutput.CreatedAt).
 var (
 	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

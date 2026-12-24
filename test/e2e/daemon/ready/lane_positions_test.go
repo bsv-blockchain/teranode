@@ -304,7 +304,7 @@ func laneReaderAnswersEverywhere(t *testing.T) float64 {
 }
 
 // TestNoOldPathAtLanes runs a node on Aerospike at utxostore_laneMigration lanes. A transaction
-// mined since the switch gets no block IDs and keeps its unminedSince, and no reader compares a lane
+// created since the switch gets no block IDs and no unminedSince, and no reader compares a lane
 // answer with the old one, while the chain still accepts the block and a spender of the mined parent.
 func TestNoOldPathAtLanes(t *testing.T) {
 	shadowSettings := lanePositionSettings(nil)
@@ -395,9 +395,9 @@ func TestNoOldPathAtLanes(t *testing.T) {
 
 		positions[name] = md.LanePosition
 
-		// The mined write has stopped: the record lists no block and is still marked unmined.
+		// Only a record still being created carries unminedSince, and no mined write lists a block.
 		require.Empty(t, md.BlockIDs, "%s lists no block at lanes", name)
-		require.NotZero(t, md.UnminedSince, "%s keeps its unminedSince at lanes", name)
+		require.Zero(t, md.UnminedSince, "%s carries no unminedSince at lanes", name)
 	}
 
 	require.Eventually(t, func() bool {

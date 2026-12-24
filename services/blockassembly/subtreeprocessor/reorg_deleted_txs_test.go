@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -880,6 +881,63 @@ func TestApplyCoinbaseUtxosRetryRequeuesATxRecreatedByAFailedAttempt(t *testing.
 	exists, err := stp.subtreeStore.Exists(ctx, blockHash[:], fileformat.FileTypeReorgDeletedTxs)
 	require.NoError(t, err)
 	require.False(t, exists, "the saved file is deleted by the retry")
+}
+
+// At lanes a saved transaction that exists again is left alone only when its block IDs are on the
+// current chain; no lane index is read, since a reset's chain may not be the one the index judges.
+func TestReorgDeletedTxsAtLanesRequeueExistingRecords(t *testing.T) {
+	ctx := context.Background()
+	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+	require.NoError(t, stp.processCoinbaseUtxos(ctx, block))
+
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	spendHeight := block.Height + uint32(stp.settings.ChainCfgParams.CoinbaseMaturity) //nolint:gosec // small chain constant
+	first := spendingTx(t, block.CoinbaseTx, 0, block.CoinbaseTx.Outputs[0].Satoshis/2)
+	second := spendingTx(t, first, 0, first.Outputs[0].Satoshis/2)
+	hashes := []chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash()}
+
+	for i, tx := range []*bt.Tx{first, second} {
+		_, _, err := stp.utxoStore.SpendAndCreate(ctx, tx, spendHeight, utxostore.WithLanePosition(lane.Pack(1, uint64(100+i))))
+		require.NoError(t, err)
+	}
+
+	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	lanereader.Start(context.Background(), nil, &settings.Settings{}, nil)
+
+	_, err := stp.keepReorgDeletedTxs(ctx, block, hashes)
+	require.NoError(t, err)
+
+	requeued, err := stp.restoreReorgDeletedTxs(ctx, block)
+	require.NoError(t, err)
+	require.True(t, containsTx(requeued, first))
+	require.True(t, containsTx(requeued, second))
+
+	// block validation has mined the first on the current chain since it was saved
+	_, err = stp.keepReorgDeletedTxs(ctx, block, hashes)
+	require.NoError(t, err)
+
+	_, err = stp.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{first.TxIDChainHash()}, utxostore.MinedBlockInfo{BlockID: 42, BlockHeight: 1234, OnLongestChain: true})
+	require.NoError(t, err)
+	stp.blockchainClient.(*blockchain.Mock).On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{42}).Return(true, nil)
+
+	// a record on the current chain is still marked (on Aerospike that completes a creating one), and a
+	// failed mark fails the restore
+	realStore := stp.utxoStore
+	stp.utxoStore = &faultyUtxoStore{Store: realStore, markErr: func(onLongestChain bool) error {
+		require.True(t, onLongestChain)
+
+		return errors.NewStorageError("injected mark failure")
+	}}
+
+	_, err = stp.restoreReorgDeletedTxs(ctx, block)
+	require.ErrorContains(t, err, "injected mark failure")
+
+	stp.utxoStore = realStore
+
+	requeued, err = stp.restoreReorgDeletedTxs(ctx, block)
+	require.NoError(t, err)
+	require.False(t, containsTx(requeued, first))
+	require.True(t, containsTx(requeued, second))
 }
 
 func containsTx(txs []*bt.Tx, want *bt.Tx) bool {

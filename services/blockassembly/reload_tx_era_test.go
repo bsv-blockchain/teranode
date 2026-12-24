@@ -46,7 +46,7 @@ func TestReloadValidatedHeights(t *testing.T) {
 		tx("mined in a block off the main chain", 356, 6),
 		tx("moved back, backdated to the tip less the retention", 356),
 		tx("moved back on a short chain, backdated to 1", 1),
-	}, map[uint32]uint32{})
+	}, map[uint32]uint32{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []uint32{490, 0, 150, 150, 0, 0}, heights)
 

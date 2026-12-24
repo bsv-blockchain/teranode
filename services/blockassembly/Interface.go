@@ -118,8 +118,10 @@ type ClientI interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is still unmined. Where the running cap acts block assembly
-	//     holds the transaction if such a parent is over the cap
+	//     strict or no parent is named. At utxostore_laneMigration lanes it also names
+	//     parents already mined. Where the running cap acts block assembly
+	//     holds the transaction if a named parent is over the cap and, at lanes, not found mined on
+	//     block assembly's chain
 	//
 	// Returns:
 	//   - bool: True if storage was successful
@@ -285,8 +287,10 @@ type Store interface {
 	//     only at utxostore_laneMigration shadow
 	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
 	//     the longest chain, in TxInpoints parent order, 0 for the others; nil when lane input is not
-	//     strict or no parent is still unmined. Where the running cap acts block assembly
-	//     holds the transaction if such a parent is over the cap
+	//     strict or no parent is named. At utxostore_laneMigration lanes it also names
+	//     parents already mined. Where the running cap acts block assembly
+	//     holds the transaction if a named parent is over the cap and, at lanes, not found mined on
+	//     block assembly's chain
 	//
 	// Returns:
 	//   - bool: True if storage was successful

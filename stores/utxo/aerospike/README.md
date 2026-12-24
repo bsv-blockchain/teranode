@@ -484,19 +484,26 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   is only cleared (`FinalizeTransaction` with no token): the sweep spends nothing for it, never
   rolls it back and does not announce it. A record that belongs to a block, one that carries block
   IDs or the `markOwed` stamp (see "Longest-chain stamp" below), is only completed: the sweep never
-  rolls it back and never announces it to block assembly. A record whose finalize had begun and
+  rolls it back and, below `lanes`, never announces it to block assembly.
+  At `lanes` a block writes no block ID and no stamp, so the sweep also asks the lane index, the list
+  in memory of which block mined which transaction. A record the index says is mined belongs to a
+  block. No mined write unlocks a record there, so the sweep unlocks the one it completed, and first
+  announces it if the index says that its lane position is not mined. While the index cannot judge
+  that position the record stays locked, for a later pass. A record whose finalize had begun and
   whose transaction lost an input, or is conflicting, is completed as conflicting: the sweep does
   not announce it and does not unlock it (see "Finalizing mark" below). At `off` and `shadow` the query has no cursor, so a
   backlog above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the
   store returns a different page on each pass. At `lanes` the sweep reads by height and keeps a list
   of what it found. Either way a record whose parent is still creating heals in a pass that takes it
   after its parent.
-  The sweep announces a record it rolled forward to block assembly and then unlocks it. A hand-off
+  The sweep announces a record it rolled forward to block assembly and then unlocks it; at `lanes`
+  one that the index says is mined by then is only unlocked. A hand-off
   that fails is kept in a list in memory and tried again on later passes. That list is lost when
   the pruner process stops, and above 10000 entries its oldest is dropped. Such a record is final
   and locked, and the sweep no longer selects it, so block assembly is not told about it: its
-  outputs stay locked until a block mines the transaction or block assembly loads its unmined set
-  again, which unlocks it and takes it in.
+  outputs stay locked until a block assembly reload unlocks it or, below `lanes`, a block mines the
+  transaction. At `lanes` a reload can leave it locked; which records it reads and unlocks there is
+  described in `services/blockassembly/lane_window_load.go`.
 - **setMined** — a pre-flight in `SetMinedMulti` rolls a still-creating record forward
   (re-spend, then finalize) before the mined write. `MarkTransactionsOnLongestChain(true)` runs the
   same pre-flight, because it clears `unminedSince`, which the sweep selects by. The pre-flight
@@ -704,7 +711,9 @@ rollback of such a record would delete a page under the spend of a descendant.
   cannot tell which chain that block is on. Marking it conflicting, with every transaction that
   spends its outputs, would demote a transaction of the current chain. So the roll-forward marks
   nothing, releases its lease, logs an error and returns a retryable error with no verdict in it.
-  The record stays creating. **While its block is on the longest chain this state has no exit:**
+  The record stays creating. At `lanes` the sweep's roll-forward does the same for a record that the
+  lane index says is mined, or whose lane position it cannot judge.
+  **While its block is on the longest chain this state has no exit:**
   the sweep fails on the record on every block, and the setMined of its block fails. Both
   automatic exits, a rollback and a conflicting mark, would change the state of a transaction
   that a block of the longest chain holds. The state ends when the block leaves the longest
@@ -914,6 +923,15 @@ has block IDs, on both the single-record and multi-record paths; a record withou
 keeps it. While such a record is creating, the unmined iterator skips it, and
 `setDeleteAtHeight` sets no `deleteAtHeight` because the record does not count as on the
 longest chain; both are correct for a record that must not be pruned or re-added yet.
+
+At `utxostore_laneMigration=lanes` only a half-written record, one with the `creating` bin,
+is given `unminedSince`. A create of one writes it on the master, and a write that removes
+`creating` from the master removes `unminedSince` in the same operation list, whatever the
+record's block IDs, so the index holds the half-written records. A master without
+`unminedSince` may be mined or unmined there: the lane index answers that from the record's
+lane position. The unmined iterators and `QueryOldUnminedTransactions` return a configuration
+error, and block assembly loads from the lane window. A record written at `lanes` by a build
+older than this rule keeps the `unminedSince` it was given.
 
 ### Duplicate create of a multi-record transaction
 

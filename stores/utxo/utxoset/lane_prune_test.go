@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -923,7 +924,7 @@ func TestLanesRetireIdentityRowsInTheBodyCarry(t *testing.T) {
 		retires bool
 		// notReady is an index with no tip: the pass reads no row for the rule and says so.
 		notReady bool
-		// noColumn is a store whose tx_ident has no lane_position, which carries as before.
+		// noColumn is a store whose tx_ident has no lane_position, which retires nothing.
 		noColumn bool
 		// warns is part of the warning a pass at lanes logs when the lane rule cannot run.
 		warns string
@@ -1633,7 +1634,8 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 		require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", tx), "carried body of transaction %d", i)
 	}
 
-	// The delete restates what was judged: a row at another position, or no longer waiting, stays.
+	// The delete restates what was judged: a row at another position stays, and the marker is not
+	// part of it.
 	laneRetireQuery = retire
 
 	shallow := hashBytes(f.shallow)
@@ -1647,10 +1649,10 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 
 	gone, err = s.retireLeaf(ctx, LeafFor(unmined), [][]byte{unmined}, []int64{lane.ToSigned(retireUnminedPos)})
 	require.NoError(t, err)
-	require.Empty(t, gone, "no longer waiting")
+	require.Len(t, gone, 1, "no longer waiting, and deleted all the same")
 
 	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.shallow))
-	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.unmined))
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", f.unmined))
 
 	// A row another writer holds past the lock timeout stays for this pass and retires on the next.
 	lockWait := laneRetireLockTimeout
@@ -1684,62 +1686,36 @@ func TestLanesRetirementDeleteFailureCarriesTheRows(t *testing.T) {
 
 	laneRetireLockTimeout = 10 * time.Second
 
-	// A write that commits while the delete waits for the row: the delete checks the row again.
-	var since int64
-	require.NoError(t, s.pool.QueryRow(ctx, `SELECT off_chain_since FROM tx_ident WHERE txid = $1`, hashBytes(f.settled)).Scan(&since))
+	// A lock that commits while the delete waits for the row: the delete checks the row again.
+	locker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
 
-	for _, w := range []struct {
-		name  string
-		write func(q interface {
-			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-		})
-		undo func()
-	}{
-		{"locked while the delete waited", func(q interface {
-			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-		}) {
-			setLocked(t, q, true)
-		}, func() { setLocked(t, s.pool, false) }},
-		{"no longer waiting once the delete waited", func(q interface {
-			Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-		}) {
-			_, err := q.Exec(ctx, `UPDATE tx_ident SET off_chain_since = NULL WHERE txid = $1`, hashBytes(f.settled))
-			require.NoError(t, err)
-		}, func() {
-			_, err := s.pool.Exec(ctx, `UPDATE tx_ident SET off_chain_since = $2 WHERE txid = $1`, hashBytes(f.settled), since)
-			require.NoError(t, err)
-		}},
-	} {
-		locker, err := s.pool.Begin(ctx)
-		require.NoError(t, err)
+	t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
+	setLocked(t, locker, true)
 
-		t.Cleanup(func() { _ = locker.Rollback(context.Background()) })
-		w.write(locker)
+	waited := make(chan map[string]struct{}, 1)
 
-		waited := make(chan map[string]struct{}, 1)
+	go func() {
+		g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
+		if err != nil {
+			g = map[string]struct{}{"error: " + err.Error(): {}}
+		}
 
-		go func() {
-			g, err := s.retireLeaf(ctx, LeafFor(hashBytes(f.settled)), [][]byte{hashBytes(f.settled)}, settledPos)
-			if err != nil {
-				g = map[string]struct{}{"error: " + err.Error(): {}}
-			}
+		waited <- g
+	}()
 
-			waited <- g
-		}()
+	require.Eventually(t, func() bool {
+		var n int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
 
-		require.Eventually(t, func() bool {
-			var n int
-			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-				WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM tx_ident%'`).Scan(&n))
+		return n > 0
+	}, 5*time.Second, 10*time.Millisecond, "the delete waits for the writer's row lock")
+	require.NoError(t, locker.Commit(ctx))
+	require.Empty(t, <-waited, "locked while the delete waited")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled))
 
-			return n > 0
-		}, 5*time.Second, 10*time.Millisecond, "%s: the delete waits for the writer's row lock", w.name)
-		require.NoError(t, locker.Commit(ctx))
-		require.Empty(t, <-waited, w.name)
-		require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", f.settled), w.name)
-
-		w.undo()
-	}
+	setLocked(t, s.pool, false)
 
 	laneRetireLockTimeout = 50 * time.Millisecond
 
@@ -1803,6 +1779,24 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 	unmined := spendWith(t, s, ctx, parent, 1, 1_010, utxo.WithLanePosition(retireUnminedPos))
 	shallow := spendWith(t, s, ctx, parent, 2, 1_010, utxo.WithLanePosition(retireShallowPos))
 
+	// The unmined marker does not say what is mined at lanes, so the listings refuse; shadow lists.
+	for _, list := range []func(*Store) (utxo.UnminedTxIterator, error){
+		(*Store).GetUnminedTxIterator,
+		func(st *Store) (utxo.UnminedTxIterator, error) { return st.GetPrunableUnminedTxIterator(1_728) },
+	} {
+		// closed before the assertion: a store does not close while a listing holds its connection
+		refused, rerr := list(s)
+		if rerr == nil {
+			require.NoError(t, refused.Close())
+		}
+
+		require.ErrorIs(t, rerr, errors.ErrConfiguration)
+
+		it, lerr := list(shadow)
+		require.NoError(t, lerr)
+		require.Contains(t, hashesOf(drain(t, it, ctx)), unmined.TxID())
+	}
+
 	_, err = s.SetMinedMulti(ctx, hashes(settled), utxo.MinedBlockInfo{BlockID: 150, BlockHeight: 150, OnLongestChain: true})
 	require.Error(t, err, "lanes stops the mined write")
 	require.Zero(t, rowCount(t, s, ctx, "tx_mined", settled))
@@ -1852,6 +1846,296 @@ func TestUtxosetRunsAtLanes(t *testing.T) {
 
 	_, carried = journalLane(t, s, ctx, parent, 2)
 	require.True(t, carried, "a waiting spender's spend is carried")
+}
+
+// mineAtShadow creates tx at height 140 with a lane position and, unless left waiting, marks it mined
+// in block 915 at height 150 as a shadow run does: containment written, marker clear, coins still at (0,0).
+func mineAtShadow(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx, position uint64, mine bool) {
+	t.Helper()
+
+	_, err := s.Create(ctx, tx, 140, utxo.WithLanePosition(position))
+	require.NoError(t, err)
+
+	if !mine {
+		return
+	}
+
+	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 915, BlockHeight: 150, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Nil(t, markerOf(t, s, ctx, tx))
+}
+
+// A transaction mined at shadow has no marker and, at lanes, no stamp to delete its identity row, so
+// the lane rule retires it once settled. The bodies of both rows it keeps are carried.
+func TestLanesRetireTransactionsMinedAtShadow(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	settled, unsettled, waiting := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 1, 7_000)
+	mineAtShadow(t, s, ctx, settled, retireSettledPos, true)
+	mineAtShadow(t, s, ctx, unsettled, retireShallowPos, true)
+	mineAtShadow(t, s, ctx, waiting, retireUnminedPos, false)
+
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	got, err := s.Get(ctx, settled.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err)
+	require.Equal(t, []uint32{915}, got.BlockIDs)
+
+	// The counter shows which rows this pass carried; the settled row is not one.
+	carried := testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined"))
+
+	_, err = s.dropTxBodyWindowsBelow(ctx, 1_728)
+	require.NoError(t, err)
+
+	require.Equal(t, carried+2, testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined")), "both survivors")
+	require.Zero(t, rowCount(t, s, ctx, "tx_ident", settled), "settled: retired")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", unsettled), "unsettled: kept")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_ident", waiting))
+	require.Zero(t, rowCount(t, s, ctx, "tx_body_carry", settled))
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", unsettled), "a mined survivor's body is carried too")
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_body_carry", waiting))
+
+	// Block 150 is below the lookup floor, so with its identity row gone it answers with no block.
+	got, err = s.Get(ctx, settled.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err, "a retired transaction answers before its partition drops")
+	require.Empty(t, got.BlockIDs)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+	_, err = svc.Prune(ctx, 1_728, "test")
+	require.NoError(t, err)
+	require.False(t, tableExists(t, s, ctx, "tx_mined_w0"))
+
+	got, err = s.Get(ctx, settled.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err, "and after it drops")
+	require.Empty(t, got.BlockIDs)
+
+	child := spendWith(t, s, ctx, settled, 0, 1_728)
+	require.Equal(t, 1, utxoCount(t, s, ctx, settled))
+
+	spends, err := utxo.GetSpends(child)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+	require.Equal(t, 2, utxoCount(t, s, ctx, settled))
+}
+
+// At lanes an identity row keeps its body and its spends' undo copies until the lane rule deletes
+// it, whatever its unmined marker says. Below lanes a clear marker still keeps neither.
+func TestLanesKeepBodyAndUndoCopiesWhileTheIdentityRowStands(t *testing.T) {
+	notReady := func(*testing.T, *Store) { lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100)) }
+	noReader := func(t *testing.T, _ *Store) {
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	}
+	noColumn := func(_ *testing.T, s *Store) { s.laneColumn = false }
+
+	for _, tc := range []struct {
+		name         string
+		position     uint64
+		fault        func(*testing.T, *Store)
+		belowLanes   bool
+		row, kept    bool
+		settlesLater bool
+	}{
+		{name: "only a fork block took it", position: retireForkPos, row: true, kept: true},
+		{name: "no block took it", position: retireUnminedPos, row: true, kept: true},
+		{name: "a shallow main-chain block took it", position: retireShallowPos, row: true, kept: true, settlesLater: true},
+		{name: "it has no position", position: lane.None, row: true, kept: true},
+		{name: "the lane index is not ready", position: retireSettledPos, fault: notReady, row: true, kept: true},
+		{name: "no lane reader runs", position: retireSettledPos, fault: noReader, row: true, kept: true},
+		{name: "tx_ident has no lane_position column", position: retireSettledPos, fault: noColumn, row: true, kept: true},
+		{name: "its block is settled", position: retireSettledPos},
+		{name: "below lanes", position: retireForkPos, belowLanes: true, row: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedLaneCopyStore(t)
+			idx := installRetireLaneIndex(t)
+
+			parent := mkTx(t, 1, 5_000)
+			mineAtShadow(t, s, ctx, parent, retireParentPos, true)
+
+			var opts []utxo.CreateOption
+			if tc.position != lane.None {
+				opts = append(opts, utxo.WithLanePosition(tc.position))
+			}
+
+			child := childOf(t, parent, 0)
+			_, err := s.Create(ctx, child, 140, opts...)
+			require.NoError(t, err)
+			_, err = spendOnly(ctx, s, child, 140)
+			require.NoError(t, err)
+			_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 915, BlockHeight: 150, OnLongestChain: true})
+			require.NoError(t, err)
+			require.Nil(t, markerOf(t, s, ctx, child))
+
+			if !tc.belowLanes {
+				moveToLanes(s)
+			}
+
+			if tc.fault != nil {
+				tc.fault(t, s)
+			}
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+
+			check := func(row, kept bool) {
+				t.Helper()
+
+				want := 0
+				if row {
+					want = 1
+				}
+
+				require.Equal(t, want, rowCount(t, s, ctx, "tx_ident", child), "the identity row")
+
+				got, err := s.Get(ctx, child.TxIDChainHash(), fields.Tx)
+				require.NoError(t, err)
+				require.Equal(t, kept, got.Tx != nil, "the body")
+
+				_, carriedForward := journalLane(t, s, ctx, parent, 0)
+				require.Equal(t, kept, carriedForward, "the spend's undo copy")
+			}
+
+			// The second pass reclaims again, now that the body's partition is gone.
+			for _, height := range []uint32{1_728, 1_776} {
+				require.NoError(t, s.SetBlockHeight(height))
+				_, err = svc.Prune(ctx, height, "test")
+				require.NoError(t, err)
+				require.False(t, tableExists(t, s, ctx, "tx_body_w2"))
+
+				check(tc.row, tc.kept)
+			}
+
+			if !tc.settlesLater {
+				return
+			}
+
+			for h := uint32(451); h <= 600; h++ {
+				laneNum, pos := lane.Unpack(lane.Pack(250, uint64(h)))
+				taken := roaring64.New()
+				taken.Add(pos)
+
+				rows, err := lane.BuildMapRows(laneNum, taken)
+				require.NoError(t, err)
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: retireBlockHash(h), Parent: retireBlockHash(h - 1)}, rows))
+			}
+
+			require.NoError(t, idx.SetTip(retireBlockHash(600)))
+			require.NoError(t, s.SetBlockHeight(2_304))
+			_, err = svc.Prune(ctx, 2_304, "test")
+			require.NoError(t, err)
+
+			check(false, false)
+			require.Zero(t, rowCount(t, s, ctx, "tx_body_carry", child), "the carried copy is reclaimed")
+		})
+	}
+}
+
+// A carry that fails stops the bodies step before any body partition drops, and the undo step still
+// carries the spends of the transaction the carry missed.
+func TestLanesKeepTheUndoCopiesWhenTheCarryFails(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+	installRetireLaneIndex(t)
+
+	parent := mkTx(t, 1, 5_000)
+	mineAtShadow(t, s, ctx, parent, retireParentPos, true)
+
+	child := childOf(t, parent, 0)
+	_, err := s.Create(ctx, child, 140, utxo.WithLanePosition(retireShallowPos))
+	require.NoError(t, err)
+	_, err = spendOnly(ctx, s, child, 140)
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 915, BlockHeight: 150, OnLongestChain: true})
+	require.NoError(t, err)
+	_, err = s.Create(ctx, mkCoinbase(t, 5_000_000_000), 140, utxo.WithSetCoinbase(true))
+	require.NoError(t, err)
+	moveToLanes(s)
+
+	warns := &warnRecorder{}
+	s.logger = warns
+
+	carry := laneCarryQuery
+	t.Cleanup(func() { laneCarryQuery = carry })
+
+	laneCarryQuery = "SELECT broken"
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	// The fault lasts for two passes.
+	for _, height := range []uint32{1_728, 1_776} {
+		require.NoError(t, s.SetBlockHeight(height))
+		_, err = svc.Prune(ctx, height, "test")
+
+		_, carriedForward := journalLane(t, s, ctx, parent, 0)
+		require.True(t, carriedForward, "the spend's undo copy is carried forward")
+		require.ErrorContains(t, err, "carry the bodies")
+		require.True(t, tableExists(t, s, ctx, "tx_body_w2"), "the body's partition stays")
+	}
+
+	laneCarryQuery = carry
+
+	_, err = svc.Prune(ctx, 1_776, "test")
+	require.NoError(t, err)
+	require.False(t, tableExists(t, s, ctx, "tx_body_w2"))
+
+	got, err := s.Get(ctx, child.TxIDChainHash(), fields.Tx)
+	require.NoError(t, err)
+	require.NotNil(t, got.Tx, "the body survives the drop")
+
+	_, carriedForward := journalLane(t, s, ctx, parent, 0)
+	require.True(t, carriedForward, "and so does the undo copy")
+	require.False(t, warns.has("carry no inputs"), "the undo read leaves coinbases out")
+}
+
+// A retirement between a lookup's identity read and its second tier leaves containment and a (0,0)
+// coin with no identity row: a retired transaction at lanes, a broken invariant below it.
+func TestLookupCountsNoViolationForARetirementAtLanes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lanes   bool
+		counted float64
+	}{
+		{name: "shadow", counted: 1},
+		{name: "lanes", lanes: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedLaneCopyStore(t)
+
+			tx := mkTx(t, 1, 5_000)
+			mineAtShadow(t, s, ctx, tx, retireSettledPos, true)
+
+			if tc.lanes {
+				moveToLanes(s)
+			}
+
+			// Above the lookup floor's reach of block 150, so the second tier reads the containment.
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			s.lookupStepHook = func(step int) {
+				if step != 1 {
+					return
+				}
+
+				s.lookupStepHook = nil
+
+				_, err := s.pool.Exec(ctx, `DELETE FROM tx_ident WHERE txid = $1`, hashBytes(tx))
+				require.NoError(t, err)
+			}
+
+			violations := testutil.ToFloat64(lookupI1Violations)
+			h := *tx.TxIDChainHash()
+
+			res, err := s.lookupManyLane(ctx, []chainhash.Hash{h}, false, false, false)
+			require.NoError(t, err)
+			require.Nil(t, s.lookupStepHook)
+			require.Contains(t, res.found, h)
+			require.Equal(t, []uint32{915}, res.found[h].BlockIDs)
+			require.Equal(t, violations+tc.counted, testutil.ToFloat64(lookupI1Violations))
+		})
+	}
 }
 
 // warnRecorder keeps the warnings a store logs.

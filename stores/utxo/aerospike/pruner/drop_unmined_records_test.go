@@ -190,7 +190,7 @@ func TestDropUnminedRecords_Clears(t *testing.T) {
 		require.Empty(t, clears)
 	})
 
-	// At lanes a record keeps its create's unminedSince once the mined write stops; the lane gate judges it.
+	// At lanes a record an older build wrote keeps its create's unminedSince; the lane gate judges it.
 	t.Run("at lanes an unmined master is neither protected nor cleared, and its page follows it", func(t *testing.T) {
 		svc.unminedSinceStale = true
 		svc.readMastersFn = func(keys []*aerospike.Key) ([]masterRead, error) {

@@ -5,12 +5,17 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
@@ -19,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,4 +168,205 @@ func drainTheRealUTXOSetStore(t *testing.T, wrap func(utxo.Store) utxo.Store) {
 	err = pool.QueryRow(ctx, `SELECT stamped_at FROM tx_mined_stamped WHERE window_start = 0`).Scan(&stampedAt)
 	require.NoError(t, err)
 	require.Equal(t, int32(575+288), stampedAt, "the live tip plus one undo partition of margin")
+}
+
+// infoRecorder keeps the info lines a server logs.
+type infoRecorder struct {
+	ulogger.TestLogger
+
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *infoRecorder) Infof(format string, args ...interface{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+}
+
+func (r *infoRecorder) has(part string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for _, line := range r.lines {
+		if strings.Contains(line, part) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// The service on a real utxoset store, through Init, Start and a block notification. At lanes it
+// runs no stamp worker and creates no tx_mined partition ahead, and what a shadow run left drops.
+func TestPrunerServiceRunsTheStampBelowLanesOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		step settings.LaneMigration
+	}{
+		{"shadow", settings.LaneMigrationShadow},
+		{"lanes", settings.LaneMigrationLanes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runPrunerServiceOnShadowPartitions(t, tc.step)
+		})
+	}
+}
+
+// runPrunerServiceOnShadowPartitions leaves, at shadow, partition 0 completed by a drain and
+// partition 1 with rows and no completion, then runs the service at step with both due at lanes.
+func runPrunerServiceOnShadowPartitions(t *testing.T, step settings.LaneMigration) {
+	t.Helper()
+
+	// Partition 1 is due at lanes from 575 + 288 + 288, plus the 576 an undo copy can live.
+	const pruneHeight = 1_730
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	dsn := freshUTXOSetDSN(t)
+	storeURL, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.GlobalBlockHeightRetention = utxoset.ReferenceRetentionBlocks
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	open := func(s *settings.Settings) *utxoset.Store {
+		store, err := utxoset.New(ctx, ulogger.TestLogger{}, s, storeURL)
+		require.NoError(t, err)
+
+		return store
+	}
+
+	setup := open(tSettings)
+	require.NoError(t, setup.PrepareLaneSchema(ctx))
+	require.NoError(t, setup.Close(ctx))
+	setup = open(tSettings)
+
+	chain := newTestChain(t, 575)
+
+	mine := func(height uint32, satoshis uint64) {
+		tx := bt.NewTx()
+		require.NoError(t, tx.From("0000000000000000000000000000000000000000000000000000000000000001", 0,
+			"76a914000000000000000000000000000000000000000088ac", 100000))
+		script, err := bscript.NewFromHexString("76a914000000000000000000000000000000000000000088ac")
+		require.NoError(t, err)
+		tx.AddOutput(&bt.Output{Satoshis: satoshis, LockingScript: script})
+
+		_, err = setup.Create(ctx, tx, height-1)
+		require.NoError(t, err)
+		_, err = setup.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: chain.ids[height], BlockHeight: height, OnLongestChain: true})
+		require.NoError(t, err)
+	}
+
+	mine(100, 5_000)
+	require.NoError(t, setup.SetBlockHeight(575))
+
+	drainer := newStampTestServer(t, chain.client, setup.Stamper())
+	require.Equal(t, 1, drainer.runStampDrain(drainer.ctx, notificationAt(chain, 575), false).windows)
+
+	mine(400, 6_000)
+	require.NoError(t, setup.Close(ctx))
+
+	extend := func() {
+		height := uint32(len(chain.hashes)) //nolint:gosec // a test chain is short
+		id, hash := chain.storeBlock(chain.hashes[height-1], height, 0)
+		chain.hashes = append(chain.hashes, hash)
+		chain.ids = append(chain.ids, id)
+	}
+
+	for len(chain.hashes) <= pruneHeight {
+		extend()
+	}
+
+	serviceSettings := *tSettings
+	serviceSettings.UtxoStore.LaneMigration = step
+	serviceSettings.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
+	serviceSettings.Pruner.GRPCListenAddress = "localhost:0"
+
+	store := open(&serviceSettings)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+	require.NoError(t, store.SetBlockHeight(pruneHeight))
+
+	pool, err := pgxpool.New(ctx, dsn)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	exists := func(table string) bool {
+		var found bool
+		require.NoError(t, pool.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&found))
+
+		return found
+	}
+	require.True(t, exists("tx_mined_w0"))
+	require.True(t, exists("tx_mined_w1"))
+
+	drains := testutil.ToFloat64(stampDrains.WithLabelValues("completed"))
+	logs := &infoRecorder{}
+	svc := New(ctx, logs, &serviceSettings, store, chain.client, nil)
+	require.NoError(t, svc.Init(ctx))
+
+	ready, done := make(chan struct{}), make(chan error, 1)
+
+	go func() { done <- svc.Start(ctx, ready) }()
+
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the service did not start")
+	}
+
+	// Subscribe sends the tip, so the first pass runs at pruneHeight.
+	pruned := func(height uint32) {
+		require.Eventually(t, func() bool { return svc.lastProcessedHeight.Load() >= height },
+			60*time.Second, 10*time.Millisecond, "no prune pass reached %d", height)
+	}
+	pruned(pruneHeight)
+
+	floors, err := store.Floors(ctx)
+	require.NoError(t, err)
+
+	if step.StopsMinedWrites() {
+		require.True(t, logs.has("stamp worker does not run at utxostore_laneMigration=lanes"))
+		require.False(t, logs.has("stamp worker started"))
+		require.Equal(t, drains, testutil.ToFloat64(stampDrains.WithLabelValues("completed")), "no drain ran")
+		require.False(t, exists("tx_mined_w7"), "no partition is created ahead")
+		require.False(t, exists("tx_mined_w0"), "the completed partition drops")
+		require.False(t, exists("tx_mined_w1"), "the partition that never completed drops")
+		require.Equal(t, uint32(576), floors.DroppedFloor)
+		require.Equal(t, uint32(576), floors.StampFence)
+		require.Equal(t, uint32(576), floors.StampCompleteFloor)
+
+		return
+	}
+
+	require.True(t, logs.has("stamp worker started"))
+	require.Eventually(t, func() bool { return logs.has("drain completed") }, 60*time.Second, 10*time.Millisecond)
+
+	floors, err = store.Floors(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1_440), floors.StampCompleteFloor, "the drain reached every deep partition")
+	require.True(t, exists("tx_mined_w1"), "stamped by this drain, so not due yet")
+
+	// A drain holds its session lock while the range ahead is created, so a later block retries it.
+	for i := 0; i < 20 && !exists("tx_mined_w7"); i++ {
+		extend()
+
+		height := uint32(len(chain.hashes) - 1) //nolint:gosec // a test chain is short
+		require.NoError(t, chain.client.SendNotification(ctx, &blockchain_api.Notification{
+			Type: model.NotificationType_Block,
+			Hash: chain.hashes[height].CloneBytes(),
+		}))
+		pruned(height)
+	}
+
+	require.True(t, exists("tx_mined_w7"), "the next range is created ahead")
 }

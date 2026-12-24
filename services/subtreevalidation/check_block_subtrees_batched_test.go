@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
@@ -60,6 +61,12 @@ type countingStore struct {
 	mu      sync.Mutex
 	callers []utxo.Caller
 
+	// setLockedErr, when set, fails every SetLocked with nothing written.
+	setLockedErr error
+
+	// stopList, when set, runs after a list is written; its error is returned with the list's results.
+	stopList func() error
+
 	// beforeFirstMulti, when set, runs once before the first list is written: another writer.
 	beforeFirstMulti func()
 	firstMulti       sync.Once
@@ -78,7 +85,25 @@ func (c *countingStore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, b
 		c.mu.Unlock()
 	}
 
-	return c.Store.SpendAndCreateMulti(ctx, txs, blockHeight, opts...)
+	results, err := c.Store.SpendAndCreateMulti(ctx, txs, blockHeight, opts...)
+	if c.stopList != nil {
+		return results, c.stopList()
+	}
+
+	return results, err
+}
+
+func (c *countingStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
+	if c.setLockedErr != nil {
+		return c.setLockedErr
+	}
+
+	// Refused on an ended context, so a caller cannot count on a write that may or may not land.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return c.Store.SetLocked(ctx, txHashes, value)
 }
 
 // publishSpy is the local validator with PublishTxMeta counted, so a test can
@@ -1127,6 +1152,87 @@ func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, spend.SpendingData, "the parent's output is spent")
 			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
+	}
+}
+
+// At lanes no mined write runs to unlock a half-created record the batch path completes, so the
+// batch path unlocks it; below lanes the lock stays for setMined.
+func TestProcessTransactionsBatched_RolledForwardLock(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		step      settings.LaneMigration
+		unlockErr error
+		// cancelled ends the block's context once the list is written, which the store reports.
+		cancelled  bool
+		wantLocked bool
+	}{
+		{name: "lanes: unlocked", step: settings.LaneMigrationLanes},
+		{name: "lanes: a failed unlock does not fail the block", step: settings.LaneMigrationLanes,
+			unlockErr: errors.NewStorageError("unlock failed"), wantLocked: true},
+		{name: "lanes: a block cancelled after its list still unlocks", step: settings.LaneMigrationLanes, cancelled: true},
+		{name: "shadow: left locked", step: settings.LaneMigrationShadow, wantLocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS, func(params *chaincfg.Params) { params.CSVHeight = 1_000_000 },
+				fixtureWraps{store: batchedAerospikeStore})
+			reader := lanetest.Install(t, lanetest.Options{})
+
+			store := fixture.store.Store.(*utxoaerospike.Store)
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(lanetest.RowPos, lanetest.UnminedPos+1, lanetest.UnminedPos+2, lanetest.UnminedPos+3))
+
+			root := storedRoot(t, fixture, 1, opTrue)
+			parent := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
+
+			// The record a create-first attempt left: creating and locked, its input unspent.
+			extended := parent.Clone()
+			extended.Inputs[0].PreviousTxSatoshis = root.Outputs[0].Satoshis
+			extended.Inputs[0].PreviousTxScript = root.Outputs[0].LockingScript
+			_, err := store.Create(t.Context(), extended, batchedTestHeight, utxo.WithCreating(true), utxo.WithLocked(true),
+				utxo.WithLanePosition(lanetest.UnminedPos))
+			require.NoError(t, err)
+
+			fixture.server.settings.UtxoStore.LaneMigration = tc.step
+			fixture.store.setLockedErr = tc.unlockErr
+
+			var judge *lanereader.ParentJudge
+			if tc.step == settings.LaneMigrationLanes {
+				judge = reader.ParentJudge(t.Context(), lanetest.Hash(lanetest.Tip))
+			}
+
+			checker, ok := fixture.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
+			require.True(t, ok)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			if tc.cancelled {
+				fixture.store.stopList = func() error {
+					cancel()
+
+					return ctx.Err()
+				}
+			}
+
+			err = fixture.server.processTransactionsBatched(ctx, checker, []*bt.Tx{parent}, chainhash.Hash{}, batchedTestHeight, 0, 0,
+				candidateForkMTPs{}, map[uint32]bool{}, judge)
+			if tc.cancelled {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Positive(t, fixture.store.multiCalls.Load(), "the batch path wrote it")
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(t.Context(), parent.TxIDChainHash(), got))
+			require.False(t, got.Creating, "the record is final")
+			require.Equal(t, tc.wantLocked, got.Locked, "the lock of the completed record")
+
+			utxoHash, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+			require.NoError(t, err)
+			spend, err := fixture.store.GetSpend(t.Context(), &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+			require.NoError(t, err)
+			require.NotNil(t, spend.SpendingData, "the input of the completed record is spent")
 		})
 	}
 }

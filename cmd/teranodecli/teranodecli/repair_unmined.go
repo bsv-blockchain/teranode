@@ -74,7 +74,9 @@ read by block assembly's reload, but stays in the memory of the one already runn
 
 The command runs beside a running node. --apply exits 1 when a line's record was missing or could
 not be read or written, when a block was refused or not confirmed on the main chain after its
-write, or when a removal failed.`
+write, or when a removal failed.
+
+At utxostore_laneMigration=lanes both --list and --apply are refused.`
 
 // repairUnminedBatch is the most transactions one SetMinedMulti call marks.
 const repairUnminedBatch = 500
@@ -170,9 +172,14 @@ func repairUnminedExecute(logger ulogger.Logger, tSettings *settings.Settings, f
 		}
 
 		// Marking is the mined write, which stops at lanes, where block validation's parent and
-		// duplicate checks answer from the block's lane rows instead.
-		if *f.apply != "" && tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
-			return errors.NewConfigurationError("--apply marks records mined, which utxostore_laneMigration=lanes does not do; --list still works")
+		// duplicate checks answer from the block's lane rows instead. The unmined mark --list and
+		// --apply read does not say what is mined there.
+		if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+			if *f.apply != "" {
+				return errors.NewConfigurationError("--apply marks records mined, which utxostore_laneMigration=lanes does not do")
+			}
+
+			return errors.NewConfigurationError("--list lists records by their unmined mark, which does not say what is mined at utxostore_laneMigration=lanes")
 		}
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

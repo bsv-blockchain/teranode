@@ -3,6 +3,8 @@ package aerospike_test
 import (
 	"cmp"
 	"context"
+	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -11,14 +13,18 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -1837,4 +1843,289 @@ func TestQueryCreatingTxsInRangeEdges(t *testing.T) {
 	stale, err := store.QueryStaleCreatingTxs(ctx, 12, 0)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []chainhash.Hash{created[10], created[11]}, stale)
+}
+
+// laneTxFixture writes transactions at one lane migration step, each with a lane position of its own.
+type laneTxFixture struct {
+	t     *testing.T
+	ctx   context.Context
+	store *teranode_aerospike.Store
+	next  uint64
+}
+
+func (f *laneTxFixture) position() utxo.CreateOption {
+	f.next++
+
+	return utxo.WithLanePosition(lane.Pack(6, 7_000+f.next))
+}
+
+// parent writes a record with n spendable outputs, spending an outpoint no record holds.
+func (f *laneTxFixture) parent(n int) *bt.Tx {
+	f.t.Helper()
+
+	tx := bt.NewTx()
+	require.NoError(f.t, tx.From("5555555555555555555555555555555555555555555555555555555555555555", 0, "76a914000000000000000000000000000000000000000088ac", 100_000))
+
+	for range n {
+		require.NoError(f.t, tx.PayToAddress(deleteCompleteAddress, 1_000))
+	}
+
+	tx = uniqueTx(tx)
+	_, err := f.store.Create(f.ctx, tx, 99, f.position())
+	require.NoError(f.t, err)
+
+	return tx
+}
+
+// child is a transaction with 6 outputs spending output 0 of a new parent.
+func (f *laneTxFixture) child() *bt.Tx {
+	f.t.Helper()
+
+	parent := f.parent(1)
+
+	tx := bt.NewTx()
+	require.NoError(f.t, tx.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: 0, Satoshis: parent.Outputs[0].Satoshis, LockingScript: parent.Outputs[0].LockingScript}))
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{})
+
+	for range 6 {
+		require.NoError(f.t, tx.PayToAddress(deleteCompleteAddress, 100))
+	}
+
+	return uniqueTx(tx)
+}
+
+// requireCreatingBins asserts the creating and unminedSince bins of the master of hash, nil for a
+// bin that must be absent, and that no page record holds unminedSince.
+func requireCreatingBins(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, hash *chainhash.Hash, creating, unminedSince interface{}, msg string) {
+	t.Helper()
+
+	bins := recordBins(t, client, store, hash, 0, fields.TxID, fields.Creating, fields.UnminedSince)
+	require.NotNil(t, bins[fields.TxID.String()], msg)
+	require.Equal(t, creating, bins[fields.Creating.String()], "%s: creating", msg)
+	require.Equal(t, unminedSince, bins[fields.UnminedSince.String()], "%s: unminedSince", msg)
+
+	for idx := uint32(1); idx < 3; idx++ {
+		page := recordBins(t, client, store, hash, idx, fields.TxID, fields.UnminedSince)
+		require.Nil(t, page[fields.UnminedSince.String()], "%s: page %d", msg, idx)
+	}
+}
+
+// refuseChildClear leaves page 1 of hash in a state no finalize clears, so a create of hash writes
+// the other records and keeps creating on the master.
+func refuseChildClear(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, hash *chainhash.Hash) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 1))
+	require.NoError(t, err)
+
+	require.Nil(t, client.PutBins(util.GetAerospikeWritePolicy(tSettings, 0), key,
+		aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin("rollingBack", true)))
+}
+
+// TestUnminedSinceByLaneStep pins which records hold unminedSince: below lanes as before, and at
+// lanes only a record that also has the creating bin, which is all the creating sweep then reads.
+func TestUnminedSinceByLaneStep(t *testing.T) {
+	const height = 100
+
+	layouts := []struct {
+		name      string
+		batchSize int
+		external  bool
+	}{
+		{name: "single record"},
+		{name: "multi record", batchSize: 2},
+		{name: "external", external: true},
+	}
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		for _, layout := range layouts {
+			t.Run(fmt.Sprintf("%s %s", step, layout.name), func(t *testing.T) {
+				tSettings := test.CreateBaseTestSettings(t)
+				if layout.batchSize > 0 {
+					tSettings.UtxoStore.UtxoBatchSize = layout.batchSize
+				}
+
+				tSettings.UtxoStore.ExternalizeAllTransactions = layout.external
+				atLaneStep(t, tSettings, step)
+
+				client, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+				t.Cleanup(deferFn)
+
+				f := &laneTxFixture{t: t, ctx: ctx, store: store}
+
+				// what an unmined record holds once it is complete
+				var unmined interface{} = height
+				if step == settings.LaneMigrationLanes {
+					unmined = nil
+				}
+
+				mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height})
+
+				// A mined create that cannot clear its pages is left creating. At lanes the sweep
+				// finds it by unminedSince; below lanes it carries none.
+				if layout.batchSize > 0 {
+					var halfWritten interface{}
+					if step == settings.LaneMigrationLanes {
+						halfWritten = height
+					}
+
+					tx := f.child()
+					refuseChildClear(t, client, store, tx.TxIDChainHash())
+
+					_, err := store.Create(ctx, tx, height, mined, f.position())
+					require.Error(t, err)
+
+					bins := recordBins(t, client, store, tx.TxIDChainHash(), 0, fields.Creating, fields.UnminedSince)
+					require.Equal(t, true, bins[fields.Creating.String()])
+					require.Equal(t, halfWritten, bins[fields.UnminedSince.String()], "half written mined create")
+				}
+
+				tx := f.child()
+				_, _, err := store.SpendAndCreate(ctx, tx, height, f.position())
+				require.NoError(t, err)
+				requireCreatingBins(t, client, store, tx.TxIDChainHash(), nil, unmined, "spend and create")
+
+				for _, tentative := range []struct {
+					name  string
+					opts  []utxo.CreateOption
+					after interface{}
+				}{
+					{name: "tentative", after: unmined},
+					{name: "tentative mined", opts: []utxo.CreateOption{mined}},
+				} {
+					tx = f.child()
+					_, err = store.Create(ctx, tx, height, append(tentative.opts, utxo.WithCreating(true), f.position())...)
+					require.NoError(t, err)
+					requireCreatingBins(t, client, store, tx.TxIDChainHash(), true, height, tentative.name+" before finalize")
+
+					attempt := attemptOf(t, ctx, store, tx.TxIDChainHash())
+					require.NoError(t, store.FinalizeTransaction(ctx, tx, attempt, attempt))
+					requireCreatingBins(t, client, store, tx.TxIDChainHash(), nil, tentative.after, tentative.name+" after finalize")
+				}
+
+				tx = f.child()
+				_, err = store.Create(ctx, tx, height, mined, f.position())
+				require.NoError(t, err)
+				requireCreatingBins(t, client, store, tx.TxIDChainHash(), nil, nil, "mined create")
+
+			})
+		}
+	}
+}
+
+// TestLanesMultiRecordFinalizeWithAMissingPageStaysInTheSweep pins that a finalize at lanes which
+// cannot complete leaves creating and unminedSince, so the creating sweep still returns the record.
+func TestLanesMultiRecordFinalizeWithAMissingPageStaysInTheSweep(t *testing.T) {
+	const height = 100
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 2
+	atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	f := &laneTxFixture{t: t, ctx: ctx, store: store}
+
+	tx := f.child()
+	_, err := store.Create(ctx, tx, height, utxo.WithCreating(true), f.position())
+	require.NoError(t, err)
+
+	attempt := attemptOf(t, ctx, store, tx.TxIDChainHash())
+	deleteChildRecordsByHand(t, client, store, tx.TxIDChainHash(), 1, 2)
+
+	for _, call := range []string{"first finalize", "repeat"} {
+		require.Error(t, store.FinalizeTransaction(ctx, tx, attempt, attempt), call)
+
+		bins := recordBins(t, client, store, tx.TxIDChainHash(), 0, fields.Creating, fields.UnminedSince)
+		require.Equal(t, true, bins[fields.Creating.String()], call)
+		require.Equal(t, height, bins[fields.UnminedSince.String()], call)
+
+		stale, err := store.QueryStaleCreatingTxs(ctx, height+1, 0)
+		require.NoError(t, err)
+		require.Contains(t, stale, *tx.TxIDChainHash(), call)
+
+		inRange, err := store.QueryCreatingTxsInRange(ctx, height, height+1)
+		require.NoError(t, err)
+		require.Contains(t, inRange, utxo.CreatingTx{Hash: *tx.TxIDChainHash(), UnminedSince: height}, call)
+	}
+}
+
+// TestLanesUnminedSinceIndexHoldsOnlyCreatingRecords pins the invariant after mixed writes at lanes:
+// the records the unminedSince index returns are exactly the creating ones.
+func TestLanesUnminedSinceIndexHoldsOnlyCreatingRecords(t *testing.T) {
+	const height = 100
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 2
+	atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+
+	client, store, ctx, deferFn := initAerospikeOwnServer(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+	require.NoError(t, store.WaitForIndexReady(ctx, "unminedSinceIndex"))
+
+	f := &laneTxFixture{t: t, ctx: ctx, store: store}
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height})
+
+	plain := f.child()
+	_, _, err := store.SpendAndCreate(ctx, plain, height, f.position())
+	require.NoError(t, err)
+
+	conflicting := f.child()
+	_, err = store.Create(ctx, conflicting, height, utxo.WithConflicting(true), f.position())
+	require.NoError(t, err)
+
+	minedTx := f.child()
+	_, err = store.Create(ctx, minedTx, height, mined, f.position())
+	require.NoError(t, err)
+
+	finalized := f.child()
+	_, err = store.Create(ctx, finalized, height, utxo.WithCreating(true), f.position())
+	require.NoError(t, err)
+
+	attempt := attemptOf(t, ctx, store, finalized.TxIDChainHash())
+	require.NoError(t, store.FinalizeTransaction(ctx, finalized, attempt, attempt))
+
+	tentative := f.child()
+	_, err = store.Create(ctx, tentative, height, utxo.WithCreating(true), f.position())
+	require.NoError(t, err)
+
+	halfMined := f.child()
+	refuseChildClear(t, client, store, halfMined.TxIDChainHash())
+	_, err = store.Create(ctx, halfMined, height, mined, f.position())
+	require.Error(t, err)
+
+	complete := []chainhash.Hash{*plain.TxIDChainHash(), *conflicting.TxIDChainHash(), *minedTx.TxIDChainHash(), *finalized.TxIDChainHash()}
+	creating := []chainhash.Hash{*tentative.TxIDChainHash(), *halfMined.TxIDChainHash()}
+
+	// the writes that used to leave or restore the unmined mark
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*plain.TxIDChainHash()}, false))
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*plain.TxIDChainHash()}, true))
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*plain.TxIDChainHash()}, true))
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*plain.TxIDChainHash()}, false))
+	_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*finalized.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	stmt := aerospike.NewStatement(store.GetNamespace(), store.GetName(), fields.TxID.String())
+	require.Nil(t, stmt.SetFilter(aerospike.NewRangeFilter(fields.UnminedSince.String(), 1, math.MaxInt32)))
+
+	recordset, aErr := client.Query(aerospike.NewQueryPolicy(), stmt)
+	require.Nil(t, aErr)
+
+	var indexed []chainhash.Hash
+
+	for result := range recordset.Results() {
+		require.Nil(t, result.Err)
+
+		txID, ok := result.Record.Bins[fields.TxID.String()].([]byte)
+		require.True(t, ok)
+
+		indexed = append(indexed, chainhash.Hash(txID))
+	}
+
+	require.ElementsMatch(t, creating, indexed, "complete records: %v", complete)
 }

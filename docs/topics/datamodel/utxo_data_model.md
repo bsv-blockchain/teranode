@@ -237,6 +237,8 @@ A UTXO progresses through multiple states during its lifecycle, from creation th
 | **Conflicting** | `conflicting=true` | Transaction is a double-spend attempt. All outputs marked as invalid. |
 | **Scheduled for Deletion** | `deleteAtHeight` set | All outputs spent or transaction conflicting. Will be deleted at specified block height. |
 
+At `utxostore_laneMigration=lanes` `unminedSince` does not tell mined from unmined. Aerospike keeps it only on a half-written record, one still being created, and it goes in the write that completes the record; utxoset leaves it as the create wrote it. Whether a transaction is mined is answered by its lane position looked up in the lane index. The `unminedSince` indicators above, and the ones in the state descriptions below, apply to `off`, `shadow` and `rows`.
+
 ### State Transitions
 
 The following table shows valid state transitions and their triggers:

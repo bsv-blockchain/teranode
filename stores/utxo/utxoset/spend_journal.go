@@ -474,6 +474,11 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	// and not again for each leaf: on a backlog the pass retires many leaves, and each read is
 	// every waiting and recently mined transaction with its inputs. Reading once is safe. A
 	// spend made after the read is journaled at its own height, above every retiring leaf.
+	// At utxostore_laneMigration lanes the identity rows are too many to hold, so
+	// carryIdentitySpends walks them in pages for each retiring leaf, and carry holds the recently
+	// mined spends alone. One walk for all the leaves would keep an older leaf from dropping while
+	// a newer one's move fails. A row inserted behind a walk is no worse off than one inserted after
+	// a single read.
 	var carry *copyForwardSet
 
 	// At utxostore_laneMigration shadow the lane rule judges every row of each retiring leaf beside
@@ -487,7 +492,8 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		}
 
 		// Before the partition goes, carry forward the spends of transactions still waiting to
-		// be mined. The table exists in every state below until the DROP, attached or not.
+		// be mined, or at utxostore_laneMigration lanes of those with an identity row. The table
+		// exists in every state below until the DROP, attached or not.
 		if l.parent == "spend_journal" {
 			keepFrom := cutoff * s.widths.SpendJournal
 
@@ -503,6 +509,12 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 
 			// Before the copy-forward moves the kept rows out of the leaf.
 			lanes.judgeLeaf(ctx, l.leaf)
+
+			if s.laneRuleDecides() {
+				if err := s.carryIdentitySpends(ctx, l.leaf, keepFrom); err != nil {
+					return dropped, err
+				}
+			}
 
 			if _, err := s.copyForwardFrom(ctx, l.leaf, keepFrom, carry); err != nil {
 				return dropped, err
@@ -597,8 +609,7 @@ func (s *Store) loadOldestUndoLeaf(ctx context.Context) error {
 // unminedInpointsSQL reads every transaction still waiting to be mined, with its inputs. The
 // marker's partial index covers exactly these rows, so this reads the waiting population and
 // nothing else: a few thousand at the tip, none during a sync from genesis. At
-// utxostore_laneMigration lanes a transaction mined above the checkpoint keeps the marker until
-// its identity row goes, so the read takes the recent blocks' transactions too. It has no
+// utxostore_laneMigration lanes identitySpendersSQL runs instead. It has no
 // created_height bound: a spend-only call journals a spend, and a later create of the same
 // transaction writes its identity row at a higher height.
 const unminedInpointsSQL = `
@@ -606,13 +617,33 @@ SELECT txid, tx_inpoints
   FROM tx_ident
  WHERE off_chain_since IS NOT NULL`
 
+// identitySpendersSQL is one page of the copy-forward's walk at utxostore_laneMigration lanes: the
+// identity rows of leaf $1 after txid $2, at most $4 of them, but for coinbases ($3 is
+// FlagCoinbase), which have no inputs. Like unminedInpointsSQL it has no created_height bound.
+const identitySpendersSQL = `
+SELECT i.txid, i.tx_inpoints
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint
+   AND i.txid > $2::bytea
+   AND (i.flags & $3::smallint) = 0
+ ORDER BY i.txid
+ LIMIT $4::int`
+
+// identitySpendersCall is the read of one page of leaf's identity rows as it runs: identitySpendersSQL
+// with leaf written in, so the plan holds that leaf's partition alone, and its arguments. The
+// pinned-plan test plans the same text.
+func identitySpendersCall(leaf int16, after []byte) (string, []any) {
+	return inline(identitySpendersSQL, lit{1, int64(leaf)}),
+		[]any{after, FlagCoinbase, int32(identitySpenderRows)} //nolint:gosec // the row limit fits int32
+}
+
 // recentlyMinedInpointsSQL reads, with its inputs, every transaction contained in a block at or
 // above $1 that was first written below $2, the lowest height the journal keeps.
 //
 // These are the spenders a reorg can still take back: their block is inside the journal's
 // retention, so un-mining it and then giving the spender's coins back needs the journal rows of
 // their spends. Their spends sit below $2, in the partition about to drop. The waiting set's
-// copy does not see them, because mining cleared their marker.
+// copy does not see them below utxostore_laneMigration lanes, because mining cleared their marker.
 //
 // The created_height test rests on one assumption: a spend is never journaled in an earlier
 // partition than its spender's created_height. SpendAndCreate takes one height for both, which
@@ -646,8 +677,9 @@ SELECT m.txid, m.tx_inpoints
 // reclaim at once.
 //
 // The retiring partition is addressed by name (%s) and probed on its packed-key index, one
-// descent per waiting input, so the cost follows the waiting population and not the size of
-// the partition, which reached 39 GB at mainnet heights near 876,000. Named directly, the
+// descent per input handed to it, so the cost follows the spenders carried (the waiting and
+// recently mined ones, or at utxostore_laneMigration lanes the identity rows too) and not the size
+// of the partition, which reached 39 GB at mainnet heights near 876,000. Named directly, the
 // delete works whether the partition is attached, detach-pending or already standalone.
 //
 // A carried row whose parent coin carried no block, (0,0), gets the parent's block filled in from
@@ -708,17 +740,46 @@ var copyForwardLaneSQL = laneStatement(copyForwardSQL,
 	"j.ukey, j.txid, j.spending_txid, j.script, j.hash_override\n  FROM moved j", "j.ukey, j.txid, j.spending_txid, j.script, j.hash_override, j.lane_position\n  FROM moved j",
 )
 
-// copyForwardBatch bounds one statement's arrays.
-const copyForwardBatch = 10_000
+// copyForwardBatch bounds one statement's arrays, and the inputs one page of the walk at
+// utxostore_laneMigration lanes holds; a test lowers it to cut a page.
+var copyForwardBatch = 10_000
+
+// identitySpenderRows is how many rows one page of the walk at utxostore_laneMigration lanes reads
+// at most; a test lowers it to fill a page. At 5,000 a page of two-input transactions reaches
+// copyForwardBatch inputs with its last row, so no row is fetched and left.
+var identitySpenderRows = 5_000
+
+// copyForwardHeld is a test hook called with each page of the walk before it is moved. nil in
+// production.
+var copyForwardHeld func(c *copyForwardSet)
 
 // copyForwardSet is the (parent output, spender) list the copy-forward probes the retiring
 // partition for, each spender listed once however many of the reads name it.
 type copyForwardSet struct {
 	ukeys, parents, spenders [][]byte
 	seen                     map[string]struct{}
-	// unmined is how many leading entries are spends of waiting transactions; the rest are spends
-	// of recently mined ones, carried for a reorg.
+	// unmined is how many leading entries are spends of waiting transactions; the rest are spends of
+	// recently mined ones, carried for a reorg. At utxostore_laneMigration lanes it is zero.
 	unmined int
+}
+
+// add appends one spend for each input of the transaction txid, whose packed inputs are raw.
+func (c *copyForwardSet) add(txid, raw []byte) error {
+	ip, err := subtree.NewTxInpointsFromBytes(raw)
+	if err != nil {
+		return err
+	}
+
+	for _, in := range ip.GetTxInpoints() {
+		k := Pack(in.Hash[:], in.Index)
+		parent := in.Hash
+
+		c.ukeys = append(c.ukeys, k[:])
+		c.parents = append(c.parents, parent[:])
+		c.spenders = append(c.spenders, txid)
+	}
+
+	return nil
 }
 
 // collectSpenders runs stmt, whose rows are a spender's txid and its packed inputs, and adds
@@ -752,18 +813,8 @@ func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, st
 			continue
 		}
 
-		ip, err := subtree.NewTxInpointsFromBytes(raw)
-		if err != nil {
+		if err := c.add(txid, raw); err != nil {
 			return errors.NewStorageError("[utxoset] decode inputs of %s transaction %x for the journal copy-forward", what, txid, err)
-		}
-
-		for _, in := range ip.GetTxInpoints() {
-			k := Pack(in.Hash[:], in.Index)
-			parent := in.Hash
-
-			c.ukeys = append(c.ukeys, k[:])
-			c.parents = append(c.parents, parent[:])
-			c.spenders = append(c.spenders, txid)
 		}
 	}
 
@@ -771,9 +822,136 @@ func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, st
 		return errors.NewStorageError("[utxoset] list %s transactions for the journal copy-forward", what, err)
 	}
 
-	if noInpoints > 0 {
-		s.logger.Warnf("[utxoset] journal copy-forward: %d %s transactions carry no inputs, so their spends cannot be carried forward", noInpoints, what)
+	s.warnNoInpoints(noInpoints, what)
+
+	return nil
+}
+
+// warnNoInpoints logs, once, how many spenders of one read had no inputs recorded.
+func (s *Store) warnNoInpoints(n int, what string) {
+	if n > 0 {
+		s.logger.Warnf("[utxoset] journal copy-forward: %d %s transactions carry no inputs, so their spends cannot be carried forward", n, what)
 	}
+}
+
+// identitySpenderPage is one page of the walk of the identity rows: the spends of its transactions,
+// the last txid it read, how many of its rows carried no inputs, and whether the leaf may hold more.
+type identitySpenderPage struct {
+	spends     copyForwardSet
+	last       []byte
+	noInpoints int
+	more       bool
+}
+
+// readIdentitySpenderPage reads the identity rows of leaf after txid after. It stops at the row that
+// brings the page to copyForwardBatch inputs, so a page holds more than that only by that one
+// transaction's inputs, and closes the read before returning.
+func (s *Store) readIdentitySpenderPage(ctx context.Context, leaf int16, after []byte) (identitySpenderPage, error) {
+	const readErr = "[utxoset] list identity row transactions of leaf %d for the journal copy-forward"
+
+	var p identitySpenderPage
+
+	stmt, args := identitySpendersCall(leaf, after)
+
+	rows, err := s.pool.Query(ctx, stmt, args...)
+	if err != nil {
+		return p, errors.NewStorageError(readErr, leaf, err)
+	}
+
+	defer rows.Close()
+
+	read, full := 0, false
+
+	for !full && rows.Next() {
+		var txid, raw []byte
+
+		if err := rows.Scan(&txid, &raw); err != nil {
+			return p, errors.NewStorageError("[utxoset] scan identity row transaction for the journal copy-forward", err)
+		}
+
+		read++
+		p.last = txid
+
+		if len(raw) == 0 {
+			p.noInpoints++
+			continue
+		}
+
+		if err := p.spends.add(txid, raw); err != nil {
+			return p, errors.NewStorageError("[utxoset] decode inputs of identity row transaction %x for the journal copy-forward", txid, err)
+		}
+
+		full = len(p.spends.ukeys) >= copyForwardBatch
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return p, errors.NewStorageError(readErr, leaf, err)
+	}
+
+	p.more = full || read == identitySpenderRows
+
+	return p, nil
+}
+
+// readIdentitySpenders passes fn the spends of the identity rows, leaf by leaf, one page at a time,
+// and returns how many rows carried no inputs. Each page starts after the last txid of the one
+// before.
+func (s *Store) readIdentitySpenders(ctx context.Context, fn func(*copyForwardSet) error) (int, error) {
+	noInpoints := 0
+
+	for leaf := range int16(NumLeaves) {
+		after := []byte{}
+
+		for {
+			p, err := s.readIdentitySpenderPage(ctx, leaf, after)
+			if err != nil {
+				return noInpoints, err
+			}
+
+			noInpoints += p.noInpoints
+
+			if len(p.spends.ukeys) > 0 {
+				if err := fn(&p.spends); err != nil {
+					return noInpoints, err
+				}
+			}
+
+			if !p.more {
+				break
+			}
+
+			after = p.last
+		}
+	}
+
+	return noInpoints, nil
+}
+
+// carryIdentitySpends moves, at utxostore_laneMigration lanes, the spends of every identity row but
+// a coinbase's out of the retiring journal partition for leaf, one page of the identity table at a
+// time. Each statement commits on its own, and the partition is dropped only after the walk has
+// finished, so after a failure the next pass moves what is left.
+func (s *Store) carryIdentitySpends(ctx context.Context, leaf, keepFrom uint32) error {
+	jc, err := s.prepareCopyForward(ctx, leaf, keepFrom)
+	if err != nil {
+		return err
+	}
+
+	noInpoints, err := s.readIdentitySpenders(ctx, func(c *copyForwardSet) error {
+		if copyForwardHeld != nil {
+			copyForwardHeld(c)
+		}
+
+		return s.moveSpends(ctx, &jc, keepFrom, c)
+	})
+	if err != nil {
+		return err
+	}
+
+	s.warnNoInpoints(noInpoints, "identity row")
+	s.logCarry(jc)
 
 	return nil
 }
@@ -782,8 +960,9 @@ func (s *Store) collectSpenders(ctx context.Context, c *copyForwardSet, what, st
 // production.
 var copyForwardCollected func()
 
-// collectCopyForward reads the spends the copy-forward carries: those of every waiting
-// transaction, and of every transaction mined at or above keepFrom.
+// collectCopyForward reads the spends the copy-forward carries: below utxostore_laneMigration lanes
+// those of every waiting transaction, and in every state those of every transaction mined at or
+// above keepFrom. At lanes carryIdentitySpends moves the identity rows' spends.
 func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyForwardSet, error) {
 	if copyForwardCollected != nil {
 		copyForwardCollected()
@@ -791,8 +970,10 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 
 	c := &copyForwardSet{seen: make(map[string]struct{})}
 
-	if err := s.collectSpenders(ctx, c, "unmined", unminedInpointsSQL); err != nil {
-		return nil, err
+	if !s.laneRuleDecides() {
+		if err := s.collectSpenders(ctx, c, "unmined", unminedInpointsSQL); err != nil {
+			return nil, err
+		}
 	}
 
 	c.unmined = len(c.ukeys)
@@ -809,58 +990,88 @@ func (s *Store) collectCopyForward(ctx context.Context, keepFrom uint32) (*copyF
 	return c, nil
 }
 
-// copyForwardFrom carries the spends in c out of the journal partition for leaf.
-func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *copyForwardSet) (int64, error) {
-	ukeys, parents, spenders := c.ukeys, c.parents, c.spenders
+// journalCarry is one retiring journal partition's copy-forward: its statement, the height it stamps
+// the carried rows at, and how many it has moved.
+type journalCarry struct {
+	leaf    uint32
+	stmt    string
+	stampAt uint32
+	copied  int64
+}
 
-	if len(ukeys) == 0 {
-		return 0, nil
-	}
-
+// prepareCopyForward readies the copy-forward out of the journal partition for leaf: it creates the
+// partition the carried rows land in and picks the statement for the leaf's columns.
+func (s *Store) prepareCopyForward(ctx context.Context, leaf, keepFrom uint32) (journalCarry, error) {
 	stampAt := s.GetBlockHeight()
 	if stampAt < keepFrom {
 		stampAt = keepFrom
 	}
 
 	if err := s.ensureSpendJournalPartition(ctx, stampAt); err != nil {
-		return 0, err
+		return journalCarry{}, err
 	}
 
 	leafTable := fmt.Sprintf("spend_journal_%d", leaf)
-	stmt := fmt.Sprintf(copyForwardSQL, leafTable)
+	jc := journalCarry{leaf: leaf, stmt: fmt.Sprintf(copyForwardSQL, leafTable), stampAt: stampAt}
 
 	// A leaf detached before the lane schema was installed kept its old columns, so the carry names
 	// lane_position only when this leaf has it. That is one catalog read per retiring leaf.
 	if s.laneCoinColumn {
 		hasLane, err := schemaHas(ctx, s.pool, leafTable, "lane_position")
 		if err != nil {
-			return 0, errors.NewStorageError("[utxoset] read the columns of journal leaf %d", leaf, err)
+			return journalCarry{}, errors.NewStorageError("[utxoset] read the columns of journal leaf %d", leaf, err)
 		}
 
 		if hasLane {
-			stmt = fmt.Sprintf(copyForwardLaneSQL, leafTable)
+			jc.stmt = fmt.Sprintf(copyForwardLaneSQL, leafTable)
 		}
 	}
 
-	var copied int64
+	return jc, nil
+}
 
-	for lo := 0; lo < len(ukeys); lo += copyForwardBatch {
-		hi := min(lo+copyForwardBatch, len(ukeys))
+// moveSpends carries the spends in c out of jc's journal partition.
+func (s *Store) moveSpends(ctx context.Context, jc *journalCarry, keepFrom uint32, c *copyForwardSet) error {
+	for lo := 0; lo < len(c.ukeys); lo += copyForwardBatch {
+		hi := min(lo+copyForwardBatch, len(c.ukeys))
 
-		tag, err := s.pool.Exec(ctx, stmt, ukeys[lo:hi], parents[lo:hi], spenders[lo:hi],
-			int32(stampAt), int32(keepFrom)) //nolint:gosec // heights fit int32
+		tag, err := s.pool.Exec(ctx, jc.stmt, c.ukeys[lo:hi], c.parents[lo:hi], c.spenders[lo:hi],
+			int32(jc.stampAt), int32(keepFrom)) //nolint:gosec // heights fit int32
 		if err != nil {
-			return copied, errors.NewStorageError("[utxoset] copy forward unmined spends from journal leaf %d", leaf, err)
+			return errors.NewStorageError("[utxoset] copy forward spends from journal leaf %d", jc.leaf, err)
 		}
 
 		// Each statement commits on its own, so rows moved before a later failure are counted.
-		copied += tag.RowsAffected()
+		jc.copied += tag.RowsAffected()
 		spendsCarriedForward.Add(float64(tag.RowsAffected()))
 	}
 
-	if copied > 0 {
-		s.logger.Infof("[utxoset] carried %d spends of unmined transactions forward from journal leaf %d to height %d", copied, leaf, stampAt)
+	return nil
+}
+
+// logCarry logs what was moved out of one journal partition, if anything was.
+func (s *Store) logCarry(jc journalCarry) {
+	if jc.copied > 0 {
+		s.logger.Infof("[utxoset] carried %d spends forward from journal leaf %d to height %d", jc.copied, jc.leaf, jc.stampAt)
+	}
+}
+
+// copyForwardFrom carries the spends in c out of the journal partition for leaf.
+func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *copyForwardSet) (int64, error) {
+	if len(c.ukeys) == 0 {
+		return 0, nil
 	}
 
-	return copied, nil
+	jc, err := s.prepareCopyForward(ctx, leaf, keepFrom)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := s.moveSpends(ctx, &jc, keepFrom, c); err != nil {
+		return jc.copied, err
+	}
+
+	s.logCarry(jc)
+
+	return jc.copied, nil
 }

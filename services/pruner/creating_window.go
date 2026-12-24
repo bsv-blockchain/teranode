@@ -15,9 +15,10 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 )
 
-// THE CREATING SWEEP AT LANES. At utxostore_laneMigration=lanes nothing clears unminedSince, so the
-// sweep's query over the whole range [1, tip-minAge) would read every record created since the switch,
-// about 0.8 million more a day on mainnet, to find a few creating ones. At lanes the sweep reads three
+// THE CREATING SWEEP AT LANES. At utxostore_laneMigration=lanes Aerospike keeps unminedSince only on
+// half-written records, besides records an older build wrote, which wrote it on every record, about 0.8
+// million a day on mainnet, and nothing clears theirs. The sweep's query over the whole range
+// [1, tip-minAge) would read all of those to find a few creating ones. At lanes the sweep reads three
 // things instead, all on its own read side: no index, bin or write is added to the transaction path.
 //
 //   - The window: the heights since the last pass's top, less pruner_creatingTxSweepWindowMargin, up to

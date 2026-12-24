@@ -1061,8 +1061,8 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Equal(t, f.stp.txCount.Load(), count, "the pool's count already leaves the dropped descendants out")
 	})
 
-	// At lanes every parent comes in unmined, as nothing clears the mark; one the lane index finds mined
-	// holds nothing, and one it cannot judge holds as the mark says.
+	// At lanes a parent the caller sends as unmined holds nothing if the lane index finds it mined, and
+	// one the index cannot judge holds as the caller says.
 	t.Run("lanes, children of a parent the lane index finds mined", func(t *testing.T) {
 		f := newCapFixtureAt(t, "lanes")
 		f.installLaneIndex(t, capOverPosition)
@@ -1868,6 +1868,81 @@ func TestRunningCapAtLanesJudgesOnBlockAssemblysChainNotTheIndexTip(t *testing.T
 	require.NotContains(t, f.stp.capDropped, stuck)
 }
 
+// At lanes a block can mine a record after the cap judged it unmined and before the store locks it.
+// The move onto that block unlocks it and keeps it out of the pool, for each lock of a drop the cap
+// keeps. A drop over the cap that expires is forgotten still locked, and has no row here.
+func TestRunningCapAtLanesTheMoveUnlocksARecordMinedAsTheLockLands(t *testing.T) {
+	target, root := capTxHash("target"), capTxHash("target-root")
+
+	// expired drops target a full retention below the cap published for block assembly's block
+	expired := func(_ *testing.T, fixture *capFixture) {
+		fixture.stp.RecordReloadCap(capTestTip-1-capTestKeep, fixture.testCap(), capDropsAt(capFreshPosition, target))
+		fixture.stp.RecordReloadCap(capTestTip-1, fixture.testCap(), nil)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// add leaves target where the next block's cap pass locks it
+		add func(*testing.T, *capFixture)
+		// lockCall is the LockUnmined call, counted from 1, that locks target
+		lockCall int
+		// mines is what the racing block mines, and rows the lane positions those take
+		mines []chainhash.Hash
+		rows  []uint64
+	}{
+		{"over the cap", func(t *testing.T, fixture *capFixture) {
+			fixture.pool(t, capTx{target, capTxHash("target-parent"), capOverPosition})
+		}, 1, []chainhash.Hash{target}, []uint64{capOverPosition}},
+		{"a pooled descendant", func(t *testing.T, fixture *capFixture) {
+			fixture.pool(t, capTx{root, capTxHash("root-parent"), capOverPosition}, capTx{target, root, capFreshPosition})
+		}, 2, []chainhash.Hash{root, target}, []uint64{capOverPosition, capFreshPosition}},
+		{"an arrival", func(t *testing.T, fixture *capFixture) {
+			require.Empty(t, fixture.filter(capTx{target, capTxHash("target-parent"), capOverPosition}))
+		}, 1, []chainhash.Hash{target}, []uint64{capOverPosition}},
+		{"an expired drop not over the cap", expired, 1, []chainhash.Hash{target}, []uint64{capFreshPosition}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCapFixtureAt(t, "lanes")
+			tc.add(t, fixture)
+
+			before := fixture.block(t, capTestTip, 2, capTxHash("mined-1"))
+			fixture.indexLags = true
+			mining := fixture.block(t, capTestTip+1, 3, tc.mines...)
+
+			// the racing block's rows reach the index after the judge answered and before the lock
+			calls := 0
+			fixture.store.onLock = func() {
+				calls++
+				if calls != tc.lockCall {
+					return
+				}
+
+				require.False(t, fixture.store.isLocked(target), "not locked yet as the rows land")
+				fixture.indexBlock(t, mining.Header, tc.rows...)
+			}
+
+			fixture.moveForward(t, before)
+
+			view, loaded := fixture.laneIdx.Snapshot().ViewFrom(*mining.Header.Hash())
+			require.True(t, loaded, "the rows landed")
+			require.True(t, view.Lookup(tc.rows[len(tc.rows)-1]).Mined, "the racing block mines target")
+			require.True(t, fixture.store.isLocked(target), "judged unmined, so the lock landed")
+
+			fixture.moveForward(t, mining)
+
+			require.False(t, fixture.store.isLocked(target), "target unlocked by the move onto the block that mined it")
+			fixture.requireInPool(t, false, target)
+			require.NotContains(t, fixture.stp.capDropped, target)
+
+			for _, hash := range tc.mines {
+				require.False(t, fixture.store.isLocked(hash), "%s unlocked by the move onto the block that mined it", hash)
+				fixture.requireInPool(t, false, hash)
+				require.NotContains(t, fixture.stp.capDropped, hash)
+			}
+		})
+	}
+}
+
 // At lanes a dropped hash is judged by the lane index at expiry and on arrival: one a block of block
 // assembly's chain mined is forgotten and unlocked, as the block's mined write unlocks it below lanes,
 // and one the index cannot judge is kept. A queued unlock runs with no cap published too.
@@ -1913,6 +1988,195 @@ func TestRunningCapAtLanesForgetsAndUnlocksADropTheLaneIndexFindsMined(t *testin
 
 		f.stp.readmitCapDrops(t.Context(), nil)
 		require.False(t, f.store.isLocked(late), "and unlocked, with no cap published")
+	})
+}
+
+// At lanes a dropped transaction rejoins by its lane position: a fork block that took it, else the side
+// of the next rule change it was handed out on; just past the last change only the fork block counts. A
+// grant read that fails, hangs or cannot judge fails the pass; an unread fork row makes only its own wait.
+func TestRunningCapAtLanesReadmitsByTheEraOfThePosition(t *testing.T) {
+	granted := func(grants []lane.CapGrant, unknown ...uint8) func() (*lane.Cap, error) {
+		return func() (*lane.Cap, error) { return &lane.Cap{Grants: grants, Unknown: unknown}, nil }
+	}
+	noBlock := func() (*lane.Cap, error) { return nil, errors.NewNotFoundError("no block is stored that high") }
+	failed := func() (*lane.Cap, error) { return nil, errors.NewStorageError("read failed") }
+	grant := []lane.CapGrant{{Lane: capTestLane, First: capTestFirst + 100}}
+	noCap := func() (*lane.Cap, error) { return nil, nil }
+
+	// the one row that sets no reader at all
+	const noReader = "no lane cap reader"
+
+	for _, c := range []struct {
+		name string
+		era  txEra
+		// read answers the grant read, nil when none may be made
+		read  func() (*lane.Cap, error)
+		reads int
+		// want is for positions 150, 210, 220 (taken by a fork block at height 1) and 160 (taken by
+		// a fork block at height 150)
+		want    []bool
+		wantErr string
+	}{
+		// the tip is within the retention of the activation: only a fork block inside the era admits
+		{"activation below the tip", txEra{lo: 101, hi: lastEraHi}, granted(grant), 0, []bool{false, false, false, true}, ""},
+		{"activation below the tip, a failing read", txEra{lo: 101, hi: lastEraHi}, failed, 0, []bool{false, false, false, true}, ""},
+		{"activation past the retention", txEra{lo: 90, hi: lastEraHi}, nil, 0, []bool{true, true, false, true}, ""},
+		{"activation the retention below the tip", txEra{lo: capTestTip + 2 - capTestRetention, hi: lastEraHi}, nil, 0, []bool{true, true, false, true}, ""},
+		{"activation one short of the retention", txEra{lo: capTestTip + 3 - capTestRetention, hi: lastEraHi}, nil, 0, []bool{false, false, false, true}, ""},
+		{"activation above the tip", txEra{lo: 0, hi: 200}, granted(grant), 1, []bool{true, false, true, true}, ""},
+		{"another lane unknown", txEra{lo: 0, hi: 200}, granted(grant, capTestLane+1), 1, []bool{true, false, true, true}, ""},
+		{"unknown lane", txEra{lo: 0, hi: 200}, granted(nil, capTestLane), 1, nil, fmt.Sprintf("lane %d", capTestLane)},
+		{"no grant", txEra{lo: 0, hi: 200}, granted(nil), 1, []bool{false, false, true, true}, ""},
+		{"no block past the activation", txEra{lo: 0, hi: 200}, noBlock, 1, []bool{true, true, true, true}, ""},
+		{"failed read", txEra{lo: 0, hi: 200}, failed, 1, nil, "read failed"},
+		{"a read with no cap", txEra{lo: 0, hi: 200}, noCap, 1, nil, "no lane cap returned"},
+		{"no reader", txEra{lo: 0, hi: 200}, nil, 0, nil, noReader},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixtureAt(t, "lanes")
+
+			positions := []uint64{capFreshPosition, capFreshPosition + 60, capFreshPosition + 70, capFreshPosition + 10}
+			for i, height := range []uint32{1, 150} {
+				require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: 5000 + height, Height: height, Hash: chainhash.HashH([]byte{byte(height)}), Parent: *f.tip.HashPrevBlock}, capRows(t, positions[2+i])))
+			}
+
+			require.NoError(t, f.laneIdx.SetTip(*f.tip.Hash()))
+
+			order := make([]chainhash.Hash, len(positions))
+			drops := make([]capDrop, len(positions))
+
+			for i, pos := range positions {
+				order[i] = createCapRecord(t, f.store.Store, byte(0x81+i), pos)
+				drops[i] = capDrop{inpoints: &subtreepkg.TxInpoints{}}
+			}
+
+			var reads int
+
+			f.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+				reads++
+
+				if c.read == nil {
+					return nil, errors.NewStorageError("no grant read expected")
+				}
+
+				return c.read()
+			}
+
+			if c.wantErr == noReader {
+				f.stp.laneCapRead = nil
+			}
+
+			f.stp.txEra.Store(&c.era)
+
+			ok, _, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+			if c.wantErr != "" {
+				require.ErrorContains(t, err, c.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NoError(t, retry)
+			require.Equal(t, c.want, ok)
+			require.Equal(t, c.reads, reads, "one read for the bound, however many transactions, and none in the window")
+		})
+	}
+
+	t.Run("a grant read that never answers", func(t *testing.T) {
+		shortCapStoreTimeout(t)
+
+		f := newCapFixtureAt(t, "lanes")
+		f.installLaneIndex(t, capOverPosition)
+
+		// the parent is mined by its position; its dropped child is noted to rejoin
+		parent := createCapRecord(t, f.store.Store, 0x81, capOverPosition)
+		child := createCapRecord(t, f.store.Store, 0x82, capFreshPosition)
+		childDrop := capDropsAt(capFreshPosition, child)
+		childDrop[child].TxInpoints = capInpoints(parent)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), childDrop)
+		require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{child}, true))
+
+		f.stp.droppedMu.Lock()
+		f.stp.noteCapReadmitLocked(parent, 0)
+		f.stp.droppedMu.Unlock()
+
+		var answers atomic.Bool
+
+		f.stp.laneCapRead = func(ctx context.Context, _ *chainhash.Hash, _ uint32) (*lane.Cap, error) {
+			if !answers.Load() {
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			}
+
+			return &lane.Cap{Grants: grant}, nil
+		}
+		f.stp.txEra.Store(&txEra{lo: 0, hi: 200})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan struct{})
+
+		go func() {
+			defer close(done)
+			f.stp.readmitCapDrops(ctx, f.capView(capTestTip+1))
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-done
+			require.Fail(t, "the grant read ran past the store deadline")
+		}
+
+		f.requireInPool(t, false, child)
+		require.Contains(t, f.stp.capDropped, child)
+
+		answers.Store(true)
+		f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
+
+		f.requireInPool(t, true, child)
+		require.False(t, f.store.isLocked(child))
+	})
+
+	t.Run("a spilled fork row", func(t *testing.T) {
+		f := newCapFixtureAt(t, "lanes")
+
+		// only the fork block's row can admit the position, above the row's first hole
+		spilled := capRows(t, capFreshPosition+20, capFreshPosition+22)
+		over := lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) { return spilled, nil }, time.Second)
+		f.laneIdx, f.laneIDs = lane.NewIndexWithOverflow(lanetest.Depth, over), 0
+		f.indexBlock(t, f.tip, lane.Pack(capTestLane, 1))
+		require.NoError(t, f.laneIdx.AddBlock(lane.IndexBlock{ID: 5150, Height: 150, Hash: chainhash.HashH([]byte("fork")), Parent: *f.tip.HashPrevBlock}, spilled))
+		require.NoError(t, f.laneIdx.SetTip(*f.tip.Hash()))
+		lanereader.InstallIndex(ulogger.TestLogger{}, f.laneIdx)
+
+		order := []chainhash.Hash{
+			createCapRecord(t, f.store.Store, 0x81, capFreshPosition+60),
+			createCapRecord(t, f.store.Store, 0x82, capFreshPosition+22),
+		}
+		drops := []capDrop{{inpoints: &subtreepkg.TxInpoints{}}, {inpoints: &subtreepkg.TxInpoints{}}}
+
+		f.stp.laneCapRead = func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+			return nil, errors.NewStorageError("nothing reads the grants just past the activation")
+		}
+		f.stp.txEra.Store(&txEra{lo: 101, hi: lastEraHi})
+
+		ok, waiting, retry, err := f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+		require.NoError(t, err)
+		require.NoError(t, retry)
+		require.Equal(t, []bool{false, false}, ok)
+		require.Equal(t, []bool{false, true}, waiting, "only the one whose fork row is unread waits")
+
+		require.NoError(t, over.Wait(t.Context()))
+
+		ok, waiting, retry, err = f.stp.capReadmittable(t.Context(), capTestTip+2, order, drops, nil)
+		require.NoError(t, err)
+		require.NoError(t, retry)
+		require.Equal(t, []bool{false, true}, ok, "the next pass dates it by the fork block")
+		require.Equal(t, []bool{false, false}, waiting)
 	})
 }
 
