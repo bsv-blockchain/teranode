@@ -1620,7 +1620,7 @@ type modelActions func(m *modelMachine) map[string]func()
 // RandomOperations runs operations one at a time, so each has one right answer and a failure
 // shrinks. The one pair it submits together has the same right answer in either order.
 func RandomOperations(t *testing.T, b ModelBackend) {
-	// Each seed was picked because its one run fails on a patch in stores/utxo/sql/testdata/mutants.
+	// Picked from a scan in which each seed's run failed on a patch in stores/utxo/sql/testdata/mutants.
 	// Pick new ones when the generator changes.
 	runModel(t, b, 80, []uint64{110, 134, 93, 67, 54}, func(m *modelMachine) map[string]func() {
 		return map[string]func(){
