@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -73,7 +74,7 @@ func conflictingIndexTx(t *testing.T, parent *bt.Tx, vouts []uint32, outputs int
 }
 
 // conflictingIndexParent creates and stores a transaction with n outputs to spend.
-func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, seed, n int) *bt.Tx {
+func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, seed, n int, opts ...utxo.CreateOption) *bt.Tx {
 	t.Helper()
 
 	parent := bt.NewTx()
@@ -83,7 +84,7 @@ func conflictingIndexParent(t *testing.T, ctx context.Context, store *teranode_a
 		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
 	}
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := store.Create(ctx, parent, 100, opts...)
 	require.NoError(t, err)
 
 	return parent
@@ -526,13 +527,35 @@ func TestSetConflictingWritesEveryRecordOrSaysSo(t *testing.T) {
 			LockingScript: other.Outputs[0].LockingScript, Satoshis: other.Outputs[0].Satoshis}))
 		f.spend(loser)
 
-		// A bin that is no list refuses the append.
-		require.NoError(t, f.client.PutBins(nil, key(t, parent, 0), aerospike.NewBin(fields.ConflictingChildren.String(), "not a list")))
+		// An overloaded device refuses this parent's write for now, and lets the others through.
+		refused := key(t, parent, 0)
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			sent := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+			for _, record := range records {
+				if write, ok := record.(*aerospike.BatchWrite); ok && write.Key.Equals(refused) {
+					write.BatchRec().ResultCode = types.DEVICE_OVERLOAD
+					write.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.DEVICE_OVERLOAD}
+
+					continue
+				}
+
+				sent = append(sent, record)
+			}
+
+			if len(sent) == 0 {
+				return nil
+			}
+
+			return f.client.Client.BatchOperate(policy, sent)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
 
 		hashes := []chainhash.Hash{*loser.TxIDChainHash()}
 		_, _, err := f.store.SetConflicting(f.ctx, hashes, true)
 		require.Error(t, err)
 		require.NotEqual(t, true, f.record(loser, 0)[fields.Conflicting.String()], "the loser is not marked")
+		f.store.SetBatchOperateFn(nil)
 
 		require.NoError(t, f.store.DeleteComplete(f.ctx, parent.TxIDChainHash()))
 

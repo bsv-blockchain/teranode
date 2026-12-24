@@ -1605,8 +1605,10 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 //
 // The claimed record of a conflict loser (loserSince) whose inputs are not yet free owns a spend
 // whose output's slot holds its lane position, the spend of an input whose slot move it lists as
-// owed, and one recorded at or after loserSince. The create that follows finds the record and
-// finishes its removal. Any other rolling-back record owns none.
+// owed, and one recorded at or after loserSince. loserSince is the height of the claim: the slot and
+// the owed list tell the loser's own spends, and a spend recorded at or after loserSince was made
+// while the claim was open, by a block that brought the transaction back. The create that follows
+// finds the record and finishes its removal. Any other rolling-back record owns none.
 func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	switch {
 	case state.absent, state.hold:

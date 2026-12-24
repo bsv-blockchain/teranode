@@ -389,7 +389,9 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 // height below which a recorded spend stays (utxo.KeepBelowHeight), or 0 when ctx carries no
 // create-first reversal guard. The store reads the unminedSince of the tentative record being
 // rolled back, which is the height the record was created at, or on the claim of a conflict
-// loser's removal its loserSince, since the claim replaces unminedSince. A record that is gone, or
+// loser's removal its loserSince, which is the height of the claim: the loser's own spends are told
+// by the slot or the owed list (splitOwnSpends), and a spend recorded at or after loserSince was made
+// while the claim was open, by a block that brought the transaction back. A record that is gone, or
 // one that carries none, leaves the age rule alone to decide. A read that fails fails the unspend,
 // so no spend is cleared that the guard could not judge. loser reports that the record is a conflict
 // loser at lanes: it is conflicting, or the claim of a loser's removal is on it.

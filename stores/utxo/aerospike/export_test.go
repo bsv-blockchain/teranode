@@ -217,13 +217,19 @@ type SpenderState struct {
 	HasUnminedSince bool
 	UnminedSince    int
 	MarkOwed        bool
+	HasLoserSince   bool
+	LoserSince      int
+	LanePosition    uint64
 }
 
-// SpenderOwnsSpend runs spenderOwnsSpend for a match recorded at recordedHeight.
-func SpenderOwnsSpend(st SpenderState, recordedHeight uint32, hasRecordedHeight bool) bool {
+// SpenderOwnsSpend runs spenderOwnsSpend for a match recorded at recordedHeight, in an output whose
+// slot holds slotPosition, or none when it is 0.
+func SpenderOwnsSpend(st SpenderState, recordedHeight uint32, hasRecordedHeight bool, slotPosition uint64) bool {
 	return spenderOwnsSpend(
-		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince, markOwed: st.MarkOwed},
-		&batchSpend{recordedHeight: recordedHeight, hasRecordedHeight: hasRecordedHeight},
+		creatingState{absent: st.Absent, creating: st.Creating, rollingBack: st.RollingBack, hold: st.Hold, hasUnminedSince: st.HasUnminedSince, unminedSince: st.UnminedSince, markOwed: st.MarkOwed,
+			hasLoserSince: st.HasLoserSince, loserSince: st.LoserSince, lanePosition: st.LanePosition},
+		&batchSpend{recordedHeight: recordedHeight, hasRecordedHeight: hasRecordedHeight,
+			spend: &utxo.Spend{SlotLaneHeld: slotPosition != 0, SlotLanePosition: slotPosition}},
 	)
 }
 

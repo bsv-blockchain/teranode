@@ -54,9 +54,9 @@ func TestSpendsMadeByAnswersWithoutTheTransaction(t *testing.T) {
 // chosen over reading the transaction and filling in its blanks.
 //
 // This store throws away transaction bytes after a couple of days but keeps a transaction that
-// lost a double-spend indefinitely, because it may still need promoting. Anything that works by
-// reading the transaction stops working at that horizon, silently. The two sources this uses do
-// not age out on that schedule.
+// lost a double-spend until it is due and has no child with a record, because it may still need
+// promoting. Anything that works by reading the transaction stops working at that horizon,
+// silently. The two sources this uses do not age out on that schedule.
 func TestSpendsMadeByStillAnswersOnceTheTransactionHasAgedOut(t *testing.T) {
 	parallelOnOwnDatabase(t)
 

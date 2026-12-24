@@ -40,6 +40,10 @@ const (
 	Conflicting FieldName = "conflicting"
 	// ConflictingChildren contains transactions that spend from this conflicting transaction
 	ConflictingChildren FieldName = "conflictingCs" // bin Fieldname can only be max 15 chars in aerospike
+	// ConflictingChildrenFull is set once a parent's record is so large that a later child's name could
+	// be refused (Aerospike, at utxostore_laneMigration lanes). A conflict loser that carries it may
+	// have a child its ConflictingChildren list does not name, so the pruner never removes it.
+	ConflictingChildrenFull FieldName = "childrenFull"
 	// Locked indicates whether the transaction outputs are marked as locked, and therefor not spendable
 	Locked FieldName = "locked"
 	// Creating indicates the transaction is in the process of being created (multi-record 2-phase commit)
@@ -105,9 +109,9 @@ const (
 	// When nil/not set, it indicates the transaction has been mined.
 	// This field replaces the combination of NotMined and StoredAtHeight for unmined transactions.
 	UnminedSince FieldName = "unminedSince"
-	// LoserSince is the unminedSince a conflict loser held when the claim of its removal replaced it
-	// with the height of the claim (Aerospike, at utxostore_laneMigration lanes). Its presence on a
-	// rolling-back record says the claim is a loser's.
+	// LoserSince is the height of the claim of a conflict loser's removal (Aerospike, at
+	// utxostore_laneMigration lanes). Its presence on a rolling-back record says the claim is a
+	// loser's.
 	LoserSince FieldName = "loserSince"
 	// PreserveUntil specifies a block height until which a transaction should be preserved from deletion.
 	// When set, it overrides DeleteAtHeight - the transaction won't be deleted until after this height.

@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"slices"
 	"sync"
@@ -601,39 +602,76 @@ func (f *lanesLosers) spenderOf(tx *bt.Tx, vout uint32) *chainhash.Hash {
 }
 
 // At lanes a double spend loser and its child are both deleted once due, the child first, so no
-// record keeps a position no record holds.
+// record keeps a position no record holds. A loser needs no unminedSince for it.
 func TestPrunerDeletesLoserAndItsChildAtLanes(t *testing.T) {
-	f := newLanesLosers(t)
-	control := f.settledControl()
+	for _, tc := range []struct {
+		name string
+		// noUnminedSince takes the bin off both losers before the pass.
+		noUnminedSince bool
+		// noWinnerSlot takes the slot bin off the parent whose output the winner took.
+		noWinnerSlot bool
+	}{
+		{name: "as stored"},
+		{name: "with no unminedSince", noUnminedSince: true},
+		{name: "with no slot where the winner spends", noWinnerSlot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLanesLosers(t)
+			control := f.settledControl()
 
-	positions := doubleSpendPositions{parentP: f.position(), parentQ: f.position(), loser: f.position(), winner: f.position()}
-	parentP, parentQ, loser, winner := storeDoubleSpend(t, f.ctx, f.store, positions,
-		utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
-	f.copies.Add(parentP, parentQ, loser, winner)
+			positions := doubleSpendPositions{parentP: f.position(), parentQ: f.position(), loser: f.position(), winner: f.position()}
+			parentP, parentQ, loser, winner := storeDoubleSpend(t, f.ctx, f.store, positions,
+				utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
+			f.copies.Add(parentP, parentQ, loser, winner)
 
-	child := laneChild(t, loser, 0)
-	f.spend(child)
-	f.agree("the fixture")
+			child := laneChild(t, loser, 0)
+			f.spend(child)
+			f.agree("the fixture")
 
-	winDoubleSpend(t, f.ctx, f.store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
-	f.agree("ProcessConflicting")
+			winDoubleSpend(t, f.ctx, f.store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
+			f.agree("ProcessConflicting")
 
-	for _, tx := range []*bt.Tx{loser, child} {
-		require.Equal(t, true, f.record(tx, 0)[fields.Conflicting.String()], "fixture: a loser")
+			// The uncontested input is free with an empty slot, which keeps no loser.
+			require.Nil(t, f.spenderOf(parentQ, 0), "fixture: the uncontested input is free")
+			require.Equal(t, lane.None, slotLanes(t, f.record(parentQ, 0)[fields.SpendingLanePositions.String()])[0], "fixture: its slot is empty")
+
+			if tc.noWinnerSlot {
+				require.Equal(t, winner.TxIDChainHash(), f.spenderOf(parentP, 0), "fixture: the winner took the contested input")
+
+				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), parentP.TxIDChainHash().CloneBytes())
+				require.NoError(t, err)
+				require.NoError(t, f.client.PutBins(nil, key, aerospike.NewBin(fields.SpendingLanePositions.String(), nil)))
+				// The check of the copies would report the slot just removed.
+				f.copies.Confirmed(parentP, 0)
+			}
+
+			for _, tx := range []*bt.Tx{loser, child} {
+				require.Equal(t, true, f.record(tx, 0)[fields.Conflicting.String()], "fixture: a loser")
+
+				if !tc.noUnminedSince {
+					continue
+				}
+
+				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+				require.NoError(t, err)
+				require.NoError(t, f.client.PutBins(nil, key, aerospike.NewBin(fields.UnminedSince.String(), nil)))
+				require.Nil(t, f.record(tx, 0)[fields.UnminedSince.String()], "fixture: the loser has no unminedSince")
+			}
+
+			f.prune()
+
+			require.Nil(t, f.record(control, 0), "control: the pass deletes a settled record")
+			f.requireRemoved(loser, "the loser")
+			f.requireRemoved(child, "the loser's child")
+
+			for _, parent := range []*bt.Tx{parentP, parentQ} {
+				f.requireNotListed(parent, loser)
+				f.requireNotListed(parent, child)
+			}
+
+			require.Nil(t, f.spenderOf(parentQ, 0), "the uncontested output stays free")
+		})
 	}
-
-	f.prune()
-
-	require.Nil(t, f.record(control, 0), "control: the pass deletes a settled record")
-	f.requireRemoved(loser, "the loser")
-	f.requireRemoved(child, "the loser's child")
-
-	for _, parent := range []*bt.Tx{parentP, parentQ} {
-		f.requireNotListed(parent, loser)
-		f.requireNotListed(parent, child)
-	}
-
-	require.Nil(t, f.spenderOf(parentQ, 0), "the uncontested output stays free")
 }
 
 // atPruneHeight moves the store to loserPruneHeight for the rest of t, so what is written from here
@@ -730,8 +768,8 @@ func TestPrunerDeletesAChainOfLosersInOnePassAtLanes(t *testing.T) {
 	})
 }
 
-// A loser stays, at its position, while a block holds that position, the lane index cannot say that
-// none does, or the loser has no unminedSince.
+// A loser stays, at its position, while a block holds that position or the lane index cannot say
+// that none does.
 func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 	f := newLanesLosers(t)
 	base := lanecopies.LaneIndexOptions{Tip: loserIndexTip, Taken: loserIndexTaken()}
@@ -741,6 +779,30 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 		change(&opts)
 
 		return opts
+	}
+
+	// noSlot is a due loser of two mined parents, the second of which has lost its slot bin.
+	noSlot := func(position uint64) (*bt.Tx, func()) {
+		first, second := f.minedParent(1), f.minedParent(1)
+		loser := loserSpending(f.t, first, 1)
+		require.NoError(f.t, loser.FromUTXOs(&bt.UTXO{TxIDHash: second.TxIDChainHash(), Vout: 0,
+			LockingScript: second.Outputs[0].LockingScript, Satoshis: second.Outputs[0].Satoshis}))
+		f.spendAt(loser, position)
+		f.setConflicting(true, loser)
+		f.agree("marking a loser")
+
+		key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), second.TxIDChainHash().CloneBytes())
+		require.NoError(f.t, err)
+		require.NoError(f.t, f.client.PutBins(nil, key, aerospike.NewBin(fields.SpendingLanePositions.String(), nil)))
+		// The check of the copies would report the slot just removed.
+		f.copies.Confirmed(second, 0)
+
+		return loser, func() {
+			for _, parent := range []*bt.Tx{first, second} {
+				require.Equal(f.t, loser.TxIDChainHash(), f.spenderOf(parent, 0), "a parent still names the loser")
+				f.requireListed(parent, loser)
+			}
+		}
 	}
 
 	for _, tc := range []struct {
@@ -754,8 +816,8 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 		pushed, twice bool
 		// proves checks that the installed index answers as the row's name says.
 		proves func(t *testing.T, r *lanereader.Reader, position uint64)
-		// change edits the loser's record through raw bins.
-		change func(t *testing.T, loser *bt.Tx)
+		// loser is the row's loser when it is not dueLoserAt's, and what else to require of it.
+		loser func(position uint64) (*bt.Tx, func())
 	}{
 		{name: "mined on the main chain", position: f.position, judgesOthers: true, pushed: true, twice: true,
 			index: func(position uint64) lanecopies.LaneIndexOptions {
@@ -784,18 +846,6 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 				verdict := r.PruneJudge(lanereader.PruneStoreAerospike).Retire(position, false, loserPruneHeight)
 				require.Equal(t, lanereader.ReasonNotLoaded, verdict.Reason, "fixture: the pruner's judge has not loaded the position")
 			}},
-		{name: "with no unminedSince", position: f.position, judgesOthers: true, pushed: true,
-			index: func(uint64) lanecopies.LaneIndexOptions { return base },
-			change: func(t *testing.T, loser *bt.Tx) {
-				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
-				require.NoError(t, err)
-				require.NoError(t, f.client.PutBins(nil, key, aerospike.NewBin(fields.UnminedSince.String(), aerospike.NewNullValue())))
-				require.Nil(t, f.record(loser, 0)[fields.UnminedSince.String()], "fixture: the loser has no unminedSince")
-			},
-			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
-				mined, _ := r.MinedOnMainChain(position)
-				require.False(t, mined, "fixture: no block holds the position")
-			}},
 		{name: "index behind the prune height", position: f.position,
 			index: func(uint64) lanecopies.LaneIndexOptions {
 				return with(func(o *lanecopies.LaneIndexOptions) { o.Tip = loserPruneHeight - 100 })
@@ -810,27 +860,41 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 			proves: func(t *testing.T, r *lanereader.Reader, _ uint64) {
 				require.Positive(t, r.Snapshot().MainBlocksWithoutRows(), "fixture: a main chain block has no rows")
 			}},
+		{name: "a spent output with no slot on its parent", position: f.position, judgesOthers: true, pushed: true, twice: true,
+			loser: noSlot,
+			index: func(uint64) lanecopies.LaneIndexOptions { return base },
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				mined, reason := r.MinedOnMainChain(position)
+				require.False(t, mined, "fixture: only the slot keeps it: %s", reason)
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f.use(t)
 			lanecopies.InstallLaneIndex(t, base)
 
 			position := tc.position()
-			_, loser, _ := f.dueLoserAt(1, position)
+
+			var (
+				loser *bt.Tx
+				also  = func() {}
+			)
+
+			if tc.loser != nil {
+				loser, also = tc.loser(position)
+			} else {
+				_, loser, _ = f.dueLoserAt(1, position)
+			}
 
 			var control *bt.Tx
 			if tc.judgesOthers {
 				_, control, _ = f.dueLoser(1)
 			}
 
-			if tc.change != nil {
-				tc.change(t, loser)
-			}
-
 			lanecopies.InstallLaneIndex(t, tc.index(position))
 			tc.proves(t, lanereader.Current(), position)
 			f.prune()
 			f.requireKept(loser, position, "the loser")
+			also()
 
 			if tc.judgesOthers {
 				f.requireRemoved(control, "control: a loser no block holds")
@@ -1017,6 +1081,251 @@ func TestPrunerDropsAConflictingChildWithNoRecordAtLanes(t *testing.T) {
 		require.Contains(t, f.conflictingChildren(loser), child.TxIDChainHash().String(), "the name stays")
 		require.NotNil(t, f.record(child, 0), "the child is stored")
 	})
+}
+
+// At lanes a parent whose record grew near the server's limit is marked childrenFull and is not
+// removed as a loser, since a child it could not name may have a record.
+func TestPrunerKeepsALoserWhoseListIsFullAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+	listBin, fullBin := fields.ConflictingChildren.String(), fields.ConflictingChildrenFull.String()
+
+	keyOf := func(tx *bt.Tx) *aerospike.Key {
+		key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		return key
+	}
+
+	// grow appends count random names to the list of tx.
+	grow := func(tx *bt.Tx, count int) aerospike.Error {
+		names := make([]interface{}, count)
+
+		for i := range names {
+			name := make([]byte, chainhash.HashSize)
+			_, err := rand.Read(name)
+			require.NoError(t, err)
+
+			names[i] = name
+		}
+
+		_, err := f.client.Operate(nil, keyOf(tx), aerospike.ListAppendOp(listBin, names...))
+
+		return err
+	}
+
+	// create stores a conflicting record for tx, late enough not to be due at the prune.
+	create := func(tx *bt.Tx) error {
+		require.NoError(t, f.store.SetBlockHeight(1800))
+		_, _, err := f.store.SpendAndCreate(f.ctx, tx, 1800, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+			utxo.WithLanePosition(f.position()))
+		require.NoError(t, f.store.SetBlockHeight(1000))
+
+		return err
+	}
+
+	store := func(tx *bt.Tx) {
+		require.NoError(t, create(tx))
+		f.copies.Add(tx)
+	}
+
+	// child stores a conflicting spend of output 0 of parent.
+	child := func(parent *bt.Tx) *bt.Tx {
+		tx := uniqueTx(laneChild(t, parent, 0))
+		store(tx)
+
+		return tx
+	}
+
+	// namedParent is a mined parent whose list was grown to about 700 KB, or not at all.
+	namedParent := func(names int) *bt.Tx {
+		parent := f.minedParent(1)
+
+		if names > 0 {
+			require.NoError(t, grow(parent, names))
+		}
+
+		return parent
+	}
+
+	const nearFull = 20_000
+
+	// Both name writes mark: the create of a conflicting child, and SetConflicting.
+	for _, tc := range []struct {
+		name  string
+		names int
+		want  interface{}
+	}{
+		{name: "ordinary size"},
+		{name: "near the limit", names: nearFull, want: 1},
+	} {
+		created := namedParent(tc.names)
+		child(created)
+		require.Equal(t, tc.want, f.record(created, 0)[fullBin], "a child's create, parent of %s", tc.name)
+
+		marked := namedParent(tc.names)
+		spender := loserSpending(t, marked, 1)
+		f.spend(spender)
+		f.setConflicting(true, spender)
+		require.Equal(t, tc.want, f.record(marked, 0)[fullBin], "SetConflicting, parent of %s", tc.name)
+	}
+
+	parent := loserSpending(t, f.minedParent(1), 1)
+	position := f.spend(parent)
+
+	require.NoError(t, grow(parent, nearFull))
+	first := child(parent)
+	require.Contains(t, f.conflictingChildren(parent), first.TxIDChainHash().String())
+	require.Equal(t, 1, f.record(parent, 0)[fullBin], "the parent is marked")
+
+	// fill appends names until the server refuses even one more.
+	fill := func(tx *bt.Tx) {
+		for count, added := 4096, 0; count > 0; {
+			err := grow(tx, count)
+			if err == nil {
+				added += count
+				require.Less(t, added, 100_000, "fixture: the server limits the record")
+
+				continue
+			}
+
+			require.True(t, err.Matches(types.RECORD_TOO_BIG), "%v", err)
+			count /= 2
+		}
+	}
+
+	fill(parent)
+	second := child(parent)
+	require.NotNil(t, f.record(second, 0), "the second child is stored")
+	require.NotContains(t, f.conflictingChildren(parent), second.TxIDChainHash().String(), "the parent cannot take its name")
+
+	// With a second parent the batch answers for each record, not for the whole call.
+	other := f.minedParent(1)
+	third := uniqueTx(laneChild(t, parent, 0))
+	require.NoError(t, third.FromUTXOs(&bt.UTXO{TxIDHash: other.TxIDChainHash(), Vout: 0,
+		LockingScript: other.Outputs[0].LockingScript, Satoshis: other.Outputs[0].Satoshis}))
+	store(third)
+	require.NotContains(t, f.conflictingChildren(parent), third.TxIDChainHash().String(), "the parent cannot take its name")
+	f.requireListed(other, third)
+
+	// A list bin that is no list refuses the append too.
+	broken := f.minedParent(1)
+	require.NoError(t, f.client.PutBins(nil, keyOf(broken), aerospike.NewBin(listBin, "not a list")))
+	require.NotNil(t, f.record(child(broken), 0), "the child of a parent with no list is stored")
+
+	const recordLimit = 1 << 20
+
+	recordSize := func(tx *bt.Tx) int {
+		rec, err := f.client.Operate(nil, keyOf(tx), aerospike.ExpReadOp("size", aerospike.ExpRecordSize(), aerospike.ExpReadFlagDefault))
+		require.NoError(t, err)
+
+		return rec.Bins["size"].(int)
+	}
+
+	pad := func(tx *bt.Tx, length int) {
+		require.NoError(t, f.client.PutBins(nil, keyOf(tx), aerospike.NewBin("pad", make([]byte, length))))
+	}
+
+	// fullUnmarked is a spender whose list was filled without the store, so it has no mark, with free
+	// bytes left under the server's limit: too few for a name. The mark takes 16.
+	fullUnmarked := func(free int) (tx *bt.Tx, position uint64) {
+		tx = loserSpending(t, f.minedParent(1), 1)
+		position = f.spend(tx)
+
+		pad(tx, 33)
+		fill(tx)
+		pad(tx, 33+recordLimit-recordSize(tx)-free)
+		require.Equal(t, recordLimit-free, recordSize(tx), "fixture: the room left in the record")
+
+		err := grow(tx, 1)
+		require.Error(t, err, "fixture: no room for a name")
+		require.True(t, err.Matches(types.RECORD_TOO_BIG), "%v", err)
+		require.Nil(t, f.record(tx, 0)[fullBin], "fixture: the store never named a child of it")
+
+		return tx, position
+	}
+
+	requireUnfinished := func(tx *bt.Tx) {
+		bins := f.record(tx, 0)
+		require.True(t, bins == nil || bins[fields.Creating.String()] != nil, "no finished child is left")
+	}
+
+	// The refused name write is followed by one of the mark alone.
+	unmarked, unmarkedPosition := fullUnmarked(16)
+	unnamed := child(unmarked)
+	require.NotContains(t, f.conflictingChildren(unmarked), unnamed.TxIDChainHash().String(), "the parent cannot take its name")
+	require.Equal(t, 1, f.record(unmarked, 0)[fullBin], "the parent is marked")
+
+	// markWrite runs before, then answers with its error, for the write of the mark alone to tx.
+	markWrite := func(tx *bt.Tx, before func() aerospike.Error) {
+		key := keyOf(tx)
+
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				if write, ok := record.(*aerospike.BatchWrite); ok && write.Key.Equals(key) && len(write.Ops) == 1 {
+					if err := before(); err != nil {
+						return err
+					}
+				}
+			}
+
+			return f.client.Client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+	}
+
+	// A mark write that does not answer fails the create, and the retry marks.
+	retried, _ := fullUnmarked(16)
+	lost := uniqueTx(laneChild(t, retried, 0))
+	markWrite(retried, func() aerospike.Error { return &aerospike.AerospikeError{ResultCode: types.TIMEOUT} })
+	err := create(lost)
+	require.Error(t, err)
+	require.False(t, utxo.IsCreateOutcomeUnknown(err), "the parent refused the name for certain")
+	f.store.SetBatchOperateFn(nil)
+	requireUnfinished(lost)
+	require.Nil(t, f.record(retried, 0)[fullBin])
+	require.NoError(t, f.store.NameConflictingChild(f.ctx, lost))
+	require.Equal(t, 1, f.record(retried, 0)[fullBin], "a roll-forward's name write marks the parent")
+
+	// A parent that the mark write's filter refuses did not take the name.
+	gone, _ := fullUnmarked(16)
+	rolledBack := uniqueTx(laneChild(t, gone, 0))
+	markWrite(gone, func() aerospike.Error {
+		require.NoError(t, f.client.PutBins(nil, keyOf(gone), aerospike.NewBin(fields.Creating.String(), true)))
+
+		return nil
+	})
+	require.ErrorContains(t, create(rolledBack), "did not take its name")
+	f.store.SetBatchOperateFn(nil)
+	f.requireNotStored(rolledBack, "the child of a parent that became unfinished")
+
+	// With no room for the mark either, the create fails and no child is stored without it.
+	packed, _ := fullUnmarked(0)
+	blocked := uniqueTx(laneChild(t, packed, 0))
+	require.ErrorContains(t, create(blocked), "RECORD_TOO_BIG")
+	requireUnfinished(blocked)
+	require.Nil(t, f.record(packed, 0)[fullBin])
+
+	for _, tx := range []*bt.Tx{parent, unmarked} {
+		require.NoError(t, f.client.PutBins(nil, keyOf(tx), aerospike.NewBin(listBin, []interface{}{})))
+	}
+
+	f.setConflicting(true, parent, unmarked)
+	f.agree("marking the full parents")
+	_, control, _ := f.dueLoser(1)
+
+	f.prune()
+
+	f.requireRemoved(control, "control: a loser with no mark")
+	f.requireKept(parent, position, "the parent whose list was full")
+	require.NotNil(t, f.record(second, 0), "the child it could not name keeps its record")
+	f.requireKept(unmarked, unmarkedPosition, "the parent marked by the write of the mark alone")
+	require.NotNil(t, f.record(unnamed, 0), "the child it could not name keeps its record")
+
+	// A loser whose list bin is no list is kept too: its claim is refused.
+	_, unlisted, unlistedPosition := f.dueLoser(1)
+	require.NoError(t, f.client.PutBins(nil, keyOf(unlisted), aerospike.NewBin(listBin, "not a list")))
+	f.prune()
+	f.requireKept(unlisted, unlistedPosition, "the loser whose list is no list")
 }
 
 // A loser with outputs on page records carries the flag on every page, loses no page behind when it
@@ -1249,7 +1558,8 @@ func (f *lanesLosers) onFirstHold(tx *bt.Tx, do func()) *atomic.Bool {
 
 	f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		for _, record := range records {
-			if write, ok := record.(*aerospike.BatchWrite); ok && write.Key.Equals(key) && ran.CompareAndSwap(false, true) {
+			// a hold is a plain write, not a store call
+			if write, ok := record.(*aerospike.BatchWrite); ok && !isStoreCall(record) && write.Key.Equals(key) && ran.CompareAndSwap(false, true) {
 				do()
 			}
 		}
@@ -1474,7 +1784,7 @@ func TestReplayedConflictRollbackBesideThePrunerAtLanes(t *testing.T) {
 
 			f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				for _, record := range records {
-					if udf, ok := record.(*aerospike.BatchUDF); ok && udf.Key.Equals(winnerKey) && flagWrites.Add(1) == stopAt {
+					if isStoreCall(record) && record.BatchRec().Key.Equals(winnerKey) && flagWrites.Add(1) == stopAt {
 						stopped.Store(true)
 					}
 
@@ -1499,7 +1809,7 @@ func TestReplayedConflictRollbackBesideThePrunerAtLanes(t *testing.T) {
 			if tc.resumed {
 				f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 					for _, record := range records {
-						if udf, ok := record.(*aerospike.BatchUDF); ok && udf.Key.Equals(winnerKey) {
+						if isStoreCall(record) && record.BatchRec().Key.Equals(winnerKey) {
 							return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 						}
 					}
@@ -1612,9 +1922,9 @@ func TestPruneDuringAFailedConflictRunAtLanes(t *testing.T) {
 			)
 
 			writesTo := func(records []aerospike.BatchRecordIfc, key *aerospike.Key) bool {
-				// The flag writes are the store's Lua calls; a hold is a plain write and does not count.
+				// The flag writes are store function calls; a hold is a plain write and does not count.
 				for _, record := range records {
-					if udf, ok := record.(*aerospike.BatchUDF); ok && udf.Key.Equals(key) {
+					if isStoreCall(record) && record.BatchRec().Key.Equals(key) {
 						return true
 					}
 				}

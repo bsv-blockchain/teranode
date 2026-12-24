@@ -835,7 +835,7 @@ type creatingState struct {
 	attempt      []byte
 	holdUntil    int64
 	unminedSince int
-	// loserSince is set on the claim of a conflict loser's removal (fields.LoserSince).
+	// loserSince is the height of the claim of a conflict loser's removal (fields.LoserSince).
 	loserSince   int
 	childCount   int
 	lanePosition uint64
@@ -875,8 +875,9 @@ var creatingStateBins = []string{
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
-// attempt, and what the finishing of a conflict loser's removal needs from it: loserSince, the lane
-// position, the owed slot moves and the page count. An absent record is reported, not an error.
+// attempt, and what the finishing of a conflict loser's removal needs from it: loserSince (the
+// height of the claim), the lane position, the owed slot moves and the page count. An absent record
+// is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 	return s.readCreatingStateWith(s.client.Get, key)
 }

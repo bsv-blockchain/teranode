@@ -66,7 +66,7 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "pushbacks_total",
-			Help:      "Parents today's rule deletes that the lane rule keeps, and conflict losers the pruner keeps at lanes, whose delete height is moved back by the lane depth, by store, the lane rule's reason (parent_ or spender_ unmined, off_chain, shallow; no_position and coinbase, faults that should be zero once every record carries a position; for a conflict loser also settled, conflicting, and no_body, no_height or held_output) and outcome (would_push, at shadow or on a dry run, counted only; index_behind, judged against a lane index whose tip is below the pruner's height, so kept with no write and judged again next pass; at rows and lanes: pushed; changed, the delete height was cleared or moved since the query read it, so nothing was written; gone; failed, judged again next pass)",
+			Help:      "Parents today's rule deletes that the lane rule keeps, and conflict losers the pruner keeps at lanes, whose delete height is moved back by the lane depth, by store, the lane rule's reason (parent_ or spender_ unmined, off_chain, shallow; no_position and coinbase, faults that should be zero once every record carries a position; for a conflict loser also settled, conflicting, and no_body, no_slot or held_output) and outcome (would_push, at shadow or on a dry run, counted only; index_behind, judged against a lane index whose tip is below the pruner's height, so kept with no write and judged again next pass; at rows and lanes: pushed; changed, the delete height was cleared or moved since the query read it, so nothing was written; gone; failed, judged again next pass)",
 		}, []string{"store", "reason", "outcome"})
 	})
 }

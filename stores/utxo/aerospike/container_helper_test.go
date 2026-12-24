@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -211,6 +212,29 @@ func initAerospikeOnOwnSet(t *testing.T, tSettings *settings.Settings) (*uaerosp
 	store.LeaveSharedClientOpenOnClose()
 
 	return client, store, ctx, &storeURL
+}
+
+// isStoreCall reports whether record is a call of a store function: a UDF record, or, on the native
+// operate route, a write whose one op names the function's result bin.
+func isStoreCall(record aerospike.BatchRecordIfc) bool {
+	switch r := record.(type) {
+	case *aerospike.BatchUDF:
+		return true
+	case *aerospike.BatchWrite:
+		if len(r.Ops) != 1 {
+			return false
+		}
+
+		// the client exports no accessor for the bin an operation names
+		binName := reflect.ValueOf(r.Ops[0]).Elem().FieldByName("binName")
+		if !binName.IsValid() {
+			panic("aerospike.Operation has no binName field")
+		}
+
+		return binName.String() == teranode_aerospike.LuaSuccess.String()
+	default:
+		return false
+	}
 }
 
 // startOwnAerospikeServer gives the test a server of its own (see AcquireOwnTestServer).

@@ -924,7 +924,12 @@ An answer that cannot be judged writes nothing.
 
 The removal uses the shed rollback's finisher. It reads the record with its body, checks the records
 its `conflictingChildren` names, then claims the loser with one write filtered on the state it read.
-The claim sets `creating`, `rollingBack` and `loserSince` (the old `unminedSince`). The finisher then,
+Before the claim, the loser is kept when a parent records a spend under its txid with an empty lane
+position slot and the loser does not owe that slot move, since nothing then says which record of that
+txid made the spend. The claim sets `creating`, `rollingBack`, and `loserSince` and `unminedSince`
+to the height of the claim. The loser's own spends are told by their slot or by the owed list, and a
+spend recorded at or after `loserSince` was made while the claim was open, by a block that brought the
+transaction back. The finisher then,
 in order: frees the outputs the loser spent, takes its name off each parent's
 `conflictingChildren`, records the reversal, deletes its page records, removes its external files and
 rewrites the master as a hold. The creating sweep, or a block that stores the transaction, finishes a
@@ -932,8 +937,12 @@ removal that stopped partway.
 
 A parent that the name removal leaves conflicting, due, unspent and without children is judged in the
 same pass, so a chain of losers goes children first, up to 64 rounds. A loser with a child that has a
-record, or with a spent output, stays. `SetConflicting` and `MarkBlockSeen` move a loser's delete height
-ahead, and `SetConflicting` refuses a record claimed for removal with a retryable error.
+record, or with a spent output, stays. So does one marked `childrenFull`, since a child's name could be
+refused and the child then not be listed. A name write sets that bin on a parent whose record has
+reached 512 KiB, and a parent that refuses a name for its size gets it by a write of its own. A
+record with no room left even for that bin fails the child's create. `SetConflicting` and
+`MarkBlockSeen` move a loser's delete height ahead, and `SetConflicting` refuses a record claimed for
+removal with a retryable error.
 
 ### Sweep visibility of mined creating records
 

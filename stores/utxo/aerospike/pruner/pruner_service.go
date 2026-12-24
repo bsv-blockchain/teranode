@@ -265,7 +265,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		})
 		prometheusUtxoLosers = promauto.NewCounterVec(prometheus.CounterOpts{
 			Name: "utxo_pruner_losers_total",
-			Help: "Conflict losers the pruner handled at utxostore_laneMigration lanes, by outcome (removed; mined, a block took its position, pushed back; unjudged, the lane rule cannot say yet or the record changed under the pass; has_child, a listed child has a record; held_output, an output is spent, pushed back when a spender is not a loser; no_body and no_height, pushed back; failed)",
+			Help: "Conflict losers the pruner handled at utxostore_laneMigration lanes, by outcome (removed; mined, a block took its position, pushed back; unjudged, the lane rule cannot say yet or the record changed under the pass; has_child, a listed child has a record or the list may not name every child; held_output, an output is spent, pushed back when a spender is not a loser; no_body, pushed back; no_slot, a spend of its txid has an empty slot it does not owe, pushed back; failed)",
 		}, []string{"outcome"})
 		prometheusUtxoRecordsDeleted = promauto.NewCounter(prometheus.CounterOpts{
 			Name: "utxo_pruner_records_deleted_total",

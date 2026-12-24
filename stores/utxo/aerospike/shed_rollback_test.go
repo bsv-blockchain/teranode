@@ -1717,8 +1717,10 @@ func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
 		value   func() interface{}
 		// again says a later pass must not claim the changed record either.
 		again bool
+		// removed says the claim does not refuse the change, so the loser goes.
+		removed bool
 	}{
-		{name: "unchanged"},
+		{name: "unchanged", removed: true},
 		{name: "it won again", bin: fields.Conflicting, value: func() interface{} { return false }, again: true},
 		{name: "held past the pass", bin: fields.DeleteAtHeight, value: func() interface{} { return loserPruneHeight + 1 }, again: true},
 		{name: "no delete height", bin: fields.DeleteAtHeight, value: func() interface{} { return as.NewNullValue() }, again: true},
@@ -1728,7 +1730,8 @@ func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
 		{name: "creating", bin: fields.Creating, value: func() interface{} { return true }, again: true},
 		{name: "rolling back", bin: fields.RollingBack, value: func() interface{} { return true }, again: true},
 		{name: "preserved", bin: fields.PreserveUntil, value: func() interface{} { return 100_000 }, again: true},
-		{name: "no unminedSince", bin: fields.UnminedSince, value: func() interface{} { return as.NewNullValue() }, again: true},
+		{name: "marked childrenFull", bin: fields.ConflictingChildrenFull, value: func() interface{} { return 1 }, again: true},
+		{name: "no unminedSince", bin: fields.UnminedSince, value: func() interface{} { return as.NewNullValue() }, removed: true},
 		{name: "another position", bin: fields.LanePosition, value: func() interface{} { return int(lane.ToSigned(f.position())) }},
 		{name: "a live spend lease", bin: fields.Spenders, again: true, value: func() interface{} {
 			return map[interface{}]interface{}{"aa": time.Now().Unix()}
@@ -1769,8 +1772,8 @@ func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, attempted.Load(), "the pass claims the loser")
 
-			if tc.value == nil {
-				f.requireRemoved(loser, "the unchanged loser")
+			if tc.removed {
+				f.requireRemoved(loser, "the loser the claim takes")
 				return
 			}
 

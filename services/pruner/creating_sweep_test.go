@@ -3904,9 +3904,8 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		paged, partial bool
 		// storedAgain says the loser's inputs were spent before its record was stored, and stay spent.
 		storedAgain bool
-		// reorged gives a loser whose own spends are older than its unminedSince; noSlot takes the
-		// spender positions off the parent, so only the spend heights say whose the spends are.
-		reorged, noSlot bool
+		// reorged gives a loser whose own spends are older than its unminedSince.
+		reorged bool
 		// owed gives a loser whose create left the slot move of one input owed; noParents one whose
 		// body holds no parent outputs and whose parent is gone when the removal is finished.
 		owed, noParents bool
@@ -3930,8 +3929,6 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		{name: "reorged out, not stopped", step: "hold", nth: 1, done: true, reorged: true},
 		{name: "reorged out, after the claim", step: "claim", nth: 1, reorged: true},
 		{name: "reorged out, after the claim, finished by a block", step: "claim", nth: 1, paged: true, reorged: true, finisher: byBlock},
-		{name: "no slot on the parent", step: "claim", nth: 1, noSlot: true},
-		{name: "no slot on the parent, finished by a block", step: "claim", nth: 1, paged: true, noSlot: true, finisher: byBlock},
 		{name: "an owed slot, not stopped", step: "hold", nth: 1, done: true, owed: true},
 		{name: "an owed slot, after the claim", step: "claim", nth: 1, owed: true},
 		{name: "an owed slot, after the claim, finished by the sweep", step: "claim", nth: 1, owed: true, finisher: bySweep},
@@ -3980,12 +3977,6 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 
 				f.requireHistoricalSpends(parent, 1900)
 				require.NoError(t, f.store.SetBlockHeight(1900))
-
-				if tc.noSlot {
-					policy := util.GetAerospikeWritePolicy(f.settings, 0)
-					policy.Expiration = aerospike.TTLDontUpdate
-					require.NoError(t, f.store.GetClient().PutBins(policy, f.key(parent, 0), aerospike.NewBin(fields.SpendingLanePositions.String(), nil)))
-				}
 
 				stopped := f.server(f.store)
 				crash := &lanecopies.Crash{Step: tc.step, Nth: tc.nth, Lose: tc.lose}

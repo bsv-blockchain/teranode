@@ -234,15 +234,17 @@ const (
 	// LoserUnjudged: the lane rule cannot say yet, or the record changed between the read and the
 	// claim. Nothing is written.
 	LoserUnjudged LoserOutcome = "unjudged"
-	// LoserHasChild: a conflicting child it lists has a record. Nothing is written.
+	// LoserHasChild: a conflicting child it lists has a record, or it is marked childrenFull, so it may
+	// have one its list does not name. Nothing is written.
 	LoserHasChild LoserOutcome = "has_child"
 	// LoserHeldOutput: one of its outputs is spent. Its delete height moves back when a spender is not
 	// itself a loser; otherwise nothing is written.
 	LoserHeldOutput LoserOutcome = "held_output"
 	// LoserNoBody: the store holds no body to take its inputs from. Its delete height moves back.
 	LoserNoBody LoserOutcome = "no_body"
-	// LoserNoHeight: it holds no unminedSince. Its delete height moves back.
-	LoserNoHeight LoserOutcome = "no_height"
+	// LoserNoSlot: a spend of its txid has an empty slot and it does not owe that move, so nothing says
+	// whether this record made it. Its delete height moves back.
+	LoserNoSlot LoserOutcome = "no_slot"
 	// LoserFailed: a read or a write failed. Nothing more is written; a claim already made is finished
 	// by the pruner's creating sweep or by a block.
 	LoserFailed LoserOutcome = "failed"
@@ -427,7 +429,7 @@ func (l *laneShadow) removeLosers(ctx context.Context, losers []conflictLoser) (
 					s.logger.Warnf("[pruner] conflict loser %s kept: transaction %s, which is not a loser, spends one of its outputs", loser.txID.String(), result.Holder.String())
 					l.pushLoser(loser, string(LoserHeldOutput))
 				}
-			case LoserNoBody, LoserNoHeight:
+			case LoserNoBody, LoserNoSlot:
 				stayed[loser.txID] = struct{}{}
 
 				s.logger.Warnf("[pruner] conflict loser %s kept: %s", loser.txID.String(), result.Outcome)
