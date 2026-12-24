@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -496,5 +497,105 @@ func TestSetConflictingMissesNoChildAtLanes(t *testing.T) {
 		}
 
 		f.requireRemoved(control, "control: a loser with no child")
+	})
+}
+
+// SetConflicting reports a parent that refused the loser's name, and marks a loser whose parent is
+// gone. At lanes it is refused on a record claimed for removal, and every page ends up flagged.
+func TestSetConflictingWritesEveryRecordOrSaysSo(t *testing.T) {
+	const batchSize, pagedOutputs = 128, 300
+
+	f := newLanesLosers(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = batchSize })
+
+	key := func(t *testing.T, tx *bt.Tx, recordIdx uint32) *aerospike.Key {
+		t.Helper()
+
+		k, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+		require.NoError(t, err)
+
+		return k
+	}
+
+	t.Run("a parent's name write fails, and a missing parent does not", func(t *testing.T) {
+		f.use(t)
+
+		// Two parents, so the batch of name writes answers for each record, not for the whole call.
+		parent, other := f.minedParent(1), f.minedParent(1)
+		loser := loserSpending(t, parent, 1)
+		require.NoError(t, loser.FromUTXOs(&bt.UTXO{TxIDHash: other.TxIDChainHash(), Vout: 0,
+			LockingScript: other.Outputs[0].LockingScript, Satoshis: other.Outputs[0].Satoshis}))
+		f.spend(loser)
+
+		// A bin that is no list refuses the append.
+		require.NoError(t, f.client.PutBins(nil, key(t, parent, 0), aerospike.NewBin(fields.ConflictingChildren.String(), "not a list")))
+
+		hashes := []chainhash.Hash{*loser.TxIDChainHash()}
+		_, _, err := f.store.SetConflicting(f.ctx, hashes, true)
+		require.Error(t, err)
+		require.NotEqual(t, true, f.record(loser, 0)[fields.Conflicting.String()], "the loser is not marked")
+
+		require.NoError(t, f.store.DeleteComplete(f.ctx, parent.TxIDChainHash()))
+
+		_, _, err = f.store.SetConflicting(f.ctx, hashes, true)
+		require.NoError(t, err)
+		require.Equal(t, true, f.record(loser, 0)[fields.Conflicting.String()])
+
+		// Out of the way of the next pass.
+		require.NoError(t, f.store.DeleteComplete(f.ctx, loser.TxIDChainHash()))
+	})
+
+	t.Run("a record claimed for removal", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, _ := f.dueLoser(1)
+
+		crash := &lanecopies.Crash{Step: "claim", Nth: 1}
+		disarm := crash.Arm(t, f.store)
+		_, _ = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+		disarm()
+		require.True(t, crash.Fired(), "fixture: the removal stops after its claim")
+		require.NotNil(t, f.record(loser, 0)[fields.RollingBack.String()], "fixture: the claim is this loser's")
+
+		for _, value := range []bool{false, true} {
+			_, _, err := f.store.SetConflicting(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()}, value)
+			require.Error(t, err, "value %t", value)
+			require.Equal(t, true, f.record(loser, 0)[fields.Conflicting.String()], "value %t: the claimed record keeps its flag", value)
+		}
+	})
+
+	t.Run("a later delete height write reaches a page before the flag", func(t *testing.T) {
+		f.use(t)
+
+		loser := loserSpending(t, f.minedParent(1), pagedOutputs)
+		f.spend(loser)
+
+		page := key(t, loser, 1)
+
+		var overtaken atomic.Bool
+
+		// Just before the flag write of the first page arrives, the master takes a later version and
+		// the page takes it too, as after a spend's delete height write.
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				write, ok := record.(*aerospike.BatchWrite)
+				if ok && write.Key.Equals(page) && len(write.Ops) == 3 && overtaken.CompareAndSwap(false, true) {
+					for _, k := range []*aerospike.Key{key(t, loser, 0), page} {
+						require.NoError(t, f.client.PutBins(nil, k, aerospike.NewBin(fields.DAHVersion.String(), 50)))
+					}
+				}
+			}
+
+			return f.client.Client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+		f.setConflicting(true, loser)
+		f.store.SetBatchOperateFn(nil)
+
+		require.True(t, overtaken.Load(), "fixture: the flag is written to the pages")
+
+		for _, recordIdx := range []uint32{1, 2} {
+			require.Equal(t, true, f.record(loser, recordIdx)[fields.Conflicting.String()], "page %d carries the flag", recordIdx)
+		}
 	})
 }

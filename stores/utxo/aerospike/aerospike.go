@@ -424,6 +424,17 @@ func (s *Store) batchOperateWithin(ctx context.Context, policy *aerospike.BatchP
 	return true, s.batchOperate(policy, records)
 }
 
+// batchOperateInChunks is batchOperate in batches of at most maxBatchKeys.
+func (s *Store) batchOperateInChunks(records []aerospike.BatchRecordIfc) error {
+	for start := 0; start < len(records); start += maxBatchKeys {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records[start:min(start+maxBatchKeys, len(records))]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // resolveBatcherMaxConcurrent returns the effective per-batcher concurrency cap.
 // A per-batcher override > 0 takes precedence; otherwise the shared
 // BatcherMaxConcurrent is used. A non-positive perBatcher value is treated as
@@ -922,6 +933,21 @@ func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
 	}
 
 	return s.effectiveBlockHeight(blockHeight) + retention, true
+}
+
+// conflictingDeleteAtHeight is the delete height of a record marked conflicting, or held by a block
+// check, at blockHeight: deleteAtHeightFor's, and at utxostore_laneMigration lanes the loser delete
+// height, which is never below blockHeight plus the lane depth, nor below the height at which the
+// subtree files of blockHeight are gone. The second return is false when retention is 0.
+func (s *Store) conflictingDeleteAtHeight(blockHeight uint32) (uint32, bool) {
+	deleteAt, enabled := s.deleteAtHeightFor(blockHeight)
+	if !enabled || !s.lanesDAH() {
+		return deleteAt, enabled
+	}
+
+	height := s.effectiveBlockHeight(blockHeight)
+
+	return max(deleteAt, height+s.settings.LaneDepth(), height+s.settings.GetSubtreeValidationBlockHeightRetention()+1), true
 }
 
 // reportedDeleteAtHeight returns the master record's stamped DAH when the Lua package

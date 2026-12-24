@@ -742,9 +742,11 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 // creatingState is what a master record's creating, rolling back and hold bins say, and its lane
 // position.
 type creatingState struct {
-	attempt         []byte
-	holdUntil       int64
-	unminedSince    int
+	attempt      []byte
+	holdUntil    int64
+	unminedSince int
+	// loserSince is set on the claim of a conflict loser's removal (fields.LoserSince).
+	loserSince      int
 	childCount      int
 	lanePosition    uint64
 	absent          bool
@@ -756,6 +758,7 @@ type creatingState struct {
 	busy            bool
 	reversed        bool
 	hasUnminedSince bool
+	hasLoserSince   bool
 }
 
 // creatingStateBins are the bins readCreatingState reads.
@@ -772,10 +775,12 @@ var creatingStateBins = []string{
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
 	fields.LanePosition.String(),
+	fields.LoserSince.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
-// attempt. An absent record is reported, not an error.
+// attempt, and what the finishing of a conflict loser's removal needs from it: loserSince, the lane
+// position and the page count. An absent record is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 	return s.readCreatingStateWith(s.client.Get, key)
 }
@@ -791,36 +796,46 @@ func (s *Store) readCreatingStateWith(get func(*aerospike.BasePolicy, *aerospike
 		return creatingState{}, err
 	}
 
-	var state creatingState
-
 	if rec == nil || rec.Bins == nil {
-		return state, nil
+		return creatingState{}, nil
 	}
 
-	_, state.creating = rec.Bins[fields.Creating.String()]
+	return creatingStateFromBins(rec.Bins), nil
+}
 
-	state.rollingBack, _ = rec.Bins[fields.RollingBack.String()].(bool)
-	state.finalizing, _ = rec.Bins[fields.Finalizing.String()].(bool)
-	state.markOwed, _ = rec.Bins[fields.MarkOwed.String()].(bool)
-	state.hold, _ = rec.Bins[fields.Hold.String()].(bool)
-	state.busy, _ = rec.Bins[fields.Busy.String()].(bool)
-	state.reversed, _ = rec.Bins[fields.Reversed.String()].(bool)
-	state.attempt, _ = rec.Bins[fields.Attempt.String()].([]byte)
+// creatingStateFromBins is the creatingState the bins of a master record hold.
+func creatingStateFromBins(bins aerospike.BinMap) creatingState {
+	var state creatingState
 
-	if v, ok := rec.Bins[fields.HoldUntil.String()].(int); ok {
+	_, state.creating = bins[fields.Creating.String()]
+
+	state.rollingBack, _ = bins[fields.RollingBack.String()].(bool)
+	state.finalizing, _ = bins[fields.Finalizing.String()].(bool)
+	state.markOwed, _ = bins[fields.MarkOwed.String()].(bool)
+	state.hold, _ = bins[fields.Hold.String()].(bool)
+	state.busy, _ = bins[fields.Busy.String()].(bool)
+	state.reversed, _ = bins[fields.Reversed.String()].(bool)
+	state.attempt, _ = bins[fields.Attempt.String()].([]byte)
+
+	if v, ok := bins[fields.HoldUntil.String()].(int); ok {
 		state.holdUntil = int64(v)
 	}
 
-	if v, ok := rec.Bins[fields.TotalExtraRecs.String()].(int); ok {
+	if v, ok := bins[fields.TotalExtraRecs.String()].(int); ok {
 		state.childCount = v
 	}
 
-	if v, ok := rec.Bins[fields.UnminedSince.String()].(int); ok {
+	if v, ok := bins[fields.UnminedSince.String()].(int); ok {
 		state.unminedSince = v
 		state.hasUnminedSince = true
 	}
 
-	state.lanePosition, _ = lanePositionFromBins(rec.Bins)
+	if v, ok := bins[fields.LoserSince.String()].(int); ok {
+		state.loserSince = v
+		state.hasLoserSince = true
+	}
 
-	return state, nil
+	state.lanePosition, _ = lanePositionFromBins(bins)
+
+	return state
 }

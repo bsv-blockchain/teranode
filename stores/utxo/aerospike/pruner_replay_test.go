@@ -672,6 +672,51 @@ func TestPrunerDeletesAChainOfLosersInOnePassAtLanes(t *testing.T) {
 
 	f.requireNotListed(parent, chain[0])
 	require.Nil(t, f.spenderOf(parent, 0), "the first loser's input is free")
+
+	t.Run("a chain longer than the rounds of a pass", func(t *testing.T) {
+		f.use(t)
+
+		long := make([]*bt.Tx, 5)
+		previous := f.minedParent(1)
+
+		for i := range long {
+			long[i] = loserSpending(t, previous, 1)
+			f.spend(long[i])
+			previous = long[i]
+		}
+
+		_, _, err := utxo.MarkConflictingRecursively(f.ctx, f.store, []chainhash.Hash{*long[0].TxIDChainHash()})
+		require.NoError(t, err)
+
+		f.svc.SetMaxLoserRounds(2)
+		t.Cleanup(func() { f.svc.SetMaxLoserRounds(0) })
+
+		// The claim of the one loser with no child waits, so that every other is judged while its
+		// child is still there.
+		f.store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+			if step == "claim" {
+				time.Sleep(time.Second)
+			}
+
+			return write()
+		})
+		t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
+
+		for pass, left := range []int{3, 1, 0} {
+			f.prune()
+
+			for i, tx := range long {
+				if i < left {
+					require.Equal(t, true, f.record(tx, 0)[fields.Conflicting.String()], "pass %d keeps loser %d", pass+1, i+1)
+					require.Nil(t, f.record(tx, 0)[fields.RollingBack.String()], "pass %d does not claim loser %d", pass+1, i+1)
+
+					continue
+				}
+
+				f.requireRemoved(tx, fmt.Sprintf("pass %d, loser %d", pass+1, i+1))
+			}
+		}
+	})
 }
 
 // A loser stays, at its position, while a block holds that position, the lane index cannot say that
@@ -693,12 +738,15 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 		index    func(position uint64) lanecopies.LaneIndexOptions
 		// judgesOthers says the index can still judge another loser, which the same pass removes.
 		judgesOthers bool
+		// pushed says the pass moves the loser's delete height back, and twice that a later pass keeps
+		// it again.
+		pushed, twice bool
 		// proves checks that the installed index answers as the row's name says.
 		proves func(t *testing.T, r *lanereader.Reader, position uint64)
 		// change edits the loser's record through raw bins.
 		change func(t *testing.T, loser *bt.Tx)
 	}{
-		{name: "mined on the main chain", position: f.position, judgesOthers: true,
+		{name: "mined on the main chain", position: f.position, judgesOthers: true, pushed: true, twice: true,
 			index: func(position uint64) lanecopies.LaneIndexOptions {
 				return with(func(o *lanecopies.LaneIndexOptions) { o.Taken[1500] = []uint64{position} })
 			},
@@ -706,7 +754,7 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 				mined, reason := r.MinedOnMainChain(position)
 				require.True(t, mined, "fixture: %s", reason)
 			}},
-		{name: "taken by a fork block", position: f.position, judgesOthers: true,
+		{name: "taken by a fork block", position: f.position, judgesOthers: true, pushed: true,
 			index: func(position uint64) lanecopies.LaneIndexOptions {
 				return with(func(o *lanecopies.LaneIndexOptions) { o.Forks = map[uint32][]uint64{1995: {position}} })
 			},
@@ -725,7 +773,7 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 				verdict := r.PruneJudge(lanereader.PruneStoreAerospike).Retire(position, false, loserPruneHeight)
 				require.Equal(t, lanereader.ReasonNotLoaded, verdict.Reason, "fixture: the pruner's judge has not loaded the position")
 			}},
-		{name: "with no unminedSince", position: f.position, judgesOthers: true,
+		{name: "with no unminedSince", position: f.position, judgesOthers: true, pushed: true,
 			index: func(uint64) lanecopies.LaneIndexOptions { return base },
 			change: func(t *testing.T, loser *bt.Tx) {
 				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
@@ -775,6 +823,28 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 
 			if tc.judgesOthers {
 				f.requireRemoved(control, "control: a loser no block holds")
+
+				deleteAt, _ := f.record(loser, 0)[fields.DeleteAtHeight.String()].(int)
+				if !tc.pushed {
+					require.LessOrEqual(t, deleteAt, loserPruneHeight, "a loser that cannot be judged stays due")
+					return
+				}
+
+				require.Equal(t, loserPruneHeight+int(f.s.LaneDepth()), deleteAt, "its delete height moves back by the lane depth")
+
+				if !tc.twice {
+					return
+				}
+
+				// The pass after it is due again keeps it again.
+				later := tc.index(position)
+				later.Tip = loserPruneHeight + 2*f.s.LaneDepth()
+				lanecopies.InstallLaneIndex(t, later)
+
+				_, err := f.svc.Prune(f.ctx, uint32(deleteAt), "lanes-loser")
+				require.NoError(t, err)
+				f.requireKept(loser, position, "the loser on the second pass")
+
 				return
 			}
 
@@ -952,6 +1022,8 @@ func TestPrunerAndPagedLosersAtLanes(t *testing.T) {
 		require.Equal(t, child.TxIDChainHash(), f.spenderOf(loser, pageVout))
 		require.NotNil(t, f.record(child, 0), "the spender is kept")
 		f.requireRemoved(control, "control: a loser with no spent output")
+		require.Equal(t, loserPruneHeight+int(f.s.LaneDepth()), f.record(loser, 0)[fields.DeleteAtHeight.String()],
+			"a spender that is not a loser holds it, so its delete height moves back")
 	})
 
 	t.Run("removal leaves no page behind", func(t *testing.T) {

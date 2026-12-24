@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -24,7 +25,10 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1604,5 +1608,179 @@ func TestMarkBlockSeenHoldsALoserFromThePrunerAtLanes(t *testing.T) {
 		f.agree("storing the loser again")
 		require.NotEqual(t, position, newPosition)
 		f.requireKept(loser, newPosition, "the loser stored again")
+	})
+}
+
+// loserOutcomes reads the pruner's count of conflict losers handled with outcome.
+func loserOutcomes(t *testing.T, outcome string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() != "utxo_pruner_losers_total" {
+			continue
+		}
+
+		for _, m := range family.GetMetric() {
+			for _, label := range m.GetLabel() {
+				if label.GetName() == "outcome" && label.GetValue() == outcome {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
+}
+
+// The claim of a loser is one filtered write: a change to the record between the pruner's reads and
+// that write refuses it, and the loser is not claimed. A dry run writes nothing.
+func TestPrunerClaimsALoserOnlyAsItReadItAtLanes(t *testing.T) {
+	const batchSize = 128
+
+	f := newLanesLosers(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = batchSize })
+
+	put := func(t *testing.T, tx *bt.Tx, name fields.FieldName, value interface{}) {
+		t.Helper()
+
+		key, err := as.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		policy := as.NewWritePolicy(0, as.TTLDontUpdate)
+		require.NoError(t, f.client.PutBins(policy, key, as.NewBin(name.String(), value)))
+	}
+
+	// drop takes a row's loser out of the way of the passes of later rows.
+	drop := func(t *testing.T, loser *bt.Tx) {
+		t.Cleanup(func() {
+			for recordIdx := range uint32(3) {
+				key, err := as.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(loser.TxIDChainHash(), recordIdx))
+				require.NoError(t, err)
+
+				_, err = f.client.Delete(nil, key)
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		// outputs above the batch size give the loser pages.
+		outputs int
+		bin     fields.FieldName
+		value   func() interface{}
+		// again says a later pass must not claim the changed record either.
+		again bool
+	}{
+		{name: "unchanged"},
+		{name: "it won again", bin: fields.Conflicting, value: func() interface{} { return false }, again: true},
+		{name: "held past the pass", bin: fields.DeleteAtHeight, value: func() interface{} { return loserPruneHeight + 1 }, again: true},
+		{name: "no delete height", bin: fields.DeleteAtHeight, value: func() interface{} { return as.NewNullValue() }, again: true},
+		{name: "an output spent", bin: fields.SpentUtxos, value: func() interface{} { return 1 }, again: true},
+		{name: "a page of outputs spent", bin: fields.SpentExtraRecs, value: func() interface{} { return 1 }, again: true},
+		{name: "a child listed", bin: fields.ConflictingChildren, value: func() interface{} { return []interface{}{make([]byte, 32)} }},
+		{name: "creating", bin: fields.Creating, value: func() interface{} { return true }, again: true},
+		{name: "rolling back", bin: fields.RollingBack, value: func() interface{} { return true }, again: true},
+		{name: "preserved", bin: fields.PreserveUntil, value: func() interface{} { return 100_000 }, again: true},
+		{name: "no unminedSince", bin: fields.UnminedSince, value: func() interface{} { return as.NewNullValue() }, again: true},
+		{name: "another position", bin: fields.LanePosition, value: func() interface{} { return int(lane.ToSigned(f.position())) }},
+		{name: "a live spend lease", bin: fields.Spenders, again: true, value: func() interface{} {
+			return map[interface{}]interface{}{"aa": time.Now().Unix()}
+		}},
+		{name: "a paged loser's dahVer moved", outputs: batchSize + 1, bin: fields.DAHVersion, value: func() interface{} { return 99 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+
+			_, loser, _ := f.dueLoser(max(tc.outputs, 1))
+			drop(t, loser)
+
+			var attempted atomic.Bool
+
+			f.store.SetShedWriteFn(func(step string, write func() as.Error) as.Error {
+				if step == "claim" && attempted.CompareAndSwap(false, true) && tc.value != nil {
+					put(t, loser, tc.bin, tc.value())
+				}
+
+				return write()
+			})
+			t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
+
+			failed := loserOutcomes(t, "failed")
+
+			requireUnclaimed := func(pass string) {
+				bins := f.record(loser, 0)
+				require.NotNil(t, bins, pass)
+
+				for _, bin := range []fields.FieldName{fields.LoserSince, fields.Attempt, fields.Hold} {
+					require.Nil(t, bins[bin.String()], "%s: the claim is refused, so it writes no %s", pass, bin)
+				}
+
+				require.InDelta(t, failed, loserOutcomes(t, "failed"), 0, "%s: a refused claim is not a failure", pass)
+			}
+
+			_, err := f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+			require.NoError(t, err)
+			require.True(t, attempted.Load(), "the pass claims the loser")
+
+			if tc.value == nil {
+				f.requireRemoved(loser, "the unchanged loser")
+				return
+			}
+
+			requireUnclaimed("the pass that raced")
+
+			if tc.again {
+				_, err = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+				require.NoError(t, err)
+				requireUnclaimed("a later pass")
+				f.agree("a later pass")
+			}
+		})
+	}
+
+	t.Run("a dry run", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, position := f.dueLoser(1)
+		drop(t, loser)
+
+		// A second loser a main chain block took, whose delete height a real pass pushes back.
+		_, taken, takenPosition := f.dueLoser(1)
+		drop(t, taken)
+
+		blocks := loserIndexTaken()
+		blocks[1500] = []uint64{takenPosition}
+		lanecopies.InstallLaneIndex(t, lanecopies.LaneIndexOptions{Tip: loserIndexTip, Taken: blocks})
+
+		generation := func(tx *bt.Tx) uint32 {
+			key, err := as.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+			require.NoError(t, err)
+
+			rec, getErr := f.client.Get(nil, key)
+			require.NoError(t, getErr)
+
+			return rec.Generation
+		}
+
+		before, takenBefore := generation(loser), generation(taken)
+
+		f.s.Pruner.SkipDeletions = true
+		t.Cleanup(func() { f.s.Pruner.SkipDeletions = false })
+
+		f.prune()
+
+		f.requireKept(loser, position, "the loser on a dry run")
+		require.Equal(t, before, generation(loser), "a dry run writes nothing to the loser")
+		require.Equal(t, takenBefore, generation(taken), "a dry run does not push back a loser a block took")
+
+		f.s.Pruner.SkipDeletions = false
+
+		f.prune()
+
+		require.Greater(t, generation(taken), takenBefore, "fixture: a real pass does write to it")
+		f.requireKept(taken, takenPosition, "the loser a block took")
 	})
 }

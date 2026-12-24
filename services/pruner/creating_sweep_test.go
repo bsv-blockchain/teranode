@@ -3582,6 +3582,47 @@ func (f *sweepLosers) storedAgainLoser() (parent, loser *bt.Tx) {
 	return parent, loser
 }
 
+// reorgedLoser is a loser whose two inputs it spent at height 1000, that a block mined at 1140 and a
+// reorg took out at 1146, and that the cascade then marked: its unminedSince is after those spends.
+func (f *sweepLosers) reorgedLoser(outputs int) (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	parent = f.minedParent(2, 1000)
+	loser = spendingOutputs(t, parent, 2)
+
+	for range outputs - 1 {
+		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	_, _, err := f.store.SpendAndCreate(t.Context(), loser, 1000, utxo.WithLanePosition(f.position()))
+	require.NoError(t, err)
+
+	block := utxo.MinedBlockInfo{BlockID: 72, BlockHeight: 1140, OnLongestChain: true}
+	require.NoError(t, f.store.SetBlockHeight(1140))
+	_, err = f.store.SetMinedMulti(t.Context(), []*chainhash.Hash{loser.TxIDChainHash()}, block)
+	require.NoError(t, err)
+
+	block.UnsetMined, block.OnLongestChain = true, false
+	require.NoError(t, f.store.SetBlockHeight(1146))
+	_, err = f.store.SetMinedMulti(t.Context(), []*chainhash.Hash{loser.TxIDChainHash()}, block)
+	require.NoError(t, err)
+
+	_, _, err = utxo.MarkConflictingRecursively(t.Context(), f.store, []chainhash.Hash{*loser.TxIDChainHash()})
+	require.NoError(t, err)
+
+	f.copies.Add(loser)
+	f.copies.RequireLaneCopiesAgree(t, "marking the reorged loser")
+
+	for vout, height := range f.spendHeights(parent) {
+		require.Less(t, height, f.record(loser)[fields.UnminedSince.String()], "fixture: output %d was spent before the unmined height", vout)
+	}
+
+	return parent, loser
+}
+
 // spendHeights is the height each of parent's two outputs records its spend at.
 func (f *sweepLosers) spendHeights(parent *bt.Tx) []int {
 	t := f.t
@@ -3794,7 +3835,10 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		paged, partial bool
 		// storedAgain says the loser's inputs were spent before its record was stored, and stay spent.
 		storedAgain bool
-		finisher    string
+		// reorged gives a loser whose own spends are older than its unminedSince; noSlot takes the
+		// spender positions off the parent, so only the spend heights say whose the spends are.
+		reorged, noSlot bool
+		finisher        string
 	}{
 		{name: "after the claim", step: "claim", nth: 1},
 		{name: "after the first input is freed", step: "free", nth: 1},
@@ -3811,6 +3855,11 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		{name: "paged, after the claim, finished by a block", step: "claim", nth: 1, paged: true, finisher: byBlock},
 		{name: "paged, after the reversed marker, finished by a block", step: "reversed", nth: 1, paged: true, finisher: byBlock},
 		{name: "keeps the spends from before the record", step: "claim", nth: 1, storedAgain: true},
+		{name: "reorged out, not stopped", step: "hold", nth: 1, done: true, reorged: true},
+		{name: "reorged out, after the claim", step: "claim", nth: 1, reorged: true},
+		{name: "reorged out, after the claim, finished by a block", step: "claim", nth: 1, paged: true, reorged: true, finisher: byBlock},
+		{name: "no slot on the parent", step: "claim", nth: 1, noSlot: true},
+		{name: "no slot on the parent, finished by a block", step: "claim", nth: 1, paged: true, noSlot: true, finisher: byBlock},
 	} {
 		for _, persists := range []bool{false, true} {
 			if persists && tc.finisher != byPasses {
@@ -3834,6 +3883,10 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 				switch {
 				case tc.storedAgain:
 					parent, loser = f.storedAgainLoser()
+				case tc.reorged && tc.paged:
+					parent, loser = f.reorgedLoser(pagedOutputs)
+				case tc.reorged:
+					parent, loser = f.reorgedLoser(1)
 				case tc.paged:
 					parent, loser = f.dueLoser(1000, pagedOutputs)
 					require.Len(t, f.pages(loser), 2, "fixture: the loser has pages")
@@ -3843,6 +3896,12 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 
 				f.requireHistoricalSpends(parent, 1900)
 				require.NoError(t, f.store.SetBlockHeight(1900))
+
+				if tc.noSlot {
+					policy := util.GetAerospikeWritePolicy(f.settings, 0)
+					policy.Expiration = aerospike.TTLDontUpdate
+					require.NoError(t, f.store.GetClient().PutBins(policy, f.key(parent, 0), aerospike.NewBin(fields.SpendingLanePositions.String(), nil)))
+				}
 
 				stopped := f.server(f.store)
 				crash := &lanecopies.Crash{Step: tc.step, Nth: tc.nth, Lose: tc.lose}

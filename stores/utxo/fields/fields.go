@@ -105,6 +105,10 @@ const (
 	// When nil/not set, it indicates the transaction has been mined.
 	// This field replaces the combination of NotMined and StoredAtHeight for unmined transactions.
 	UnminedSince FieldName = "unminedSince"
+	// LoserSince is the unminedSince a conflict loser held when the claim of its removal replaced it
+	// with the height of the claim (Aerospike, at utxostore_laneMigration lanes). Its presence on a
+	// rolling-back record says the claim is a loser's.
+	LoserSince FieldName = "loserSince"
 	// PreserveUntil specifies a block height until which a transaction should be preserved from deletion.
 	// When set, it overrides DeleteAtHeight - the transaction won't be deleted until after this height.
 	// This is used to protect parent transactions of unmined transactions from being deleted.

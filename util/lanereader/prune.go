@@ -12,8 +12,8 @@ import (
 // The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
 // says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
-// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
-// PruneVerdict.Fate says what it does with each. The utxoset store counts it on its journal rows at
+// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides
+// at rows (PruneVerdict.Fate says what it does with each) and which JudgeLoser decides at lanes. The utxoset store counts it on its journal rows at
 // shadow; at lanes it deletes an identity row on the rule alone, judging the transaction's own
 // position (Retire).
 //
@@ -139,7 +139,7 @@ type PruneCandidate struct {
 	ParentPos uint64
 	Spenders  []PruneSpender
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
-	// keeps, since no main-chain block takes it.
+	// keeps, since no main-chain block takes it (at lanes the Aerospike store judges it with JudgeLoser).
 	Conflicting bool
 	// Coinbase is a coinbase parent, for the parent's ReasonCoinbase (see position).
 	Coinbase bool
@@ -171,9 +171,10 @@ const (
 	FatePushBack
 )
 
-// Fate is what v means for a parent today's rule deletes. A conflict loser follows today's rule
-// alone: the lane rule keeps one for good, since no main-chain block takes it, and today deletes it
-// at the delete height setConflicting gave it. A zero verdict, from a nil judge, is a retry.
+// Fate is what v means for a parent today's rule deletes at utxostore_laneMigration rows. A conflict
+// loser follows today's rule alone there: the lane rule keeps one for good, since no main-chain block
+// takes it, and today deletes it at the delete height setConflicting gave it. At lanes the store
+// judges a loser with JudgeLoser instead. A zero verdict, from a nil judge, is a retry.
 func (v PruneVerdict) Fate(conflicting bool) PruneFate {
 	switch {
 	case conflicting, v.Lanes == PruneDelete:
@@ -488,6 +489,64 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 	default:
 		return lanesDelete, reasonSettled, pruneDecider{}
 	}
+}
+
+// LoserFate is what a store that gates on the lane rule does, at utxostore_laneMigration lanes, with
+// a conflict loser whose delete height is due (PruneJudge.JudgeLoser).
+type LoserFate uint8
+
+const (
+	// LoserRetry: the rule cannot say, so the store writes nothing and judges the loser again.
+	LoserRetry LoserFate = iota
+	// LoserKeep: a block took the loser's position, so an unresolved conflict or a fork holds it. The
+	// store keeps it and moves its delete height back by the lane depth.
+	LoserKeep
+	// LoserRemove: no block the index holds took the loser's position and nothing hides the answer.
+	LoserRemove
+)
+
+// JudgeLoser judges a conflict loser's own lane position at the height the pruner prunes at. It
+// removes a position read as unmined, keeps one a block took (settled, shallow or off the main
+// chain), and retries on a reason that cannot be judged, on no snapshot, and on any answer of a
+// snapshot that is Behind(height). It counts the verdict as
+// Decide counts a conflicting parent's, with today=delete and lanes=delete for a removal. A nil
+// PruneJudge answers retry.
+func (j *PruneJudge) JudgeLoser(pos uint64, height uint32) (LoserFate, PruneVerdict) {
+	if j == nil {
+		return LoserRetry, PruneVerdict{}
+	}
+
+	fate, lanes, reason := j.loser(pos, height)
+
+	j.verdicts[TodayDelete][lanes][reason]++
+
+	return fate, PruneVerdict{Lanes: lanesNames[lanes], Reason: reasonNames[reason]}
+}
+
+// loser is JudgeLoser's rule: the fate, the lanes index and the reason.
+func (j *PruneJudge) loser(pos uint64, height uint32) (LoserFate, int, pruneReason) {
+	if j.snap == nil {
+		return LoserRetry, lanesCannot, reasonNotReady
+	}
+
+	fate, lanes, reason := LoserRemove, lanesDelete, reasonConflicting
+
+	switch taken, _ := j.position(false, pos, false); {
+	case taken == reasonNone:
+		fate, lanes, reason = LoserKeep, lanesKeep, reasonSettled
+	case taken.cannotJudge():
+		return LoserRetry, lanesCannot, taken
+	case taken == reasonParentShallow:
+		fate, lanes, reason = LoserKeep, lanesKeep, taken
+	case taken == reasonParentOffChain:
+		fate, lanes = LoserKeep, lanesKeep
+	}
+
+	if j.Behind(height) {
+		return LoserRetry, lanesKeep, reason
+	}
+
+	return fate, lanes, reason
 }
 
 // Retire judges whether the utxoset store may delete a transaction's identity row at

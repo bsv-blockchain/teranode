@@ -7,20 +7,25 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	aeropruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
 // The take-back of a transaction block assembly refused keeps its record, claimed and rolling back,
-// until the inputs are free, so no create of the transaction can land in between.
+// until the inputs are free, so no create of the transaction can land in between. The pruner removes
+// a due conflict loser at utxostore_laneMigration lanes the same way (removeLoser).
 //
-// DeleteCompleteAndUnspend claims a stored record with one conditional write (claimShedRecord), which
-// also gives it a shed token. It and FinishShedRollback, which takes over an abandoned claim, then run
-// the same steps. Every claim writes a holdUntil strictly greater than the one it found, so that value
+// DeleteCompleteAndUnspend claims a stored record with one conditional write (claimShedRecord), and
+// removeLoser with its own (claimLoserRecord); each gives it a shed token. They and
+// FinishShedRollback, which takes over an abandoned claim, then run the same steps. Every claim writes a holdUntil strictly greater than the one it found, so that value
 // names its holder: each later write and the release are filtered on the busy bin and on that value.
 // Writes that free an input or remove a file carry no token, so each is sent once. So is every write of
 // the record. No write, and no removal of the files, starts at or after the end of the claim or the
@@ -32,6 +37,10 @@ import (
 // refuses. A record that is absent, or carries the creating bin, as every record that is rolling back
 // does, is reported missing. The write is idempotent and leaves the expiry of the record as it is.
 //
+// At utxostore_laneMigration lanes the same write holds a conflict loser from the pruner: it raises
+// the delete height of a conflicting record that is not preserved to the loser delete height at the
+// store's height, never lowering it, and adds 1 to the dahVer of a paged one it raised.
+//
 // Aerospike refuses a batch over its batch-max-requests, so the records go in batches of at most
 // maxBatchKeys, each sent with batchOperateWithin, and none once ctx has ended.
 func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
@@ -42,6 +51,14 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 	policy.Expiration = aerospike.TTLDontUpdate
 	policy.FilterExpression = aerospike.ExpNot(aerospike.ExpBinExists(fields.Creating.String()))
 
+	ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.BlockSeen.String(), true))}
+
+	if s.lanesDAH() {
+		if deleteAt, ok := s.conflictingDeleteAtHeight(s.GetBlockHeight()); ok {
+			ops = append(ops, s.holdLoserOps(deleteAt)...)
+		}
+	}
+
 	for start := 0; start < len(hashes); start += maxBatchKeys {
 		end := min(start+maxBatchKeys, len(hashes))
 
@@ -49,7 +66,7 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 			return nil, errors.NewContextCanceledError("[MarkBlockSeen] stopped after %d of %d records", start, len(hashes), err)
 		}
 
-		if err := s.markBlockSeenBatch(ctx, policy, hashes[start:end], missing[start:end]); err != nil {
+		if err := s.markBlockSeenBatch(ctx, policy, ops, hashes[start:end], missing[start:end]); err != nil {
 			return nil, err
 		}
 	}
@@ -58,7 +75,7 @@ func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]b
 }
 
 // markBlockSeenBatch is one batch of MarkBlockSeen. It sets missing for each of hashes.
-func (s *Store) markBlockSeenBatch(ctx context.Context, policy *aerospike.BatchWritePolicy, hashes []chainhash.Hash, missing []bool) error {
+func (s *Store) markBlockSeenBatch(ctx context.Context, policy *aerospike.BatchWritePolicy, ops []*aerospike.Operation, hashes []chainhash.Hash, missing []bool) error {
 	records := make([]aerospike.BatchRecordIfc, len(hashes))
 
 	for i := range hashes {
@@ -67,7 +84,7 @@ func (s *Store) markBlockSeenBatch(ctx context.Context, policy *aerospike.BatchW
 			return errors.NewProcessingError("[MarkBlockSeen][%s] error in aerospike NewKey", hashes[i].String(), err)
 		}
 
-		records[i] = aerospike.NewBatchWrite(policy, key, aerospike.PutOp(aerospike.NewBin(fields.BlockSeen.String(), true)))
+		records[i] = aerospike.NewBatchWrite(policy, key, ops...)
 	}
 
 	if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
@@ -89,6 +106,31 @@ func (s *Store) markBlockSeenBatch(ctx context.Context, policy *aerospike.BatchW
 	}
 
 	return nil
+}
+
+// holdLoserOps raises the delete height of a conflicting record that is not preserved to deleteAt
+// where it is lower or absent, and adds 1 to the dahVer of a paged one it raises. They change no
+// other record.
+func (s *Store) holdLoserOps(deleteAt uint32) []*aerospike.Operation {
+	dahBin, conflicting := fields.DeleteAtHeight.String(), fields.Conflicting.String()
+	height := aerospike.ExpIntVal(int64(deleteAt))
+
+	raises := []*aerospike.Expression{
+		aerospike.ExpBinExists(conflicting),
+		aerospike.ExpEq(aerospike.ExpBoolBin(conflicting), aerospike.ExpBoolVal(true)),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.PreserveUntil.String())),
+		aerospike.ExpOr(aerospike.ExpNot(aerospike.ExpBinExists(dahBin)), aerospike.ExpLess(aerospike.ExpIntBin(dahBin), height)),
+	}
+
+	paged := append([]*aerospike.Expression{aerospike.ExpBinExists(fields.TotalExtraRecs.String())}, raises...)
+
+	return []*aerospike.Operation{
+		// before the height is raised, since its condition reads the old one
+		aerospike.ExpWriteOp(fields.DAHVersion.String(), aerospike.ExpCond(
+			aerospike.ExpAnd(paged...), s.buildDAHVersionBumpExpression(), aerospike.ExpUnknown(),
+		), aerospike.ExpWriteFlagEvalNoFail),
+		aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(aerospike.ExpAnd(raises...), height, aerospike.ExpUnknown()), aerospike.ExpWriteFlagEvalNoFail),
+	}
 }
 
 // unwindShed is DeleteCompleteAndUnspend for a transaction this submission created: it claims the
@@ -127,7 +169,7 @@ func (s *Store) unwindShed(ctx context.Context, hash *chainhash.Hash, spends []*
 		}
 	}
 
-	if err = s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends); err != nil {
+	if _, err = s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends, nil); err != nil {
 		return &utxo.UnwindError{Outcome: utxo.UnwindUnspendFailed,
 			Err: errors.NewStorageError("[DeleteCompleteAndUnspend][%s] the record stays rolling back and claimed, a sweep or a block will finish it", hash.String(), err)}
 	}
@@ -232,6 +274,653 @@ func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error
 	return &utxo.UnwindError{Outcome: utxo.UnwindRefused, Err: refused}
 }
 
+// loserClaim is what the finisher of a conflict loser's removal takes from the claimed record.
+type loserClaim struct {
+	position uint64
+	// height is the height the parents it releases are judged due at.
+	height uint32
+	pages  int
+}
+
+// loserClaimOf is the loserClaim of a claimed record read as state, or nil when the claim is not a
+// loser's (it carries no loserSince).
+func (s *Store) loserClaimOf(state creatingState) *loserClaim {
+	if !state.hasLoserSince {
+		return nil
+	}
+
+	return &loserClaim{position: state.lanePosition, height: s.GetBlockHeight(), pages: state.childCount}
+}
+
+// removeLoser is aeropruner.Options.RemoveLoser: it removes the conflict loser hash, whose lane
+// position the lane rule lets go, for a pass pruning at height, and leaves the hold a taken back
+// transaction leaves. It reads the record with its body, keeps it while a conflicting child it lists
+// has a record or one of its outputs is spent, claims it with one filtered write, and then runs the
+// steps of a shed rollback: free the inputs, take its name off its parents' lists, delete its pages
+// and files, leave the hold. A stop after the claim leaves a rolling-back record that the pruner's
+// creating sweep, or a block that brings the transaction, finishes.
+func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position uint64, height uint32) (aeropruner.LoserResult, error) {
+	result := func(outcome aeropruner.LoserOutcome) (aeropruner.LoserResult, error) {
+		return aeropruner.LoserResult{Outcome: outcome}, nil
+	}
+
+	key, attempt, err := s.newShedClaim(ctx, hash)
+	if err != nil {
+		return aeropruner.LoserResult{}, err
+	}
+
+	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key)
+	if getErr != nil {
+		if errors.Is(getErr, aerospike.ErrKeyNotFound) {
+			return result(aeropruner.LoserGone)
+		}
+
+		return aeropruner.LoserResult{}, errors.NewStorageError("error reading the record", getErr)
+	}
+
+	state := creatingStateFromBins(rec.Bins)
+	conflicting, _ := rec.Bins[fields.Conflicting.String()].(bool)
+
+	switch {
+	case state.hold || state.rollingBack || !conflicting:
+		return result(aeropruner.LoserGone)
+	case state.creating:
+		return result(aeropruner.LoserUnjudged)
+	}
+
+	tx, err := s.loserTx(ctx, hash, rec.Bins)
+	if err != nil {
+		return aeropruner.LoserResult{}, err
+	}
+
+	if tx == nil {
+		return result(aeropruner.LoserNoBody)
+	}
+
+	if !state.hasUnminedSince {
+		return result(aeropruner.LoserNoHeight)
+	}
+
+	spends, err := utxo.SpendsForTx(tx)
+	if err != nil {
+		return aeropruner.LoserResult{}, err
+	}
+
+	if outcome, err := s.checkLoserChildren(key, rec); err != nil || outcome != "" {
+		return aeropruner.LoserResult{Outcome: outcome}, err
+	}
+
+	version, _ := rec.Bins[fields.DAHVersion.String()].(int)
+	pages := state.childCount
+
+	if pages > 0 {
+		var outcome aeropruner.LoserOutcome
+
+		if version, outcome, err = s.flagLoserPages(key, hash, pages, version); err != nil || outcome != "" {
+			return aeropruner.LoserResult{Outcome: outcome}, err
+		}
+	}
+
+	spenders, held, err := s.loserSpenders(hash, rec.Bins, pages)
+	if err != nil {
+		return aeropruner.LoserResult{}, err
+	}
+
+	if held {
+		holder, err := s.nonLoser(spenders)
+		if err != nil {
+			return aeropruner.LoserResult{}, err
+		}
+
+		return aeropruner.LoserResult{Outcome: aeropruner.LoserHeldOutput, Holder: holder}, nil
+	}
+
+	holdUntil := time.Now().Unix() + s.holdSeconds()
+
+	if claimErr := s.claimLoserRecord(ctx, key, attempt, holdUntil, height, position, pages, version); claimErr != nil {
+		switch {
+		case errors.Is(claimErr, aerospike.ErrKeyNotFound):
+			return result(aeropruner.LoserGone)
+		case isFilteredOut(claimErr):
+			return result(aeropruner.LoserUnjudged)
+		}
+
+		// As in unwindShed: the record carrying the token of this call is the proof that a write whose
+		// answer is lost landed.
+		landed := false
+
+		if ctx.Err() == nil {
+			claimed, readErr := s.readCreatingState(key)
+			landed = readErr == nil && bytes.Equal(claimed.attempt, attempt)
+		}
+
+		if !landed {
+			return aeropruner.LoserResult{}, errors.NewStorageError("the claim of the record did not answer and is not known to be on it", claimErr)
+		}
+	}
+
+	released, err := s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends, &loserClaim{position: position, height: height, pages: pages})
+	if err != nil {
+		return aeropruner.LoserResult{}, errors.NewStorageError("the record stays rolling back and claimed, a sweep or a block will finish it", err)
+	}
+
+	return aeropruner.LoserResult{Outcome: aeropruner.LoserRemoved, Released: released}, nil
+}
+
+// loserTx is the transaction of the loser hash, read from the bins of its master record or from the
+// external store, with its parent outputs. It is nil when the store holds no body that names its
+// inputs.
+func (s *Store) loserTx(ctx context.Context, hash *chainhash.Hash, bins aerospike.BinMap) (*bt.Tx, error) {
+	var (
+		tx  *bt.Tx
+		err error
+	)
+
+	if external, _ := bins[fields.External.String()].(bool); external {
+		if tx, err = s.getExternalTransaction(ctx, *hash); err != nil {
+			if errors.Is(err, errors.ErrNotFound) {
+				return nil, nil
+			}
+
+			return nil, err
+		}
+	} else {
+		if bodyNotRetained(bins) || bins[fields.Inputs.String()] == nil {
+			return nil, nil
+		}
+
+		if tx, err = s.getTxFromBins(bins); err != nil {
+			return nil, err
+		}
+
+		tx = withoutParentOutputs(bins, tx)
+	}
+
+	if tx == nil || len(tx.Inputs) == 0 {
+		return nil, nil
+	}
+
+	if err = s.decorateMissingParents(ctx, tx); err != nil {
+		return nil, err
+	}
+
+	return tx, nil
+}
+
+// checkLoserChildren looks at the records the conflictingChildren list of the loser rec names. A
+// hold or an absent record is a stale name; any other record is a child, and the outcome is
+// has_child. With no child it takes the stale names off with one write, filtered on the generation
+// of rec, and a refusal is has_child too. LoserGone says the removal goes on.
+func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (aeropruner.LoserOutcome, error) {
+	names, _ := rec.Bins[fields.ConflictingChildren.String()].([]interface{})
+	if len(names) == 0 {
+		return "", nil
+	}
+
+	records := make([]aerospike.BatchRecordIfc, len(names))
+
+	for i, name := range names {
+		txID, _ := name.([]byte)
+
+		childKey, err := aerospike.NewKey(s.namespace, s.setName, txID)
+		if err != nil {
+			return "", errors.NewProcessingError("error in aerospike NewKey", err)
+		}
+
+		records[i] = aerospike.NewBatchRead(nil, childKey, []string{fields.Hold.String()})
+	}
+
+	if err := s.batchOperateInChunks(records); err != nil {
+		return "", errors.NewStorageError("error reading the conflicting children", err)
+	}
+
+	for _, record := range records {
+		batchRec := record.BatchRec()
+
+		switch {
+		case isKeyNotFound(batchRec.Err):
+		case batchRec.Err != nil:
+			return "", errors.NewStorageError("error reading a conflicting child", batchRec.Err)
+		default:
+			if hold, _ := batchRec.Record.Bins[fields.Hold.String()].(bool); !hold {
+				return aeropruner.LoserHasChild, nil
+			}
+		}
+	}
+
+	policy := s.shedWritePolicy()
+	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
+	policy.Generation = rec.Generation
+
+	err := s.shedWrite("name", func() aerospike.Error {
+		_, err := s.client.Operate(policy, key, aerospike.ListRemoveByValueListOp(fields.ConflictingChildren.String(), names, aerospike.ListReturnTypeNone))
+		return err
+	})
+	if err != nil {
+		switch {
+		case err.Matches(types.GENERATION_ERROR):
+			return aeropruner.LoserHasChild, nil
+		case errors.Is(err, aerospike.ErrKeyNotFound):
+			return aeropruner.LoserGone, nil
+		}
+
+		return "", errors.NewStorageError("error removing the stale names", err)
+	}
+
+	return "", nil
+}
+
+// flagLoserPages sets the conflicting flag on the pages of a loser that lack it (a mark made by an
+// older build), with the page write SetConflicting uses. It returns the master's dahVer, which the
+// claim is filtered on; an empty outcome says the removal goes on.
+func (s *Store) flagLoserPages(key *aerospike.Key, hash *chainhash.Hash, pages, version int) (int, aeropruner.LoserOutcome, error) {
+	bins, err := s.readLoserPages(hash, pages)
+	if err != nil {
+		return 0, "", err
+	}
+
+	flagged := true
+
+	for _, page := range bins {
+		if flag, _ := page[fields.Conflicting.String()].(bool); page != nil && !flag {
+			flagged = false
+		}
+	}
+
+	if flagged {
+		return version, "", nil
+	}
+
+	masters, err := s.writeConflictingMasters([]*aerospike.Key{key}, true, 0)
+	if err != nil {
+		return 0, "", err
+	}
+
+	master := masters[0]
+	if master.gone || !master.conflicting {
+		return 0, aeropruner.LoserUnjudged, nil
+	}
+
+	differ, err := s.writeConflictingPages([]conflictingPageWrite{{hash: hash, master: master}})
+	if err != nil {
+		return 0, "", err
+	}
+
+	if len(differ) > 0 {
+		return 0, aeropruner.LoserUnjudged, nil
+	}
+
+	return master.version, "", nil
+}
+
+// readLoserPages reads what a removal needs of pagination records 1 to pages of hash, one bin map
+// per page, nil for a page that is gone.
+func (s *Store) readLoserPages(hash *chainhash.Hash, pages int) ([]aerospike.BinMap, error) {
+	records := make([]aerospike.BatchRecordIfc, pages)
+
+	for i := range records {
+		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(hash, uint32(i+1))) //nolint:gosec // a page number is small
+		if err != nil {
+			return nil, errors.NewProcessingError("error in aerospike NewKey", err)
+		}
+
+		records[i] = aerospike.NewBatchRead(nil, key, []string{fields.Conflicting.String(), fields.SpentUtxos.String(), fields.Utxos.String()})
+	}
+
+	if err := s.batchOperateInChunks(records); err != nil {
+		return nil, errors.NewStorageError("error reading the pagination records", err)
+	}
+
+	bins := make([]aerospike.BinMap, pages)
+
+	for i, record := range records {
+		batchRec := record.BatchRec()
+
+		switch {
+		case isKeyNotFound(batchRec.Err):
+		case batchRec.Err != nil:
+			return nil, errors.NewStorageError("error reading a pagination record", batchRec.Err)
+		default:
+			bins[i] = batchRec.Record.Bins
+		}
+	}
+
+	return bins, nil
+}
+
+// loserSpenders reads which outputs of the loser hash are spent, on its master record, as read in
+// bins, and on each of its pages. It returns the distinct spenders found and whether an output is
+// spent.
+func (s *Store) loserSpenders(hash *chainhash.Hash, bins aerospike.BinMap, pages int) ([]chainhash.Hash, bool, error) {
+	records := []aerospike.BinMap{bins}
+
+	if pages > 0 {
+		pageBins, err := s.readLoserPages(hash, pages)
+		if err != nil {
+			return nil, false, err
+		}
+
+		records = append(records, pageBins...)
+	}
+
+	var spenders []chainhash.Hash
+
+	spentPages, _ := bins[fields.SpentExtraRecs.String()].(int)
+	held := spentPages > 0
+	seen := make(map[chainhash.Hash]struct{})
+
+	for _, record := range records {
+		if spent, _ := record[fields.SpentUtxos.String()].(int); spent > 0 {
+			held = true
+		}
+
+		utxos, _ := record[fields.Utxos.String()].([]interface{})
+
+		for _, entry := range utxos {
+			b, _ := entry.([]byte)
+			if len(b) != 68 || bytes.Equal(b[32:], frozenUTXOBytes) {
+				continue
+			}
+
+			held = true
+
+			spender := chainhash.Hash(b[32:64])
+			if _, ok := seen[spender]; !ok {
+				seen[spender] = struct{}{}
+				spenders = append(spenders, spender)
+			}
+		}
+	}
+
+	return spenders, held, nil
+}
+
+// nonLoser is one of spenders whose record is not conflicting, or nil when every one is.
+func (s *Store) nonLoser(spenders []chainhash.Hash) (*chainhash.Hash, error) {
+	if len(spenders) == 0 {
+		return nil, nil
+	}
+
+	records := make([]aerospike.BatchRecordIfc, len(spenders))
+
+	for i := range spenders {
+		key, err := aerospike.NewKey(s.namespace, s.setName, spenders[i][:])
+		if err != nil {
+			return nil, errors.NewProcessingError("error in aerospike NewKey", err)
+		}
+
+		records[i] = aerospike.NewBatchRead(nil, key, []string{fields.Conflicting.String()})
+	}
+
+	if err := s.batchOperateInChunks(records); err != nil {
+		return nil, errors.NewStorageError("error reading the spenders", err)
+	}
+
+	for i, record := range records {
+		batchRec := record.BatchRec()
+
+		switch {
+		case isKeyNotFound(batchRec.Err):
+			return &spenders[i], nil
+		case batchRec.Err != nil:
+			return nil, errors.NewStorageError("error reading a spender", batchRec.Err)
+		}
+
+		if conflicting, _ := batchRec.Record.Bins[fields.Conflicting.String()].(bool); !conflicting {
+			return &spenders[i], nil
+		}
+	}
+
+	return nil, nil
+}
+
+// claimLoserRecord is the one write that takes a conflict loser for removal. It is filtered on the
+// record still being a loser that is due at height, with no spent output or page, no listed child,
+// not creating, rolling back or preserved, with an unminedSince, at the lane position judged, with
+// no live spend lease, and, when paged, at the dahVer read when its pages were. It makes the record
+// rolling back under the token, claimed until holdUntil, keeps its unminedSince as loserSince, sets
+// unminedSince to height and removes the delete height and the parents' lane positions. The
+// blockSeen bin does not refuse it: a mark holds a loser through its delete height (MarkBlockSeen).
+// It is sent once.
+func (s *Store) claimLoserRecord(ctx context.Context, key *aerospike.Key, attempt []byte, holdUntil int64, height uint32, position uint64, pages, version int) aerospike.Error {
+	dahBin, unminedBin := fields.DeleteAtHeight.String(), fields.UnminedSince.String()
+	listBin := fields.ConflictingChildren.String()
+
+	conditions := []*aerospike.Expression{
+		aerospike.ExpBinExists(fields.Conflicting.String()),
+		aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true)),
+		aerospike.ExpBinExists(dahBin),
+		aerospike.ExpLessEq(aerospike.ExpIntBin(dahBin), aerospike.ExpIntVal(int64(height))),
+		aerospike.ExpEq(aerospike.ExpIntBin(fields.SpentUtxos.String()), aerospike.ExpIntVal(0)),
+		aerospike.ExpOr(
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.SpentExtraRecs.String())),
+			aerospike.ExpEq(aerospike.ExpIntBin(fields.SpentExtraRecs.String()), aerospike.ExpIntVal(0)),
+		),
+		aerospike.ExpOr(
+			aerospike.ExpNot(aerospike.ExpBinExists(listBin)),
+			aerospike.ExpEq(aerospike.ExpListSize(aerospike.ExpListBin(listBin)), aerospike.ExpIntVal(0)),
+		),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Creating.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.RollingBack.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.PreserveUntil.String())),
+		aerospike.ExpBinExists(unminedBin),
+		aerospike.ExpBinExists(fields.LanePosition.String()),
+		aerospike.ExpEq(aerospike.ExpIntBin(fields.LanePosition.String()), aerospike.ExpIntVal(lane.ToSigned(position))),
+		s.noLiveSpendLease(time.Now().Unix()),
+	}
+
+	if pages > 0 {
+		versionBin := fields.DAHVersion.String()
+		conditions = append(conditions, aerospike.ExpEq(
+			aerospike.ExpCond(aerospike.ExpBinExists(versionBin), aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(0)),
+			aerospike.ExpIntVal(int64(version)),
+		))
+	}
+
+	policy := s.shedWritePolicy()
+	policy.FilterExpression = aerospike.ExpAnd(conditions...)
+
+	return s.shedWrite("claim", func() aerospike.Error {
+		_, err := s.client.OperateOnceBefore(shedDeadline(ctx, holdUntil), policy, key,
+			// written first: it reads the unminedSince the write below replaces
+			aerospike.ExpWriteOp(fields.LoserSince.String(), aerospike.ExpIntBin(unminedBin), aerospike.ExpWriteFlagDefault),
+			aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), true)),
+			aerospike.PutOp(aerospike.NewBin(fields.RollingBack.String(), true)),
+			aerospike.PutOp(aerospike.NewBin(fields.Attempt.String(), attempt)),
+			aerospike.PutOp(aerospike.NewBin(fields.Busy.String(), true)),
+			aerospike.PutOp(aerospike.NewBin(fields.HoldUntil.String(), int(holdUntil))),
+			aerospike.PutOp(aerospike.NewBin(unminedBin, int(height))),
+			aerospike.PutOp(aerospike.NewBin(fields.ParentLanePositions.String(), nil)),
+			aerospike.ExpWriteOp(fields.DAHVersion.String(), s.buildDAHVersionBumpExpression(), aerospike.ExpWriteFlagEvalNoFail),
+			aerospike.PutOp(aerospike.NewBin(dahBin, nil)),
+		)
+
+		return err
+	})
+}
+
+// splitOwnSpends reads, once per parent record, the slot of each output spends names, and returns
+// apart those whose slot holds position, which this record's transaction spent, and the others. A
+// spend of a parent record that is gone is in neither.
+func (s *Store) splitOwnSpends(spends []*utxo.Spend, position uint64) (own, others []*utxo.Spend, err error) {
+	var (
+		records []aerospike.BatchRecordIfc
+		index   = make([]int, len(spends))
+		seen    = make(map[string]int)
+	)
+
+	for i, spend := range spends {
+		keySource := uaerospike.CalculateKeySource(spend.TxID, spend.Vout, s.utxoBatchSize)
+
+		n, ok := seen[string(keySource)]
+		if !ok {
+			key, err := aerospike.NewKey(s.namespace, s.setName, keySource)
+			if err != nil {
+				return nil, nil, errors.NewProcessingError("error in aerospike NewKey", err)
+			}
+
+			n = len(records)
+			seen[string(keySource)] = n
+			records = append(records, aerospike.NewBatchRead(nil, key, []string{fields.SpendingLanePositions.String()}))
+		}
+
+		index[i] = n
+	}
+
+	if err := s.batchOperateInChunks(records); err != nil {
+		return nil, nil, errors.NewStorageError("error reading the slots of the parents", err)
+	}
+
+	for i, spend := range spends {
+		batchRec := records[index[i]].BatchRec()
+
+		if isKeyNotFound(batchRec.Err) {
+			continue
+		}
+
+		if batchRec.Err != nil || batchRec.Record == nil {
+			return nil, nil, errors.NewStorageError("error reading the slots of parent %s", spend.TxID.String(), batchRec.Err)
+		}
+
+		slot := slotAt(batchRec.Record.Bins[fields.SpendingLanePositions.String()], int(s.calculateOffsetForOutput(spend.Vout)))
+
+		if lane.Valid(position) && slot == position {
+			own = append(own, spend)
+		} else {
+			others = append(others, spend)
+		}
+	}
+
+	return own, others, nil
+}
+
+// unlistLoser takes hash off the conflictingChildren list of the parent of each of spends, one
+// write per parent, sent once before the claim's deadline, and returns the parents the write
+// answers as released at height. A parent that is gone is done.
+func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, height uint32) ([]aeropruner.LoserParent, error) {
+	var released []aeropruner.LoserParent
+
+	done := make(map[chainhash.Hash]struct{})
+	listBin := fields.ConflictingChildren.String()
+
+	read := func(name string, bin fields.FieldName) *aerospike.Operation {
+		return aerospike.ExpReadOp(name, aerospike.ExpIntBin(bin.String()), aerospike.ExpReadFlagEvalNoFail)
+	}
+
+	for _, spend := range spends {
+		parent := *spend.TxID
+		if _, ok := done[parent]; ok {
+			continue
+		}
+
+		done[parent] = struct{}{}
+
+		key, err := aerospike.NewKey(s.namespace, s.setName, parent[:])
+		if err != nil {
+			return nil, errors.NewProcessingError("error in aerospike NewKey", err)
+		}
+
+		var rec *aerospike.Record
+
+		writeErr := s.shedWrite("name", func() aerospike.Error {
+			var opErr aerospike.Error
+
+			rec, opErr = s.client.OperateOnceBefore(shedDeadline(ctx, holdUntil), s.shedWritePolicy(), key,
+				aerospike.ListRemoveByValueOp(listBin, hash.CloneBytes(), aerospike.ListReturnTypeNone),
+				aerospike.ExpReadOp("pConflicting", aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpReadFlagEvalNoFail),
+				aerospike.ExpReadOp("pCreating", aerospike.ExpBinExists(fields.Creating.String()), aerospike.ExpReadFlagDefault),
+				aerospike.ExpReadOp("pNames", aerospike.ExpCond(
+					aerospike.ExpBinExists(listBin), aerospike.ExpListSize(aerospike.ExpListBin(listBin)), aerospike.ExpIntVal(0),
+				), aerospike.ExpReadFlagDefault),
+				read("pDAH", fields.DeleteAtHeight),
+				read("pSpent", fields.SpentUtxos),
+				read("pSpentPages", fields.SpentExtraRecs),
+				read("pPosition", fields.LanePosition),
+				read("pVersion", fields.DAHVersion),
+				read("pPages", fields.TotalExtraRecs),
+			)
+
+			return opErr
+		})
+		if writeErr != nil {
+			if errors.Is(writeErr, aerospike.ErrKeyNotFound) {
+				continue
+			}
+
+			return nil, errors.NewStorageError("error taking %s off the list of %s", hash.String(), parent.String(), writeErr)
+		}
+
+		if rec == nil {
+			continue
+		}
+
+		conflicting, _ := rec.Bins["pConflicting"].(bool)
+		creating, _ := rec.Bins["pCreating"].(bool)
+		names, _ := rec.Bins["pNames"].(int)
+		spent, _ := rec.Bins["pSpent"].(int)
+		spentPages, _ := rec.Bins["pSpentPages"].(int)
+		dah, due := rec.Bins["pDAH"].(int)
+
+		if !conflicting || creating || !due || int64(dah) > int64(height) || spent != 0 || spentPages != 0 || names != 0 {
+			continue
+		}
+
+		loser := aeropruner.LoserParent{TxID: parent}
+
+		if position, ok := rec.Bins["pPosition"].(int); ok {
+			loser.LanePosition = lane.FromSigned(int64(position))
+		}
+
+		if version, ok := rec.Bins["pVersion"].(int); ok {
+			loser.DAHVersion = int64(version)
+		}
+
+		loser.ExtraRecords, loser.Master = rec.Bins["pPages"].(int)
+		released = append(released, loser)
+	}
+
+	return released, nil
+}
+
+// deleteLoserPages deletes pagination records 1 to pages of a claimed loser, one request per batch,
+// with no retry and none sent at or after the claim's deadline. A page that is gone is done.
+func (s *Store) deleteLoserPages(ctx context.Context, hash *chainhash.Hash, holdUntil int64, pages int) error {
+	deletePolicy := aerospike.NewBatchDeletePolicy()
+
+	for start := 1; start <= pages; start += maxBatchKeys {
+		end := min(start+maxBatchKeys-1, pages)
+		records := make([]aerospike.BatchRecordIfc, 0, end-start+1)
+
+		for num := start; num <= end; num++ {
+			key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(hash, uint32(num))) //nolint:gosec // a page number is small
+			if err != nil {
+				return errors.NewProcessingError("error in aerospike NewKey", err)
+			}
+
+			records = append(records, aerospike.NewBatchDelete(deletePolicy, key))
+		}
+
+		policy := util.GetAerospikeBatchPolicy(s.settings)
+		policy.MaxRetries = 0
+
+		if err := s.shedWrite("page", func() aerospike.Error {
+			// A zero deadline, which shedDeadline gives a done context, sends nothing.
+			_, err := s.client.BatchOperateBefore(shedDeadline(ctx, holdUntil), policy, records)
+			return err
+		}); err != nil {
+			return errors.NewStorageError("error deleting the pagination records of %s", hash.String(), err)
+		}
+
+		for _, record := range records {
+			if recordErr := record.BatchRec().Err; recordErr != nil && !isKeyNotFound(recordErr) {
+				return errors.NewStorageError("error deleting a pagination record of %s", hash.String(), recordErr)
+			}
+		}
+	}
+
+	return nil
+}
+
 // shedWritePolicy is the policy of a write of a shed rollback that is sent once and leaves the expiry
 // of the record as it is.
 func (s *Store) shedWritePolicy() *aerospike.WritePolicy {
@@ -251,6 +940,9 @@ func (s *Store) shedWritePolicy() *aerospike.WritePolicy {
 // goes the way of an open one: a submission may have spent an input again since the reversal. An open
 // or reversed rollback given spends therefore needs every spend of the transaction's inputs, since it
 // is recorded as reversed once the ones given are freed. A failure keeps the claim.
+//
+// A rollback that is a conflict loser's removal (the record carries loserSince) also takes the loser's
+// name off the lists of its parents after the frees, and deletes its page records before its files.
 //
 // The pruner sweep gives the inputs of an open rollback from the transaction it reads. Where the
 // external transaction file is already gone it has none to give, so it cannot finish a rollback that
@@ -302,11 +994,11 @@ func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, at
 
 	switch step {
 	case utxo.ShedRollbackReversed:
-		err = s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends)
+		_, err = s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends, s.loserClaimOf(state))
 	case utxo.ShedRollbackCleaned:
-		err = s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
+		err = s.cleanShedRollback(ctx, key, hash, attempt, holdUntil, s.loserClaimOf(state))
 	default:
-		if err = s.freeShedSpends(ctx, hash, holdUntil, spends); err == nil {
+		if err = s.freeShedSpends(ctx, hash, holdUntil, spends, nil); err == nil {
 			err = s.releaseShedClaim(ctx, key, hash, attempt, holdUntil)
 		}
 	}
@@ -389,31 +1081,70 @@ func (s *Store) takeShedClaim(ctx context.Context, key *aerospike.Key, attempt [
 }
 
 // finishOpenShedRollback takes a claimed, open rollback to its hold: it frees spends, records that
-// they are free, and removes the files of the record.
-func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte, holdUntil int64, spends []*utxo.Spend) error {
-	if err := s.freeShedSpends(ctx, hash, holdUntil, spends); err != nil {
-		return err
+// they are free, and removes the files of the record. For a conflict loser (loser not nil) it also
+// takes the loser's name off the lists of its parents after freeing, and returns the parents that
+// releases.
+func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte, holdUntil int64, spends []*utxo.Spend,
+	loser *loserClaim) ([]aeropruner.LoserParent, error) {
+	if err := s.freeShedSpends(ctx, hash, holdUntil, spends, loser); err != nil {
+		return nil, err
+	}
+
+	var released []aeropruner.LoserParent
+
+	if loser != nil {
+		var err error
+
+		if released, err = s.unlistLoser(ctx, hash, holdUntil, spends, loser.height); err != nil {
+			return nil, err
+		}
 	}
 
 	holdUntil, err := s.markShedReversed(ctx, key, hash, attempt, holdUntil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return s.cleanShedRollback(ctx, key, hash, attempt, holdUntil)
+	if err = s.cleanShedRollback(ctx, key, hash, attempt, holdUntil, loser); err != nil {
+		return nil, err
+	}
+
+	return released, nil
 }
 
 // freeShedSpends reverses spends under the claim that holdUntil names in one pass, each write sent
 // once, skipping an input the transaction can never have spent. Any other failure is returned. No write
-// of an input starts at or after shedDeadline.
-func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend) error {
+// of an input starts at or after shedDeadline. A spend recorded before the record and historical
+// stays (keepBelowHeight), except that a conflict loser (loser not nil) frees at any age a spend
+// whose output's slot holds its own lane position (splitOwnSpends).
+func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, loser *loserClaim) error {
 	if len(spends) == 0 {
 		return nil
 	}
 
 	ctx = withSendOnceBefore(utxo.WithReversedRecord(ctx, hash), shedDeadline(ctx, holdUntil))
 
-	return s.Unspend(ctx, spends)
+	if loser == nil {
+		return s.Unspend(ctx, spends)
+	}
+
+	own, others, err := s.splitOwnSpends(spends, loser.position)
+	if err != nil {
+		return err
+	}
+
+	if len(own) > 0 {
+		// A guard with no record keeps no spend; the unspend still checks the spender.
+		if err = s.Unspend(utxo.WithReversedRecord(ctx, nil), own); err != nil {
+			return err
+		}
+	}
+
+	if len(others) == 0 {
+		return nil
+	}
+
+	return s.Unspend(ctx, others)
 }
 
 // markShedReversed records that every input of the rollback is free and renews the claim in the same
@@ -444,15 +1175,22 @@ func (s *Store) markShedReversed(ctx context.Context, key *aerospike.Key, hash *
 }
 
 // cleanShedRollback removes the files of a reversed rollback, each with one request, and turns the
-// record into a hold, under the claim that holdUntil names. The claim of the record refused one with
-// pagination records, so there are none to remove.
-func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte, holdUntil int64) error {
+// record into a hold, under the claim that holdUntil names. The claim of a shed record refused one
+// with pagination records; a conflict loser (loser not nil) may have them, and they are deleted
+// first, while the master still counts them.
+func (s *Store) cleanShedRollback(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte, holdUntil int64, loser *loserClaim) error {
 	cleanupCtx, cancel := context.WithDeadline(ctx, time.Unix(holdUntil, 0))
 	defer cancel()
 
 	// The caller was cancelled, or the claim or the caller's time ran out: no removal starts.
 	if err := cleanupCtx.Err(); err != nil {
 		return errors.NewContextCanceledError("the files of %s were not removed", hash.String(), err)
+	}
+
+	if loser != nil && loser.pages > 0 {
+		if err := s.deleteLoserPages(ctx, hash, holdUntil, loser.pages); err != nil {
+			return err
+		}
 	}
 
 	if err := s.deleteExternalBlobs(cleanupCtx, hash, options.WithSingleAttempt()); err != nil {

@@ -370,9 +370,10 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 // keepBelowHeight returns the keepBelowHeight argument of the unspends that run under ctx: the
 // height below which a recorded spend stays (utxo.KeepBelowHeight), or 0 when ctx carries no
 // create-first reversal guard. The store reads the unminedSince of the tentative record being
-// rolled back, which is the height the record was created at. A record that is gone, or one that
-// carries none, leaves the age rule alone to decide. A read that fails fails the unspend, so no
-// spend is cleared that the guard could not judge.
+// rolled back, which is the height the record was created at, or on the claim of a conflict
+// loser's removal its loserSince, since the claim replaces unminedSince. A record that is gone, or
+// one that carries none, leaves the age rule alone to decide. A read that fails fails the unspend,
+// so no spend is cleared that the guard could not judge.
 func (s *Store) keepBelowHeight(ctx context.Context) (uint32, error) {
 	guard, ok := utxo.ReversalGuardFrom(ctx)
 	if !ok || guard.Record == nil {
@@ -400,8 +401,13 @@ func (s *Store) keepBelowHeight(ctx context.Context) (uint32, error) {
 
 	var recordHeight uint32
 
-	if state.hasUnminedSince && state.unminedSince > 0 {
-		recordHeight = uint32(min(state.unminedSince, math.MaxUint32)) //nolint:gosec // bounded by the min
+	since, hasSince := state.unminedSince, state.hasUnminedSince
+	if state.hasLoserSince {
+		since, hasSince = state.loserSince, true
+	}
+
+	if hasSince && since > 0 {
+		recordHeight = uint32(min(since, math.MaxUint32)) //nolint:gosec // bounded by the min
 	}
 
 	return utxo.KeepBelowHeight(recordHeight, max(s.GetBlockHeight(), guard.CallHeight), retention), nil

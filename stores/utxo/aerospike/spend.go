@@ -1601,9 +1601,19 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 // separates its spends from a pruned record's. A tentative record that carries the markOwed stamp
 // owns every spend, whatever its age: a block of the longest chain holds its transaction, so the
 // spend is not a replay of a pruned record.
+//
+// The claimed record of a conflict loser (loserSince) whose inputs are not yet free owns a spend
+// whose output's slot holds its lane position, and one recorded at or after loserSince. The create
+// that follows finds the record and finishes its removal. Any other rolling-back record owns none.
 func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	switch {
-	case state.absent, state.hold, state.rollingBack:
+	case state.absent, state.hold:
+		return false
+	case state.rollingBack && state.hasLoserSince && !state.reversed:
+		ownSlot := item.spend.SlotLaneHeld && lane.Valid(state.lanePosition) && item.spend.SlotLanePosition == state.lanePosition
+
+		return ownSlot || (state.loserSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.loserSince))
+	case state.rollingBack:
 		return false
 	case !state.creating:
 		return true

@@ -1,6 +1,7 @@
 package pruner
 
 import (
+	"bytes"
 	"context"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"golang.org/x/sync/errgroup"
 )
 
 // The lane rule as a gate on today's delete, at utxostore_laneMigration rows and lanes. At shadow
@@ -21,7 +23,9 @@ import (
 // clears a parent's references, and deletes only what gate lets through:
 //
 //   - Both rules delete it: deleted.
-//   - A conflict loser: today's rule alone decides, so it is deleted.
+//   - A conflict loser, at rows: today's rule alone decides, so it is deleted.
+//   - A conflict loser, at lanes: its master never reaches the gate, and no delete batch takes it by
+//     key. JudgeLoser judges its position and the store removes it, children first (removeLosers).
 //   - The lane rule keeps it (an unmined, fork-only or shallow parent or spender), or cannot judge it
 //     for a reason that does not pass (no_position, coinbase): kept, and its delete height moved to
 //     the pass's height plus the lane depth (pushBack).
@@ -198,17 +202,335 @@ func (l *laneShadow) newPush(rec *aerospike.Result, reason string) lanePush {
 	}
 
 	if txID := bytesBin(rec.Record.Bins[l.s.fieldTxID]); extra > 0 && len(txID) == chainhash.HashSize {
-		p.pages = make([]*aerospike.Key, 0, extra)
+		p.pages = l.s.pageKeys((*chainhash.Hash)(txID), extra)
+	}
 
-		for num := 1; num <= extra; num++ {
-			key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal((*chainhash.Hash)(txID), uint32(num))) //nolint:gosec // a page number is small
-			if err == nil {
-				p.pages = append(p.pages, key)
+	return p
+}
+
+// pageKeys are the keys of pagination records 1 to extra of txID.
+func (s *Service) pageKeys(txID *chainhash.Hash, extra int) []*aerospike.Key {
+	keys := make([]*aerospike.Key, 0, extra)
+
+	for num := 1; num <= extra; num++ {
+		key, err := aerospike.NewKey(s.namespace, s.set, uaerospike.CalculateKeySourceInternal(txID, uint32(num))) //nolint:gosec // a page number is small
+		if err == nil {
+			keys = append(keys, key)
+		}
+	}
+
+	return keys
+}
+
+// LoserOutcome is what became of one conflict loser at utxostore_laneMigration lanes, the outcome
+// label of utxo_pruner_losers_total.
+type LoserOutcome string
+
+const (
+	// LoserRemoved: the removal left the loser's placeholder.
+	LoserRemoved LoserOutcome = "removed"
+	// LoserMined: the lane rule keeps it, since a block took its position. Its delete height moves back.
+	LoserMined LoserOutcome = "mined"
+	// LoserUnjudged: the lane rule cannot say yet, or the record changed between the read and the
+	// claim. Nothing is written.
+	LoserUnjudged LoserOutcome = "unjudged"
+	// LoserHasChild: a conflicting child it lists has a record. Nothing is written.
+	LoserHasChild LoserOutcome = "has_child"
+	// LoserHeldOutput: one of its outputs is spent. Its delete height moves back when a spender is not
+	// itself a loser; otherwise nothing is written.
+	LoserHeldOutput LoserOutcome = "held_output"
+	// LoserNoBody: the store holds no body to take its inputs from. Its delete height moves back.
+	LoserNoBody LoserOutcome = "no_body"
+	// LoserNoHeight: it holds no unminedSince. Its delete height moves back.
+	LoserNoHeight LoserOutcome = "no_height"
+	// LoserFailed: a read or a write failed. Nothing more is written; a claim already made is finished
+	// by the pruner's creating sweep or by a block.
+	LoserFailed LoserOutcome = "failed"
+	// LoserGone: there is no loser left to remove, such as one another worker claimed. Not counted.
+	LoserGone LoserOutcome = ""
+)
+
+// LoserResult is the answer of Options.RemoveLoser for one loser.
+type LoserResult struct {
+	Outcome LoserOutcome
+	// Holder is, for held_output, a spender of one of the loser's outputs that is not itself a loser;
+	// nil when every spender is one.
+	Holder *chainhash.Hash
+	// Released are the parents the removal left with nothing else holding them.
+	Released []LoserParent
+}
+
+// LoserParent is a conflict loser that a removal released: due at the pass's height, with no output
+// of its master spent, no conflicting child listed and no removal open, as the write that took the
+// removed loser's name off its list read it.
+type LoserParent struct {
+	TxID         chainhash.Hash
+	LanePosition uint64
+	// DAHVersion, ExtraRecords and Master are what a push-back of the record needs.
+	DAHVersion   int64
+	ExtraRecords int
+	Master       bool
+}
+
+const (
+	// maxLoserRounds is how many times one chunk follows the parents its removals release in one
+	// pass. What is left stays due for the next pass.
+	maxLoserRounds = 64
+	// loserWorkers is how many losers of one round are removed at once.
+	loserWorkers = 8
+)
+
+// SetMaxLoserRounds replaces maxLoserRounds for this service. Tests only.
+func (s *Service) SetMaxLoserRounds(rounds int) {
+	s.maxLoserRounds = rounds
+}
+
+// conflictLoser is one due loser of a pass at lanes: its txid, its lane position and the push-back
+// that keeping it makes.
+type conflictLoser struct {
+	txID chainhash.Hash
+	pos  uint64
+	push lanePush
+}
+
+// takeLosers takes the conflicting master records out of the chunk, and out of the records the lane
+// gate judges, and returns them as losers. Their pages follow the master (dropUnminedRecords).
+func (l *laneShadow) takeLosers(chunk []*aerospike.Result) ([]*aerospike.Result, []conflictLoser) {
+	var (
+		losers []conflictLoser
+		taken  map[*aerospike.Result]struct{}
+	)
+
+	for _, rec := range chunk {
+		if !l.s.isConflictingMaster(rec) {
+			continue
+		}
+
+		bins := rec.Record.Bins
+		loser := conflictLoser{pos: binLanePosition(bins[binLanePos]), push: l.newPush(rec, "")}
+		copy(loser.txID[:], bytesBin(bins[l.s.fieldTxID]))
+
+		if taken == nil {
+			taken = make(map[*aerospike.Result]struct{})
+		}
+
+		taken[rec] = struct{}{}
+		losers = append(losers, loser)
+	}
+
+	if taken == nil {
+		return chunk, nil
+	}
+
+	l.records = withoutRecords(l.records, taken)
+
+	return withoutRecords(chunk, taken), losers
+}
+
+// isConflictingMaster reports whether rec is the master record of a conflicting transaction: the
+// record with totalExtraRecs, or the one stored under the bare txid.
+func (s *Service) isConflictingMaster(rec *aerospike.Result) bool {
+	if rec.Err != nil || rec.Record == nil || rec.Record.Bins == nil {
+		return false
+	}
+
+	if conflicting, _ := rec.Record.Bins[s.fieldConflicting].(bool); !conflicting {
+		return false
+	}
+
+	txID := bytesBin(rec.Record.Bins[s.fieldTxID])
+	if len(txID) != chainhash.HashSize {
+		return false
+	}
+
+	if _, ok := rec.Record.Bins[s.fieldTotalExtraRecs]; ok {
+		return true
+	}
+
+	key, err := aerospike.NewKey(s.namespace, s.set, uaerospike.CalculateKeySourceInternal((*chainhash.Hash)(txID), 0))
+
+	return err == nil && bytes.Equal(key.Digest(), rec.Record.Key.Digest())
+}
+
+// withoutRecords is records without those in drop, in order.
+func withoutRecords(records []*aerospike.Result, drop map[*aerospike.Result]struct{}) []*aerospike.Result {
+	kept := make([]*aerospike.Result, 0, len(records))
+
+	for _, rec := range records {
+		if _, ok := drop[rec]; !ok {
+			kept = append(kept, rec)
+		}
+	}
+
+	return kept
+}
+
+// removeLosers judges each loser and hands those the lane rule lets go to the store, then does the
+// same with the parents their removals release, up to maxLoserRounds rounds, so a chain of losers
+// goes in one pass. It queues the push-backs finish makes. It returns how many losers it removed, on
+// a dry run (pruner_skipDeletions) how many it would hand to the store, and how many it kept.
+func (l *laneShadow) removeLosers(ctx context.Context, losers []conflictLoser) (removed, kept int) {
+	s := l.s
+
+	var (
+		failed     int
+		firstError error
+		// stayed holds the losers counted in kept, so one a later removal releases is not counted twice.
+		stayed = make(map[chainhash.Hash]struct{})
+	)
+
+	rounds := maxLoserRounds
+	if s.maxLoserRounds > 0 {
+		rounds = s.maxLoserRounds
+	}
+
+	for round := 0; round < rounds && len(losers) > 0 && ctx.Err() == nil; round++ {
+		due := l.judgeLosers(losers, stayed)
+
+		if s.settings.Pruner.SkipDeletions {
+			return removed + len(due), len(stayed)
+		}
+
+		if s.removeLoser == nil {
+			return removed, len(stayed) + len(due)
+		}
+
+		results, errs := s.callRemoveLoser(ctx, due, l.height)
+
+		losers = nil
+		released := make(map[chainhash.Hash]struct{})
+
+		for i := range due {
+			loser, result := &due[i], results[i]
+
+			if errs[i] != nil {
+				result.Outcome = LoserFailed
+				failed++
+
+				if firstError == nil {
+					firstError = errors.NewProcessingError("loser %s", loser.txID.String(), errs[i])
+				}
+			}
+
+			if result.Outcome != LoserGone {
+				prometheusUtxoLosers.WithLabelValues(string(result.Outcome)).Inc()
+			}
+
+			switch result.Outcome {
+			case LoserRemoved:
+				removed++
+			case LoserGone:
+			case LoserHeldOutput:
+				stayed[loser.txID] = struct{}{}
+
+				if result.Holder != nil {
+					s.logger.Warnf("[pruner] conflict loser %s kept: transaction %s, which is not a loser, spends one of its outputs", loser.txID.String(), result.Holder.String())
+					l.pushLoser(loser, string(LoserHeldOutput))
+				}
+			case LoserNoBody, LoserNoHeight:
+				stayed[loser.txID] = struct{}{}
+
+				s.logger.Warnf("[pruner] conflict loser %s kept: %s", loser.txID.String(), result.Outcome)
+				l.pushLoser(loser, string(result.Outcome))
+			default:
+				stayed[loser.txID] = struct{}{}
+			}
+
+			for _, parent := range result.Released {
+				if _, ok := released[parent.TxID]; ok {
+					continue
+				}
+
+				released[parent.TxID] = struct{}{}
+				delete(stayed, parent.TxID)
+				losers = append(losers, s.releasedLoser(parent))
 			}
 		}
 	}
 
-	return p
+	if failed > 0 {
+		s.logger.Errorf("[pruner] removing %d conflict losers failed (sample error: %v)", failed, firstError)
+	}
+
+	return removed, len(stayed)
+}
+
+// judgeLosers judges each loser's position and returns those to remove. It queues the push-back of
+// one a block holds, and records it and every other it keeps in stayed.
+func (l *laneShadow) judgeLosers(losers []conflictLoser, stayed map[chainhash.Hash]struct{}) []conflictLoser {
+	start := time.Now()
+	defer l.judge.Time(start)
+
+	due := make([]conflictLoser, 0, len(losers))
+
+	for i := range losers {
+		loser := &losers[i]
+
+		switch fate, verdict := l.judge.JudgeLoser(loser.pos, l.height); fate {
+		case lanereader.LoserRemove:
+			due = append(due, *loser)
+		case lanereader.LoserKeep:
+			stayed[loser.txID] = struct{}{}
+
+			prometheusUtxoLosers.WithLabelValues(string(LoserMined)).Inc()
+			l.s.logger.Warnf("[pruner] conflict loser %s kept: a block took its lane position (%s)", loser.txID.String(), verdict.Reason)
+			l.pushLoser(loser, verdict.Reason)
+		default:
+			stayed[loser.txID] = struct{}{}
+
+			prometheusUtxoLosers.WithLabelValues(string(LoserUnjudged)).Inc()
+		}
+	}
+
+	return due
+}
+
+// pushLoser queues the push-back of a loser kept for reason.
+func (l *laneShadow) pushLoser(loser *conflictLoser, reason string) {
+	push := loser.push
+	push.reason = reason
+	l.pushes = append(l.pushes, push)
+}
+
+// releasedLoser is the loser a released parent is.
+func (s *Service) releasedLoser(parent LoserParent) conflictLoser {
+	loser := conflictLoser{txID: parent.TxID, pos: parent.LanePosition, push: lanePush{master: parent.Master, version: parent.DAHVersion}}
+
+	key, err := aerospike.NewKey(s.namespace, s.set, uaerospike.CalculateKeySourceInternal(&parent.TxID, 0))
+	if err == nil {
+		loser.push.key = key
+	}
+
+	if parent.ExtraRecords > 0 {
+		loser.push.pages = s.pageKeys(&parent.TxID, parent.ExtraRecords)
+	}
+
+	return loser
+}
+
+// callRemoveLoser hands each loser of a round to the store, loserWorkers at a time, checking ctx
+// before each. A loser not started when ctx ends is answered LoserGone.
+func (s *Service) callRemoveLoser(ctx context.Context, losers []conflictLoser, height uint32) ([]LoserResult, []error) {
+	results := make([]LoserResult, len(losers))
+	errs := make([]error, len(losers))
+
+	var g errgroup.Group
+
+	g.SetLimit(loserWorkers)
+
+	for i := range losers {
+		g.Go(func() error {
+			if ctx.Err() == nil {
+				results[i], errs[i] = s.removeLoser(ctx, &losers[i].txID, losers[i].pos, height)
+			}
+
+			return nil
+		})
+	}
+
+	_ = g.Wait()
+
+	return results, errs
 }
 
 // finish makes the gated chunk's push-backs and slot checks once its delete batch is done, and adds

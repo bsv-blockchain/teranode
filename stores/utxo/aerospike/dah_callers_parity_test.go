@@ -580,8 +580,9 @@ func TestSetConflictingDAHByLaneStep(t *testing.T) {
 				_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*hash}, true)
 				require.NoError(t, err)
 
+				// At lanes a lower stamp is raised to the loser delete height, which here is today's.
 				want := dahParityInt(dahParitySpendHeight + retention)
-				if stale {
+				if stale && step != settings.LaneMigrationLanes {
 					want = dahParityInt(5)
 				}
 
