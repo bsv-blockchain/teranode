@@ -853,8 +853,8 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 
 		// What this transaction spends, taken from the stored record in preference to the
 		// serialized body. A store that bounds how long it keeps transactions returns no body
-		// for an old one, and a transaction that lost a double-spend is kept indefinitely
-		// because it may still need promoting, so the two conditions meet routinely. This used
+		// for an old one, while the record of a transaction that lost a double-spend can outlive
+		// its body and may still need promoting, so the two conditions can meet. This used
 		// to skip such a transaction outright and silently, which meant the demotion did not
 		// happen and nobody was told.
 		demotedInpoints, inErr := counterConflictingInpoints(demotedMeta)

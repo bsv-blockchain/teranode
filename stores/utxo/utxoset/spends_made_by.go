@@ -42,10 +42,10 @@ SELECT k.pos, j.spending_vin, j.satoshis, j.script, j.hash_override
 // It deliberately does NOT read the transaction. A UTXO's identity is computed partly from the
 // amount and locking script of the output being spent, and a transaction only carries those when
 // it is stored in extended form, which this store does not do. More importantly the transaction
-// itself is not permanent here: its bytes are dropped once past their retention window, while a
-// transaction that lost a double-spend is kept indefinitely because it may still need promoting.
-// Anything answering this from the transaction would therefore stop working after a couple of
-// days, silently, on exactly the transactions this is for.
+// itself is not permanent here: its bytes are dropped once past their retention window, while the
+// identity row of a transaction that lost a double-spend can outlive them, and such a transaction
+// may still need promoting. Anything answering this from the transaction would therefore stop
+// working after a couple of days, silently, on exactly the transactions this is for.
 //
 // The two sources it uses instead both outlive that. The list of what a transaction spends is on
 // the identity row and lasts as long as the transaction does. The journal copied down each
