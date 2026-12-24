@@ -29,7 +29,7 @@ control "Host" as Host
 database "Peers" as Peers
 entity "Topic" as Topic
 
-Node -> P2PClient: Start(ctx, topicNames...)
+Node -> P2PClient: NewClient(config)
 activate P2PClient
 
 P2PClient -> DHT: initDHT(ctx)

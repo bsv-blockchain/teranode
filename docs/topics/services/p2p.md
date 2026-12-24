@@ -207,11 +207,11 @@ In the previous section, the P2P Service created a `P2PClient as part of the ini
 
 1. **Initialization of DHT and libp2p Host**:
 
-    - The `P2PClient` struct, upon invocation of its `Start` method, initializes the DHT with `initDHT`, unless `p2p_dht_mode` is `off`. This step sets up the DHT for the libp2p host (`s.host`), which allows for peer discovery and content routing within the P2P network. The DHT is bootstrapped from the configured bootstrap peers to integrate the client into the existing network.
+    - When the P2P Service creates the client, `p2pMessageBus.NewClient` creates the libp2p host and initializes the DHT with `initDHT`, unless `p2p_dht_mode` is `off`. The DHT runs on that host, which allows for peer discovery and content routing within the P2P network. The DHT is bootstrapped from the configured bootstrap peers to integrate the client into the existing network.
 
 2. **Setting Up Routing Discovery**:
 
-    - Once the DHT is initialized, `P2PClient.Start` sets up `routingDiscovery` with the created DHT instance. This discovery service is responsible for locating peers within the network and advertising the client's own presence.
+    - Once the DHT is initialized, `NewClient` sets up `routingDiscovery` with the created DHT instance. This discovery service is responsible for locating peers within the network and advertising the client's own presence.
     - The node takes part in the DHT in one of two modes:
 
         - `server`: Advertises its topics, queries the DHT, and stores records and answers queries for other peers. Stored records are limited to 100,000 in total and 64 per peer
