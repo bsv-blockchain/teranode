@@ -796,6 +796,7 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 			"unlocked":     {bin: fields.Locked, set: false, was: true},
 			"conflicting":  {bin: fields.Conflicting, set: true, was: false},
 			"in a block":   {bin: fields.BlockIDs, set: []interface{}{1}},
+			"marked":       {bin: fields.BlockSeen, set: true},
 			"creating":     {bin: fields.Creating, set: true},
 			"rolling back": {bin: fields.RollingBack, set: true},
 		} {
