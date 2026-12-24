@@ -106,25 +106,8 @@ const (
 	// the unwind only starts once the hand-off has given up — so an ingest goroutine's
 	// total retention is BlockAssemblyShedRetryTimeout + ShedUnwindTimeout.
 	//
-	// It is ONE budget for the whole sequence, not a per-phase one, and the sequence has
-	// more in it than the name suggests: the complete delete (a master read, the master
-	// delete, then on a paginated transaction the batched pagination-child passes and
-	// the blob deletes), then TWO verify passes of up to shedUnwindVerifyAttempts reads
-	// each with a short pause between them, then the Unspend — all sharing
-	// this one deadline. Under a slow store each pass therefore gets fewer attempts than
-	// shedUnwindVerifyAttempts before the context short-circuits it, and the second pass
-	// can be cut short entirely by a budget the cascade and the first pass already
-	// spent, leaving the unwind failing closed having effectively tried once — which is
-	// why the setting's longdesc carries a sizing rule keyed on the store's P99 rather
-	// than just a default.
-	//
-	// The master read is the one step this deadline cannot cut short: the Aerospike Go
-	// client does not observe the context on it, so it is bounded by
-	// aerospike_readPolicy instead. It counts toward the P99 the sizing rule asks for,
-	// but not toward what this bound can interrupt.
-	//
-	// 2s covers that whole sequence — including both verify passes — against a store
-	// whose healthy latency is sub-millisecond.
+	// It is ONE budget for the whole unwind, not one per step. The setting's longdesc says what
+	// running out of it leaves behind on each store.
 	defaultShedUnwindTimeout = 2 * time.Second
 
 	// defaultTwoPhaseCommitTimeout is the fallback for validator_twoPhaseCommitTimeout,
@@ -4066,6 +4049,17 @@ func (v *Validator) handoffFloor() time.Duration {
 //	                    operator can recover from the logged outpoints. Never
 //	                    consensus-visible.
 //
+// The Aerospike store keeps the record instead of deleting it first: one conditional write
+// makes it rolling back and claimed, which no block can store T over, then the inputs are
+// freed and the record becomes a hold.
+//
+// # A record that is relied on stays
+//
+// The utxoset and Aerospike stores refuse to delete a record this call created when a block
+// check marked it (utxo.Store.MarkBlockSeen), a child spent one of its outputs, or it is no
+// longer locked and unmined (utxo.UnwindRefused); Aerospike also keeps one with pagination
+// records (utxo.UnwindKeptLarge). The transaction then stays stored with its inputs spent.
+//
 // # Verify-after-delete
 //
 // The ordering argument only holds if the delete actually deleted. This method hands
@@ -4073,7 +4067,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // depends on the store. The utxoset store deletes, checks and restores in one database
 // transaction under the lock every create of the transaction takes, and reads nothing
 // back: a failure before the commit rolls the whole call back, and a failed commit leaves
-// either state, reported as unverified. The other stores run
+// either state, reported as unverified. The Aerospike store keeps the record claimed while
+// it frees the inputs. The SQL and Pebble stores, and every store for a spend-only shed, run
 // utxo.DeleteCompleteThenUnspend, which is what the rest of this section describes. It
 // calls DeleteComplete (the cascading delete that removes the master record first, then
 // the pagination children and the external blob) and reads the record back, because a
@@ -4165,13 +4160,13 @@ func (v *Validator) handoffFloor() time.Duration {
 //     and this unwind then removes the record it was told about. See the residual
 //     bullet below, which is the same root cause.
 //
-//   - No descendant can have spent T's outputs, because no block-context
-//     validation reaches here: a shed whose options carry InBlock returns at the
-//     block-context arm in Validate instead of unwinding. Locked is NOT what
-//     gives that: spends carrying utxo.WithIgnoreLocked(true) do exist, on exactly
+//   - A descendant may have spent T's outputs. A shed whose options carry InBlock
+//     returns at the block-context arm in Validate instead of unwinding, but Locked
+//     does not stop a spend carrying utxo.WithIgnoreLocked(true), and those exist on
 //     the block-context paths (subtree validation's per-subtree and levelled
 //     pipelines, and both CheckSubtree branches), so a descendant arriving in a
-//     peer subtree can and does spend a Locked parent's outputs.
+//     peer subtree can spend a Locked parent's outputs. The utxoset and Aerospike
+//     stores refuse the delete then (utxo.UnwindRefused).
 //
 //   - Only the addToBlockAssembly branch reaches this, which is the only path
 //     that can produce a shed. Setting AddTXToBlockAssembly=false is one way a
@@ -4232,8 +4227,7 @@ func (v *Validator) handoffFloor() time.Duration {
 // slow store spends it on the earlier phases and each pass can get fewer attempts than
 // shedUnwindVerifyAttempts before failing closed. The second pass is the one that goes
 // first: the cascade and the first pass can consume the budget between them, cutting it
-// short entirely. The cascade's opening master read is bounded by aerospike_readPolicy
-// rather than by this deadline, because the client ignores the context on that call.
+// short entirely.
 func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spentUtxos []*utxo.Spend, createdRecord bool) error {
 	prometheusValidatorShedUnwindTotal.Inc()
 
@@ -4273,6 +4267,16 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 
 	switch unwindErr.Outcome {
 	case utxo.UnwindResidue:
+	case utxo.UnwindRefused:
+		// Not a failure: the record is relied on, so it stays. A block that relies on it unlocks it
+		// when it is mined; the check reloads block assembly for one that is still locked then.
+		prometheusValidatorShedUnwindRefused.WithLabelValues("block_or_child").Inc()
+		v.logger.Warnf("[unwindShed][%s] unwind refused, the transaction stays stored and outpoints %s stay spent: %v", txID, unwindOutpoints(spentUtxos), err)
+		v.trackInBlockShed(tx.TxIDChainHash())
+	case utxo.UnwindKeptLarge:
+		// Not tracked: a sender could otherwise force a block assembly reset every time it likes.
+		prometheusValidatorShedUnwindRefused.WithLabelValues("large").Inc()
+		v.logger.Warnf("[unwindShed][%s] too large to unwind, the transaction stays stored and locked with outpoints %s spent until block assembly reloads: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindDeleteFailed:
 		v.logger.Errorf("[unwindShed][%s] unwind stopped before reversing the inputs (the error says which step failed); outpoints %s deliberately stay spent so no competing spend can take the inputs of a surviving record: %v", txID, unwindOutpoints(spentUtxos), err)
 	case utxo.UnwindRecordSurvived:
@@ -4291,7 +4295,7 @@ func (v *Validator) unwindShed(ctx context.Context, tx *bt.Tx, txID string, spen
 		prometheusValidatorShedUnwindUnverified.Inc()
 		v.logger.Errorf("[unwindShed][%s] could not confirm the store holds no record for this transaction (fail closed; after a failed commit the store cannot tell whether its unspend landed), outpoints %s may be unspendable and need operator recovery: %v", txID, unwindOutpoints(spentUtxos), err)
 	default:
-		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable and need operator recovery: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
+		v.logger.Errorf("[unwindShed][%s] failed to unspend %d input(s) of a shed transaction; outpoints %s are temporarily unspendable, and need operator recovery unless the error says a sweep or a block will finish it: %v", txID, len(spentUtxos), unwindOutpoints(spentUtxos), err)
 	}
 
 	return err

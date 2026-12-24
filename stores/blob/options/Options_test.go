@@ -249,9 +249,15 @@ func TestFileOptionsToQuery(t *testing.T) {
 			WithFilename("test.txt"),
 			WithAllowOverwrite(true),
 			WithFormatVersion(fileformat.FormatVersion2),
+			WithSingleAttempt(),
 		}
 
 		query := FileOptionsToQuery(fileformat.FileTypeSubtreeMeta, opts...)
+
+		// The blob server reads it back.
+		carried, err := QueryToFileOptions(query)
+		require.NoError(t, err)
+		assert.True(t, MergeOptions(NewStoreOptions(), carried).SingleAttempt)
 
 		assert.Equal(t, "5", query.Get("dah"))
 		assert.Equal(t, "test.txt", query.Get("filename"))

@@ -61,6 +61,8 @@ const (
 	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback needs
 	// no transaction data to finish
 	Reversed FieldName = "reversed"
+	// BlockSeen marks a record that a block or announced subtree relies on (utxo.Store MarkBlockSeen)
+	BlockSeen FieldName = "blockSeen"
 	// Finalizing marks a creating master whose finalize has begun to clear its pagination children: every
 	// input of the attempt is spent, and no rollback may claim the record from then on
 	Finalizing FieldName = "finalizing"

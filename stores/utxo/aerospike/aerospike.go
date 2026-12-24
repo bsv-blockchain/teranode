@@ -351,6 +351,10 @@ type Store struct {
 	// batchOperateFn is a test-only override for s.client.BatchOperate; nil means use the real client.
 	batchOperateFn func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
 
+	// shedWriteFn is a test-only wrapper around each write of a shed rollback to the backend; nil
+	// means the write runs as it is.
+	shedWriteFn func(step string, write func() aerospike.Error) aerospike.Error
+
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()

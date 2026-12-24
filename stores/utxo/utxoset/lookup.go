@@ -1133,6 +1133,7 @@ func (r *minedRow) toMeta(hash *chainhash.Hash) (*meta.Data, error) {
 		IsCoinbase:  r.flags&FlagCoinbase != 0,
 		Conflicting: r.flags&FlagConflicting != 0,
 		Locked:      r.flags&FlagLocked != 0,
+		BlockSeen:   r.flags&FlagBlockSeen != 0,
 	}
 
 	if r.sizeInBytes != nil {

@@ -221,6 +221,20 @@ func (m *MockStore) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Ha
 	return args.Bool(0), args.Error(1)
 }
 
+func (m *MockStore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	args := m.Called(ctx, hashes)
+	missing, _ := args.Get(0).([]bool)
+
+	return missing, args.Error(1)
+}
+
+func (m *MockStore) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	args := m.Called(ctx, hash, attempt, spends)
+	step, _ := args.Get(0).(utxo.ShedRollbackStep)
+
+	return step, args.Error(1)
+}
+
 func (m *MockStore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
 	args := m.Called(ctx, hash, attempt)
 	return args.Bool(0), args.Error(1)
