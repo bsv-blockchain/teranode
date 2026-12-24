@@ -1,0 +1,37 @@
+Undoes bsv-blockchain/teranode#2036 at sql.go sendSpendBatch: the batch refuses the later of two claims on
+an output itself, so the recorded spender loses to a double spend that reached the batch first.
+Mutant-Package: ./stores/utxo/sql
+Mutant-Run: ^TestRandomOperations$/^sqlite$
+Mutant-Expect: the owner's repeated spend was refused beside a double spend
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/sql/sql.go b/stores/utxo/sql/sql.go
+index 0f3946378c..63e3b2f856 100644
+--- a/stores/utxo/sql/sql.go
++++ b/stores/utxo/sql/sql.go
+@@ -3129,6 +3129,25 @@ func (s *Store) sendSpendBatch(batch []*batchSpend) {
+ 			}
+ 		}
+ 	}()
++	claimed := make(map[string]*batchSpend, len(batch)) // mutant: the batch decides competing claims itself
++	kept := batch[:0:0]
++
++	for _, item := range batch {
++		key := fmt.Sprintf("%s:%d", item.spend.TxID, item.spend.Vout)
++		if first, ok := claimed[key]; ok && !bytes.Equal(first.spend.SpendingData.Bytes(), item.spend.SpendingData.Bytes()) {
++			item.errCh <- errors.NewUtxoSpentError(*item.spend.TxID, item.spend.Vout, *item.spend.UTXOHash, first.spend.SpendingData)
++			continue
++		}
++
++		claimed[key] = item
++		kept = append(kept, item)
++	}
++
++	batch = kept
++	if len(batch) == 0 {
++		return
++	}
++
+ 	s.retrySpendBatchContext(ctx, batch, func(batch []*batchSpend) bool {
+ 		return s.trySendSpendBatch(ctx, batch)
+ 	})
