@@ -1517,6 +1517,8 @@ func (s *Store) stampChildren(txHash *chainhash.Hash, keys []*aerospike.Key, att
 // for the next attempt, so a later sequential create from a different caller finds the master
 // present, fills in the missing child, and used to report success.
 //
+// A record 0 that only read the master has no error either, so that caller clears masterCreated.
+//
 // alreadyPresent and failed list the record indices in each state, so the caller can log
 // them without walking the results again. Split out from storeExternallyWithLock so the
 // rule can be tested without an Aerospike client — the surrounding function acquires the
@@ -1592,7 +1594,11 @@ func (s *Store) storeExternallyWithLock(
 	longList := bItem.longParentLanes()
 
 	// Acquire lock FIRST to prevent duplicate work. Its life covers the parts beside the records.
-	lockKey, lockToken, err := s.acquireLock(bItem.txHash, len(binsToStore)+parentLanePartCount(len(longList)))
+	lockRecords := len(binsToStore) + parentLanePartCount(len(longList))
+	// Taken before the acquire, so a write bounded by the lock's life ends no later than the lock does.
+	locked := time.Now()
+
+	lockKey, lockToken, err := s.acquireLock(bItem.txHash, lockRecords)
 	if err != nil {
 		// A held lock means another attempt is writing the records, or an earlier
 		// attempt's release failed and the lock waits out its TTL. Either way this
@@ -1641,6 +1647,10 @@ func (s *Store) storeExternallyWithLock(
 		}
 	}()
 
+	// Bounds the writes of a list in parts. Another create may take the lock once its life is over.
+	lockCtx, cancel := lockBoundContext(ctx, locked, lockRecords)
+	defer cancel()
+
 	// Pre-create all record keys to fail fast on key creation errors
 	recordKeys, err := s.prepareRecordKeys(bItem.txHash, len(binsToStore))
 	if err != nil {
@@ -1657,12 +1667,17 @@ func (s *Store) storeExternallyWithLock(
 	} else {
 		master, readErr := s.recoveryMasterState(bItem.txHash)
 		if readErr != nil {
-			bItem.complete(errors.NewStorageError("[%s] reading the master record of %s", funcName, bItem.txHash.String(), readErr))
+			// The transaction may be stored, so the caller keeps its spends.
+			bItem.complete(createMayHaveCommittedError(errors.NewStorageError("[%s] reading the master record of %s", funcName, bItem.txHash.String(), readErr)))
 			return
 		}
 
 		rollingBack, writeParts = master.rollingBack, master.absent
 	}
+
+	// With a long list and a master record the batch only reads the master. A delete takes no
+	// creation lock, and a write here could put back a deleted master without the list's marker.
+	readMaster := longList != nil && !writeParts
 
 	if rollingBack {
 		bItem.complete(errors.NewTxExistsError("transaction already exists: %s", bItem.txHash))
@@ -1675,6 +1690,11 @@ func (s *Store) storeExternallyWithLock(
 	timeStart := time.Now()
 	writeOptions := append([]options.FileOption{options.WithDeleteAt(0)}, fileOptions...)
 	if err := s.writeExternalFile(ctx, bItem.txHash, fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+		if writeParts && lockCtx.Err() != nil {
+			bItem.complete(lockLapsedCreateError(ctx, funcName, bItem.txHash, err))
+			return
+		}
+
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}
@@ -1683,8 +1703,14 @@ func (s *Store) storeExternallyWithLock(
 
 	// The parts go before the master, so a master that holds the marker has every part it names. A
 	// stop here leaves parts with no master, which the next create of the transaction replaces.
+	// Neither is sent after the lock's life.
 	if writeParts {
-		if err := s.writeParentLaneParts(ctx, bItem.txHash, 0, longList); err != nil {
+		if err := s.writeParentLaneParts(lockCtx, bItem.txHash, 0, longList); err != nil {
+			if lockCtx.Err() != nil || errors.IsContextError(err) {
+				bItem.complete(lockLapsedCreateError(ctx, funcName, bItem.txHash, err))
+				return
+			}
+
 			bItem.complete(errors.NewStorageError("[%s] writing the parent lane positions of %s", funcName, bItem.txHash.String(), err))
 			return
 		}
@@ -1705,8 +1731,14 @@ func (s *Store) storeExternallyWithLock(
 	batchWritePolicy.RecordExistsAction = aerospike.CREATE_ONLY
 
 	for idx, bins := range binsToStore {
-		binsWithCreating := s.ensureCreatingBin(bins, true)
 		key := recordKeys[idx]
+
+		if idx == 0 && readMaster {
+			batchRecords[idx] = aerospike.NewBatchReadHeader(nil, key)
+			continue
+		}
+
+		binsWithCreating := s.ensureCreatingBin(bins, true)
 
 		putOps := make([]*aerospike.Operation, len(binsWithCreating))
 		for i, bin := range binsWithCreating {
@@ -1732,12 +1764,30 @@ func (s *Store) storeExternallyWithLock(
 
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
+	if writeParts {
+		_, err = s.batchOperateWithin(lockCtx, batchPolicy, batchRecords)
+	} else {
+		err = s.batchOperate(batchPolicy, batchRecords)
+	}
+
+	if readMaster && isKeyNotFound(batchRecords[0].BatchRec().Err) {
+		// The transaction was stored until just now, and may have been finished and pruned, so the
+		// caller keeps its spends. A repeat finds no master and writes the whole transaction.
+		bItem.complete(createMayHaveCommittedError(errors.NewStorageError("[%s] the record of tx %s was deleted while it was being completed", funcName, bItem.txHash)))
+		return
+	}
+
 	// A batch of one record answers with that record's own error. For a one-page transaction that is
-	// external for its parent list, an existing master is the recovery path below, not a failed batch.
-	err = s.batchOperate(batchPolicy, batchRecords)
-	if err != nil && !(longList != nil && len(batchRecords) == 1 && isKeyExists(batchRecords[0].BatchRec().Err)) {
+	// external for its parent list, a master another create wrote since the read above is the recovery
+	// path below, not a failed batch.
+	if err != nil && !(writeParts && len(batchRecords) == 1 && isKeyExists(batchRecords[0].BatchRec().Err)) {
+		if writeParts && (lockCtx.Err() != nil || errors.IsContextError(err)) {
+			bItem.complete(lockLapsedCreateError(ctx, funcName, bItem.txHash, err))
+			return
+		}
+
 		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
-		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
+		if readMaster || isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
 			return
 		}
@@ -1748,6 +1798,11 @@ func (s *Store) storeExternallyWithLock(
 
 	// Check results - KEY_EXISTS_ERROR means recovery (completing previous attempt)
 	masterCreated, alreadyPresent, failed := classifyCreateBatchResults(batchRecords)
+
+	// The read that found the master wrote nothing.
+	if readMaster && masterCreated {
+		masterCreated, alreadyPresent = false, append([]int{0}, alreadyPresent...)
+	}
 
 	if masterCreated && writeParts && afterParentLaneMasterWritten != nil {
 		if err := afterParentLaneMasterWritten(); err != nil {
@@ -1783,9 +1838,10 @@ func (s *Store) storeExternallyWithLock(
 		// The creating bin in each record prevents UTXO spending until all records exist
 		// The defer will release the lock, allowing another process to finish the creation
 		failErr := errors.NewStorageError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
-		if recordMayExist(batchRecords[0].BatchRec()) {
-			// The master record makes the transaction exist, creating, so its
-			// spends must stay for the next attempt to complete it.
+		if readMaster || recordMayExist(batchRecords[0].BatchRec()) || (writeParts && lockCtx.Err() != nil) {
+			// The master record makes the transaction exist, creating, so its spends must stay for
+			// the next attempt to complete it. Once the lock's life is over, another create may
+			// have written it.
 			bItem.complete(createMayHaveCommittedError(failErr))
 			return
 		}
@@ -2310,6 +2366,24 @@ func unlessAlreadyFinal(err error) error {
 // inputs of a stored transaction.
 func creatingNotClearedError(funcName string, txHash *chainhash.Hash, clearErr error) error {
 	return createMayHaveCommittedError(errors.NewStorageError("[%s] tx %s is stored but its creating flag was not cleared", funcName, txHash, clearErr))
+}
+
+// lockLapsedCreateError is the error of a create whose parts or records failed to write once the
+// creation lock's life, which bounds them, was over. Another create may have stored the transaction
+// by then, so it is marked outcome-unknown. While ctx has not ended, a context error in cause is
+// the lock's and not the caller's. The retry predicate refuses one, in the message text too, so
+// cause is then left out.
+func lockLapsedCreateError(ctx context.Context, funcName string, txHash *chainhash.Hash, cause error) error {
+	const message = "[%s] the create of tx %s was stopped before its records were written"
+
+	switch {
+	case ctx.Err() != nil:
+		return createMayHaveCommittedError(errors.NewStorageError(message, funcName, txHash, cause))
+	case errors.IsContextError(cause):
+		return createMayHaveCommittedError(errors.NewStorageError(message, funcName, txHash))
+	default:
+		return createMayHaveCommittedError(errors.NewStorageError(message+": %v", funcName, txHash, cause.Error()))
+	}
 }
 
 // createMayHaveCommittedError marks err, from a create write that may have

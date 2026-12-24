@@ -122,6 +122,15 @@ func SetMaxParentLanePositions(n int) (restore func()) {
 	return func() { maxParentLanePositions = was }
 }
 
+// SetCreationLockLife makes every bound on the writes under a creation lock end life after the lock
+// was taken, and returns the function that puts it back. The lock record keeps its own expiry.
+func SetCreationLockLife(life time.Duration) (restore func()) {
+	was := creationLockLife
+	creationLockLife = func(int) time.Duration { return life }
+
+	return func() { creationLockLife = was }
+}
+
 // ConflictWALFallbackScans is the number of this store's WAL reads that scanned the set.
 func (s *Store) ConflictWALFallbackScans() int64 {
 	return s.conflictWALScans.Load()
