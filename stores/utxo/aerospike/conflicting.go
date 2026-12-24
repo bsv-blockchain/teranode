@@ -755,7 +755,10 @@ func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []ui
 }
 
 // markConflictingChildrenFull sets childrenFull on the parent at key, whose record is too large to
-// take a child's name, under filter. taken is false when the parent is gone or filter refuses it.
+// take a child's name, under filter. When not even the mark fits, the same write takes the last name
+// off the list to make room. The mark guards that child from the parent's removal, and the conflict
+// walks miss it as they miss a child whose name was refused.
+// taken is false when the parent is gone or filter refuses it.
 // Below lanes it writes nothing. A store that honours it starts no write after the deadline of ctx.
 func (s *Store) markConflictingChildrenFull(ctx context.Context, key *aerospike.Key, filter *aerospike.Expression) (taken bool, err error) {
 	if !s.lanesDAH() {
@@ -766,11 +769,28 @@ func (s *Store) markConflictingChildrenFull(ctx context.Context, key *aerospike.
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
 	policy.FilterExpression = filter
 
-	record := aerospike.NewBatchWrite(policy, key, aerospike.PutOp(aerospike.NewBin(fields.ConflictingChildrenFull.String(), 1)))
+	mark := aerospike.PutOp(aerospike.NewBin(fields.ConflictingChildrenFull.String(), 1))
 
-	_, batchErr := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), []aerospike.BatchRecordIfc{record})
+	write := func(ops ...*aerospike.Operation) (recordErr, batchErr error) {
+		record := aerospike.NewBatchWrite(policy, key, ops...)
 
-	switch recordErr := record.BatchRec().Err; {
+		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), []aerospike.BatchRecordIfc{record}); err != nil {
+			batchErr = err
+		}
+
+		if err := record.BatchRec().Err; err != nil {
+			recordErr = err
+		}
+
+		return recordErr, batchErr
+	}
+
+	recordErr, batchErr := write(mark)
+	if hasResultCode(recordErr, types.RECORD_TOO_BIG) {
+		recordErr, batchErr = write(aerospike.ListRemoveByIndexOp(fields.ConflictingChildren.String(), -1, aerospike.ListReturnTypeNone), mark)
+	}
+
+	switch {
 	case isKeyNotFound(recordErr), isFilteredOut(recordErr):
 		return false, nil
 	case batchErr != nil:

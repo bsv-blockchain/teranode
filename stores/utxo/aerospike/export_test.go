@@ -2,6 +2,7 @@ package aerospike
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -116,6 +117,29 @@ func (s *Store) ConflictWALFallbackScans() int64 {
 	return s.conflictWALScans.Load()
 }
 
+// IsStoreCall reports whether record is a call of a store function: a UDF record, or, on the native
+// operate route, a write whose one op names the function's result bin.
+func IsStoreCall(record aerospike.BatchRecordIfc) bool {
+	switch r := record.(type) {
+	case *aerospike.BatchUDF:
+		return true
+	case *aerospike.BatchWrite:
+		if len(r.Ops) != 1 {
+			return false
+		}
+
+		// the client exports no accessor for the bin an operation names
+		binName := reflect.ValueOf(r.Ops[0]).Elem().FieldByName("binName")
+		if !binName.IsValid() {
+			panic("aerospike.Operation has no binName field")
+		}
+
+		return binName.String() == LuaSuccess.String()
+	default:
+		return false
+	}
+}
+
 // FailChildAdoption makes the batch that gives surviving pagination children the attempt token
 // fail, and delegates every other batch to the real client. With batchLevel the batch call itself
 // returns the error, otherwise each record carries it. RestoreBatchOperate undoes it.
@@ -124,7 +148,7 @@ func (s *Store) FailChildAdoption(batchLevel bool) {
 
 	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		if len(records) > 0 {
-			if bw, ok := records[0].(*aerospike.BatchWrite); ok && bw.Policy != nil && bw.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+			if bw, ok := records[0].(*aerospike.BatchWrite); ok && !IsStoreCall(bw) && bw.Policy != nil && bw.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
 				if batchLevel {
 					return failure
 				}

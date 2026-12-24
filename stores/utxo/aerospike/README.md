@@ -939,8 +939,8 @@ A parent that the name removal leaves conflicting, due, unspent and without chil
 same pass, so a chain of losers goes children first, up to 64 rounds. A loser with a child that has a
 record, or with a spent output, stays. So does one marked `childrenFull`, since a child's name could be
 refused and the child then not be listed. A name write sets that bin on a parent whose record has
-reached 512 KiB, and a parent that refuses a name for its size gets it by a write of its own. A
-record with no room left even for that bin fails the child's create. `SetConflicting` and
+reached 512 KiB, and a parent that refuses a name for its size gets it by a write of its own. When
+the record has no room left even for that bin, the write takes the last name off the list. `SetConflicting` and
 `MarkBlockSeen` move a loser's delete height ahead, and `SetConflicting` refuses a record claimed for
 removal with a retryable error.
 

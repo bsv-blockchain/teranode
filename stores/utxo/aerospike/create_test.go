@@ -737,12 +737,12 @@ func TestSpendAndCreateKeepsSpendsWhenCreateInDoubt(t *testing.T) {
 	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", in.Satoshis-1_000))
 
 	// Run every batch for real, then report a batch that writes a record as
-	// in doubt. The spends go through as UDF calls and are left alone.
+	// in doubt. The spends go through as calls of a store function and are left alone.
 	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 		realErr := client.BatchOperate(policy, records)
 
 		for _, rec := range records {
-			if _, isWrite := rec.(*aerospike.BatchWrite); isWrite {
+			if _, isWrite := rec.(*aerospike.BatchWrite); isWrite && !isStoreCall(rec) {
 				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT, InDoubt: true}
 			}
 		}

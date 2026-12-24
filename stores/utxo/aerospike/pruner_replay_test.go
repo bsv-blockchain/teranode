@@ -1298,18 +1298,18 @@ func TestPrunerKeepsALoserWhoseListIsFullAtLanes(t *testing.T) {
 	f.store.SetBatchOperateFn(nil)
 	f.requireNotStored(rolledBack, "the child of a parent that became unfinished")
 
-	// With no room for the mark either, the create fails and no child is stored without it.
-	packed, _ := fullUnmarked(0)
-	blocked := uniqueTx(laneChild(t, packed, 0))
-	require.ErrorContains(t, create(blocked), "RECORD_TOO_BIG")
-	requireUnfinished(blocked)
-	require.Nil(t, f.record(packed, 0)[fullBin])
+	// With no room for the mark either, one name makes way for it.
+	packed, packedPosition := fullUnmarked(0)
+	names := f.conflictingChildren(packed)
+	child(packed)
+	require.Equal(t, 1, f.record(packed, 0)[fullBin], "the packed parent is marked")
+	require.Equal(t, names[:len(names)-1], f.conflictingChildren(packed), "only the last name is gone")
 
-	for _, tx := range []*bt.Tx{parent, unmarked} {
+	for _, tx := range []*bt.Tx{parent, unmarked, packed} {
 		require.NoError(t, f.client.PutBins(nil, keyOf(tx), aerospike.NewBin(listBin, []interface{}{})))
 	}
 
-	f.setConflicting(true, parent, unmarked)
+	f.setConflicting(true, parent, unmarked, packed)
 	f.agree("marking the full parents")
 	_, control, _ := f.dueLoser(1)
 
@@ -1320,6 +1320,7 @@ func TestPrunerKeepsALoserWhoseListIsFullAtLanes(t *testing.T) {
 	require.NotNil(t, f.record(second, 0), "the child it could not name keeps its record")
 	f.requireKept(unmarked, unmarkedPosition, "the parent marked by the write of the mark alone")
 	require.NotNil(t, f.record(unnamed, 0), "the child it could not name keeps its record")
+	f.requireKept(packed, packedPosition, "the parent that lost a name to the mark")
 
 	// A loser whose list bin is no list is kept too: its claim is refused.
 	_, unlisted, unlistedPosition := f.dueLoser(1)

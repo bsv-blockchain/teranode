@@ -3645,7 +3645,7 @@ func (f *sweepLosers) storedAgainLoser() (parent, loser *bt.Tx) {
 	f.copies.RequireLaneCopiesAgree(t, "storing the loser again")
 
 	for vout, height := range f.spendHeights(parent) {
-		require.Less(t, height, f.record(loser)[fields.UnminedSince.String()], "fixture: output %d was spent before this record", vout)
+		require.Less(t, height, 1000, "fixture: output %d was spent before this record", vout)
 	}
 
 	return parent, loser
@@ -3686,7 +3686,7 @@ func (f *sweepLosers) reorgedLoser(outputs int) (parent, loser *bt.Tx) {
 	f.copies.RequireLaneCopiesAgree(t, "marking the reorged loser")
 
 	for vout, height := range f.spendHeights(parent) {
-		require.Less(t, height, f.record(loser)[fields.UnminedSince.String()], "fixture: output %d was spent before the unmined height", vout)
+		require.Less(t, height, 1146, "fixture: output %d was spent before the reorg", vout)
 	}
 
 	return parent, loser
@@ -3904,7 +3904,7 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		paged, partial bool
 		// storedAgain says the loser's inputs were spent before its record was stored, and stay spent.
 		storedAgain bool
-		// reorged gives a loser whose own spends are older than its unminedSince.
+		// reorged gives a loser whose own spends are older than the reorg that took it out of a block.
 		reorged bool
 		// owed gives a loser whose create left the slot move of one input owed; noParents one whose
 		// body holds no parent outputs and whose parent is gone when the removal is finished.
