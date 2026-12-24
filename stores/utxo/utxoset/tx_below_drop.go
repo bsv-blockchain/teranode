@@ -7,14 +7,13 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 )
 
 // LaneFloorSource reads the stored lane floors. blockchain.ClientI satisfies it.
-type LaneFloorSource interface {
-	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
-}
+type LaneFloorSource = pruner.LaneFloorSource
 
 // SetLaneFloorSource gives the pruner pass the lane floors it drops tx_below partitions by. At lanes
 // a pass without one reports an error and drops none. Call it before the pruner runs.

@@ -184,6 +184,12 @@ func (s *Server) Init(ctx context.Context) error {
 		return errors.NewServiceError("pruner service not available from UTXO store")
 	}
 
+	// At lanes utxoset drops its tx_below partitions by the stored lane floors. It is given them
+	// here, before Start runs the prune worker.
+	if consumer, ok := utxo.As[pruner.LaneFloorConsumer](s.utxoStore); ok && s.blockchainClient != nil {
+		consumer.SetLaneFloorSource(boundedFloorClient{s.blockchainClient})
+	}
+
 	// The stamp worker, for a store whose UTXOs get their block from a deep pass.
 	s.stamper = s.findStamper()
 	if s.stamper != nil && s.settings.Pruner.SkipDuringCatchup {

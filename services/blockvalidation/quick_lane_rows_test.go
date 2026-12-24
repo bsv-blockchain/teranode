@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,9 +37,11 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	testutil "github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // quickLaneSource hands out consecutive positions in one lane, as one grant does.
@@ -1512,4 +1515,522 @@ func quickRows(t testing.TB, bv *BlockValidation, ctx context.Context, block *mo
 	require.NoError(t, err)
 
 	return built.Rows
+}
+
+// attemptList is one list quick validation gave the store: its first transaction, the block attempt
+// it carried and the error the store returned.
+type attemptList struct {
+	first   chainhash.Hash
+	attempt utxo.BlockAttempt
+	err     error
+}
+
+// attemptRecorder records every list the store is given and the position reads, and runs after,
+// when set, once a list has returned.
+type attemptRecorder struct {
+	utxo.Store
+	mu            sync.Mutex
+	lists         []attemptList
+	positionReads int
+	after         func(err error)
+}
+
+func (r *attemptRecorder) Unwrap() utxo.Store        { return r.Store }
+func (r *attemptRecorder) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(r.Store) }
+
+func (r *attemptRecorder) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) ([]utxo.SpendAndCreateMultiResult, error) {
+	o := &utxo.CreateOptions{}
+	for _, opt := range opts {
+		opt(o)
+	}
+
+	results, err := r.Store.SpendAndCreateMulti(ctx, txs, blockHeight, opts...)
+
+	list := attemptList{first: *txs[0].TxIDChainHash(), err: err}
+	if o.BlockAttempt != nil {
+		list.attempt = *o.BlockAttempt
+	}
+
+	r.mu.Lock()
+	r.lists = append(r.lists, list)
+	r.mu.Unlock()
+
+	if r.after != nil {
+		r.after(err)
+	}
+
+	return results, err
+}
+
+func (r *attemptRecorder) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, names ...fields.FieldName) error {
+	if slices.Contains(names, fields.LanePosition) {
+		r.mu.Lock()
+		r.positionReads++
+		r.mu.Unlock()
+	}
+
+	return r.Store.BatchDecorate(ctx, items, names...)
+}
+
+// lanesQuickFixture is a block of one subtree, block 1 of a real blockchain store, over a utxoset
+// store at utxostore_laneMigration lanes whose lists are recorded, with a connection to its database.
+type lanesQuickFixture struct {
+	quickLaneCommitFixture
+	rec  *attemptRecorder
+	dsn  *url.URL
+	db   *pgx.Conn
+	root *bt.Tx
+}
+
+// openLanesUtxoset opens a utxoset store on dsn at the step tSettings names, taking its positions
+// from source, at the default retention.
+func openLanesUtxoset(t *testing.T, tSettings *settings.Settings, dsn *url.URL, source *quickLaneSource) *utxoset.Store {
+	t.Helper()
+
+	retention := tSettings.GlobalBlockHeightRetention
+	tSettings.GlobalBlockHeightRetention = utxoset.ReferenceRetentionBlocks
+
+	defer func() { tSettings.GlobalBlockHeightRetention = retention }()
+
+	store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, dsn)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	store.SetLanePositionSource(source)
+	require.NoError(t, store.SetBlockHeight(100))
+
+	return store
+}
+
+// newLanesQuickFixture is a lanesQuickFixture whose block holds n transactions, each spending one
+// output of root, handed to the store in lists of netRange positions.
+func newLanesQuickFixture(t *testing.T, n, netRange int) lanesQuickFixture {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+	if err != nil {
+		testutil.SkipIfContainerUnavailable(t, err)
+		t.Fatalf("postgres container unavailable: %v", err)
+	}
+
+	t.Cleanup(func() { _ = cleanup() })
+
+	f := lanesQuickFixture{}
+
+	f.dsn, err = url.Parse(dsn)
+	require.NoError(t, err)
+
+	tSettings := quickTestSettings(t, true)
+	tSettings.BlockValidation.QuickValidateNetRange = netRange
+
+	f.source = &quickLaneSource{lane: 7}
+
+	// The lane columns go in below lanes, as prepare-lane-schema adds them before a node switches.
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	prepare := openLanesUtxoset(t, tSettings, f.dsn, f.source)
+	require.NoError(t, prepare.PrepareLaneSchema(context.Background()))
+	require.NoError(t, prepare.Close(context.Background()))
+
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	f.store = openLanesUtxoset(t, tSettings, f.dsn, f.source)
+	f.rec = &attemptRecorder{Store: f.store}
+	f.bv = newQuickTestBlockValidation(t, tSettings, f.rec)
+	f.blockChainStore, f.client = withQuickLaneBlockchain(t, f.bv)
+
+	f.db, err = pgx.Connect(context.Background(), dsn)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = f.db.Close(context.Background()) })
+
+	root, key := seedRoot(t, f.store, n, "QUICK_LANES_ATTEMPT")
+	f.root = root
+
+	for i := range n {
+		f.txs = append(f.txs, spendOf(t, key, root, uint32(i), 90_000)) //nolint:gosec // a test index
+	}
+
+	f.layout = [][]*bt.Tx{f.txs}
+	f.block = quickLaneChainBlock(t, tSettings.ChainCfgParams.GenesisHash, 1, netBlockFor(f.layout))
+	withSubtreeFiles(t, f.quickLaneCommitFixture)
+
+	leaves := make([]chainhash.Hash, 0, 1+len(f.txs))
+	leaves = append(leaves, *f.block.CoinbaseTx.TxIDChainHash())
+	for _, tx := range f.txs {
+		leaves = append(leaves, *tx.TxIDChainHash())
+	}
+
+	f.block.Header.HashMerkleRoot = merkleRootOf(leaves)
+	for ok, _, _ := f.block.Header.HasMetTargetDifficulty(); !ok; ok, _, _ = f.block.Header.HasMetTargetDifficulty() {
+		f.block.Header.Nonce++
+	}
+
+	return f
+}
+
+// sql runs statement on the store's database.
+func (f lanesQuickFixture) sql(t *testing.T, statement string, args ...any) {
+	t.Helper()
+
+	_, err := f.db.Exec(context.Background(), statement, args...)
+	require.NoError(t, err)
+}
+
+// count is the number statement returns.
+func (f lanesQuickFixture) count(t *testing.T, statement string, args ...any) int {
+	t.Helper()
+
+	var n int
+	require.NoError(t, f.db.QueryRow(context.Background(), statement, args...).Scan(&n))
+
+	return n
+}
+
+// failRecordOf makes the database fail the first times inserts of tx's tx_below row, which fails
+// the chunk that holds it and leaves the chunks committed before it.
+func (f lanesQuickFixture) failRecordOf(t *testing.T, tx *bt.Tx, times int) {
+	t.Helper()
+
+	f.sql(t, `CREATE SEQUENCE quick_fault`)
+	f.sql(t, `CREATE FUNCTION quick_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF nextval('quick_fault') <= TG_ARGV[0]::bigint THEN
+		RAISE EXCEPTION 'injected fault';
+	END IF;
+	RETURN NEW;
+END $$`)
+	f.sql(t, fmt.Sprintf(`CREATE TRIGGER quick_fault BEFORE INSERT ON tx_below FOR EACH ROW
+WHEN (NEW.txid = '\x%x'::bytea) EXECUTE FUNCTION quick_fault('%d')`, tx.TxIDChainHash()[:], times))
+}
+
+func (f lanesQuickFixture) clearFault(t *testing.T) {
+	t.Helper()
+
+	f.sql(t, `DROP TRIGGER quick_fault ON tx_below`)
+}
+
+// records is the lane positions of every tx_below row, by transaction.
+func (f lanesQuickFixture) records(t *testing.T) map[chainhash.Hash][]uint64 {
+	t.Helper()
+
+	rows, err := f.db.Query(context.Background(), `SELECT txid, lane_position FROM tx_below`)
+	require.NoError(t, err)
+
+	records := map[chainhash.Hash][]uint64{}
+
+	var (
+		txid     []byte
+		position int64
+	)
+
+	_, err = pgx.ForEachRow(rows, []any{&txid, &position}, func() error {
+		hash := chainhash.Hash(txid)
+		records[hash] = append(records[hash], lane.FromSigned(position))
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	return records
+}
+
+// recordedToken is the attempt token on record for the block.
+func (f lanesQuickFixture) recordedToken(t *testing.T) [16]byte {
+	t.Helper()
+
+	var token []byte
+	require.NoError(t, f.db.QueryRow(context.Background(), `SELECT attempt FROM applied_block WHERE block_hash = $1`,
+		f.block.Hash()[:]).Scan(&token))
+
+	return [16]byte(token)
+}
+
+// requireWrittenOnce asserts every transaction of the block has one record and one coin, and that
+// the block's lane rows are the positions of those records.
+func (f lanesQuickFixture) requireWrittenOnce(t *testing.T) {
+	t.Helper()
+
+	records := f.records(t)
+	require.Len(t, records, len(f.txs))
+
+	positions := make([]uint64, len(f.txs))
+
+	for i, tx := range f.txs {
+		require.Len(t, records[*tx.TxIDChainHash()], 1, "transaction %d has one record", i)
+		positions[i] = records[*tx.TxIDChainHash()][0]
+	}
+
+	require.Equal(t, len(f.txs), f.count(t, `SELECT count(*) FROM utxo`), "one coin for each transaction, root's all spent")
+	require.Equal(t, storedRowsWant(t, f.quickLaneCommitFixture, positions), storedRows(t, f.quickLaneCommitFixture))
+}
+
+// requireLists asserts the block attempt each list carried: the block's hash, the token of the
+// first list where same is true and a token no other list carried where it is false.
+func (f lanesQuickFixture) requireLists(t *testing.T, same ...bool) {
+	t.Helper()
+
+	require.Len(t, f.rec.lists, len(same))
+
+	first := f.rec.lists[0].attempt.Token
+	require.NotZero(t, first)
+
+	seen := map[[16]byte]bool{first: true}
+
+	for i, list := range f.rec.lists {
+		require.Equal(t, *f.block.Hash(), list.attempt.BlockHash, "list %d", i)
+
+		if same[i] {
+			require.Equal(t, first, list.attempt.Token, "list %d carries the attempt's token", i)
+			continue
+		}
+
+		require.False(t, seen[list.attempt.Token], "list %d carries a new token", i)
+		seen[list.attempt.Token] = true
+	}
+}
+
+// quickValidate runs a whole quick validation of the block on one of the two drivers.
+func (f lanesQuickFixture) quickValidate(t *testing.T, ctx context.Context, async bool) error {
+	t.Helper()
+
+	block := sameBlock(f.block)
+
+	if !async {
+		return f.bv.quickValidateBlock(ctx, block, "", "")
+	}
+
+	writeJobsChan := make(chan *SubtreeWriteJob, 16)
+
+	var workers errgroup.Group
+
+	workers.Go(func() error { return f.bv.subtreeWriteWorker(context.Background(), writeJobsChan) })
+
+	_, _, err := f.bv.quickValidateBlockAsync(ctx, block, "", "", writeJobsChan)
+
+	close(writeJobsChan)
+	require.NoError(t, workers.Wait())
+
+	return err
+}
+
+// At lanes quick validation names each list's block and attempt: one token on every list of an
+// attempt, a new one on a list it writes again, so the store looks for what is already written.
+func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
+	ctx := context.Background()
+
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a clean block, async=%t", async), func(t *testing.T) {
+			f := newLanesQuickFixture(t, 7, 4)
+
+			require.NoError(t, f.quickValidate(t, ctx, async))
+
+			f.requireLists(t, true, true)
+			require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t), "the lists found their own token on record")
+			require.Zero(t, f.rec.positionReads)
+			f.requireWrittenOnce(t)
+		})
+	}
+
+	// 300 transactions on one worker are a chunk of 256 and then one of 44.
+	for _, faults := range []int{1, 2} {
+		t.Run(fmt.Sprintf("a fault after the first chunk, on %d passes", faults), func(t *testing.T) {
+			f := newLanesQuickFixture(t, 300, 65_536)
+			f.bv.settings.UtxoStore.NettedBelowWorkers = 1
+			f.failRecordOf(t, f.txs[299], faults)
+
+			var first map[chainhash.Hash][]uint64
+
+			f.rec.after = func(error) {
+				if first == nil {
+					first = f.records(t)
+				}
+			}
+
+			require.NoError(t, f.quickValidate(t, ctx, false))
+
+			require.Len(t, first, 256, "the first chunk committed")
+
+			same := make([]bool, faults+1)
+			same[0] = true
+			f.requireLists(t, same...)
+			require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t))
+
+			records := f.records(t)
+			for txid, positions := range first {
+				require.Equal(t, positions, records[txid], "a record keeps its position")
+			}
+
+			require.Zero(t, f.rec.positionReads, "the store answered every position")
+			f.requireWrittenOnce(t)
+		})
+	}
+
+	t.Run("a process stopped after the first chunk", func(t *testing.T) {
+		f := newLanesQuickFixture(t, 300, 65_536)
+		f.bv.settings.UtxoStore.NettedBelowWorkers = 1
+		f.failRecordOf(t, f.txs[299], 1_000)
+
+		stopped, stop := context.WithCancel(ctx)
+		defer stop()
+
+		f.rec.after = func(error) { stop() }
+
+		require.Error(t, f.quickValidate(t, stopped, false))
+
+		first := f.records(t)
+		require.Len(t, first, 256)
+
+		token := f.recordedToken(t)
+
+		require.NoError(t, f.store.(*utxoset.Store).Close(ctx))
+		f.clearFault(t)
+
+		f.rec = &attemptRecorder{Store: openLanesUtxoset(t, f.bv.settings, f.dsn, f.source)}
+		f.store = f.rec.Store
+
+		restarted := newQuickTestBlockValidation(t, f.bv.settings, f.rec)
+		restarted.blockchainClient, restarted.subtreeStore = f.client, f.bv.subtreeStore
+		f.bv = restarted
+
+		require.NoError(t, f.quickValidate(t, ctx, false))
+
+		require.Len(t, f.rec.lists, 1)
+		require.NotEqual(t, token, f.rec.lists[0].attempt.Token)
+		require.Equal(t, token, f.recordedToken(t))
+
+		records := f.records(t)
+		for txid, positions := range first {
+			require.Equal(t, positions, records[txid], "a record keeps its position")
+		}
+
+		require.Zero(t, f.rec.positionReads)
+		f.requireWrittenOnce(t)
+	})
+
+	t.Run("the first list written again before the second starts", func(t *testing.T) {
+		f := newLanesQuickFixture(t, 7, 4)
+		f.failRecordOf(t, f.txs[0], 1)
+
+		require.NoError(t, f.quickValidate(t, ctx, false))
+
+		f.requireLists(t, true, false, true)
+		require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t))
+		f.requireWrittenOnce(t)
+	})
+
+	// The heal enters at processBlockSubtrees, on a context that carries no attempt.
+	t.Run("the heal pass makes its own tokens", func(t *testing.T) {
+		f := newLanesQuickFixture(t, 7, 4)
+		f.failRecordOf(t, f.txs[6], 1_000)
+
+		require.Error(t, f.quickValidate(t, ctx, false))
+
+		first := f.records(t)
+		require.Len(t, first, 3, "the first list committed")
+
+		token := f.recordedToken(t)
+
+		f.clearFault(t)
+		f.rec.lists = nil
+
+		block := sameBlock(f.block)
+		_, err := f.bv.processBlockSubtrees(withHealPass(ctx, nil), block, true, nil)
+		require.NoError(t, err)
+
+		require.Len(t, f.rec.lists, 2)
+		require.NotEqual(t, token, f.rec.lists[0].attempt.Token)
+		require.NotEqual(t, token, f.rec.lists[1].attempt.Token)
+		require.NotEqual(t, f.rec.lists[0].attempt.Token, f.rec.lists[1].attempt.Token)
+		require.Equal(t, *block.Hash(), f.rec.lists[1].attempt.BlockHash)
+
+		records := f.records(t)
+		require.Len(t, records, 7)
+
+		for txid, positions := range records {
+			require.Len(t, positions, 1)
+
+			if was, ok := first[txid]; ok {
+				require.Equal(t, was, positions)
+			}
+		}
+
+		require.Equal(t, 7, f.count(t, `SELECT count(*) FROM utxo`))
+	})
+
+	t.Run("two lists of a block at once do not wait on each other", func(t *testing.T) {
+		f := newLanesQuickFixture(t, 7, 4)
+		block := sameBlock(f.block)
+		block.ID = 1
+
+		f.sql(t, `CREATE FUNCTION quick_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	PERFORM pg_advisory_xact_lock(424242);
+	RETURN NEW;
+END $$`)
+		f.sql(t, fmt.Sprintf(`CREATE TRIGGER quick_hold BEFORE INSERT ON tx_below FOR EACH ROW
+WHEN (NEW.txid = '\x%x'::bytea) EXECUTE FUNCTION quick_hold()`, f.txs[0].TxIDChainHash()[:]))
+		f.sql(t, `SELECT pg_advisory_lock(424242)`)
+
+		apply := func(ctx context.Context, txs []*bt.Tx) error {
+			return f.bv.applyList(ctx, block, txs, txidsOf(txs), make([]int, len(txs)), false, true, func(*bt.Tx, int) {})
+		}
+
+		held := make(chan error, 1)
+
+		go func() { held <- apply(ctx, f.txs[:3]) }()
+
+		require.Eventually(t, func() bool {
+			return f.count(t, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 424242 AND NOT granted`) == 1
+		}, 30*time.Second, 10*time.Millisecond, "the first list is inside its chunk")
+
+		bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		require.NoError(t, apply(bounded, f.txs[3:]))
+
+		f.sql(t, `SELECT pg_advisory_unlock(424242)`)
+		require.NoError(t, <-held)
+		require.Len(t, f.records(t), 7)
+	})
+
+	// The floor passes the partition the block's records went into, so the pass drops it.
+	t.Run("a block offered again after its partition dropped", func(t *testing.T) {
+		f := newLanesQuickFixture(t, 7, 4)
+		f.failRecordOf(t, f.txs[6], 1_000)
+
+		require.Error(t, f.quickValidate(t, ctx, false))
+		require.Len(t, f.records(t), 3, "the first list committed")
+		f.clearFault(t)
+
+		// Another block at the height, which the chain keeps and anchors the floor.
+		sibling := quickLaneChainBlock(t, f.bv.settings.ChainCfgParams.GenesisHash, 1, &model.Block{TransactionCount: 1})
+		_, _, err := f.blockChainStore.StoreBlock(ctx, sibling, "")
+		require.NoError(t, err)
+
+		late, err := f.client.LaneLateRows(ctx)
+		require.NoError(t, err)
+		require.NoError(t, f.client.InsertLaneFloors(ctx, sibling.Hash(), late, []lane.Floor{{Lane: 7, Position: 40_000_000}}))
+
+		store := f.store.(*utxoset.Store)
+		store.SetLaneFloorSource(f.client)
+
+		pruner, err := store.GetPrunerService()
+		require.NoError(t, err)
+
+		for _, height := range []uint32{100, 100_000} {
+			_, err = pruner.Prune(ctx, height, "")
+			require.NoError(t, err)
+		}
+
+		require.Zero(t, f.count(t, `SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relname ~ '^tx_below_l7_p'`), "the partition dropped")
+
+		coins := f.count(t, `SELECT count(*) FROM utxo`)
+
+		err = f.quickValidate(t, ctx, false)
+		require.ErrorContains(t, err, "is refused")
+		require.Empty(t, f.records(t))
+		require.Equal(t, coins, f.count(t, `SELECT count(*) FROM utxo`), "nothing written")
+	})
 }

@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -339,6 +340,8 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 
 	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
 	ctx = u.withQuickLanePositions(ctx)
+	// The token every list of this attempt names the block with; see applyList.
+	ctx = withAttemptToken(ctx)
 
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key. Written
 	// as a deferred rewrite of the named return rather than a call on each failure
@@ -552,6 +555,8 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 
 	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
 	ctx = u.withQuickLanePositions(ctx)
+	// The token every list of this attempt names the block with; see applyList.
+	ctx = withAttemptToken(ctx)
 
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key — see
 	// the identical defer in quickValidateBlock (bitcoin-sv/teranode#4838). By the
@@ -2778,6 +2783,30 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	return nil
 }
 
+// attemptTokenKey is the context key of the token of one attempt at writing a block.
+type attemptTokenKey struct{}
+
+// newAttemptToken is a random token for utxo.WithBlockAttempt.
+func newAttemptToken() (token [16]byte) {
+	_, _ = rand.Read(token[:]) // crypto/rand.Read never returns an error.
+
+	return token
+}
+
+// withAttemptToken returns ctx carrying a new token for one attempt at a block.
+func withAttemptToken(ctx context.Context) context.Context {
+	return context.WithValue(ctx, attemptTokenKey{}, newAttemptToken())
+}
+
+// attemptTokenFrom is the token ctx carries, or a new one when it carries none.
+func attemptTokenFrom(ctx context.Context) [16]byte {
+	if token, ok := ctx.Value(attemptTokenKey{}).([16]byte); ok {
+		return token
+	}
+
+	return newAttemptToken()
+}
+
 // healPassKey marks a context the heal runs its create-and-spend pass under (withHealPass).
 type healPassKey struct{}
 
@@ -2873,7 +2902,8 @@ func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []
 }
 
 // readBatchLanePositions reads back, at shadow, the lane positions of a batch's records that the
-// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and records
+// store did not create on this attempt and answered no position for, under one deadline
+// (quickLaneReadTimeout), and records
 // withoutRecord, the node indexes by subtree of the transactions skipped as unspendable that the
 // batch found no record for, as stored without a record. The position the store took for an
 // existing transaction was burned, so its record's own is read. existing holds the unspendable
@@ -3288,6 +3318,10 @@ func strictGroupedSplit(ctx context.Context, logger ulogger.Logger, store any, b
 // the failure is retryable, which the per-transaction default reports per transaction rather than
 // as an error. A batch that gives up after repeating names the retryable failure and, when the
 // latest pass also failed a transaction for good, carries that failure as its cause.
+//
+// Every list names its block and attempt (utxo.WithBlockAttempt). The first pass carries the token
+// on ctx. Every later pass carries a new one, because the pass before may have committed some of the
+// list, and so does a call on a context with no token, such as the heal's.
 func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs []*bt.Tx, txids []chainhash.Hash,
 	subtreeIdxs []int, lockUTXOs, outpointOnly bool, collectExisting func(tx *bt.Tx, subtreeIdx int)) error {
 	const maxRetries = 10
@@ -3301,8 +3335,11 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		backoff = spendRetryBackoffDefault
 	}
 
+	token := attemptTokenFrom(ctx)
+
 	opts := func(txids []chainhash.Hash, subtreeIdxs []int) []utxo.CreateOption {
 		return []utxo.CreateOption{
+			utxo.WithBlockAttempt(*block.Hash(), token),
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height}),
 			utxo.WithSubtreeIdxs(subtreeIdxs),
 			utxo.WithTXIDs(txids),
@@ -3357,6 +3394,8 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 
 	for attempt := 0; attempt <= budget; attempt++ {
 		if attempt > 0 {
+			token = newAttemptToken()
+
 			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, budget, len(txs), total, lastErr)
 			sleepUnlessDone(ctx, backoff)
 		}
@@ -3397,7 +3436,8 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 
 		// At shadow, the positions of the records this pass created, for the block's rows. A
 		// pass that fails part-way still created those records, and a later pass reports them
-		// existing without collecting them again (carried) or reads them back (collectExisting).
+		// existing: it leaves out the ones carried, takes the position the store answers with at
+		// lanes, and reads the others back (collectExisting).
 		quickLanePositionsFrom(ctx).addCreated(results, subtreeIdxs)
 
 		passChecks.stop()
@@ -3421,7 +3461,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		for i, r := range results {
 			switch {
 			case r.Status == utxo.MultiTxExisted:
-				if carried == nil || !carried[i] {
+				switch {
+				case carried != nil && carried[i]:
+				case u.settings.UtxoStore.LaneMigration.StopsMinedWrites() && r.Meta != nil && lane.Valid(r.Meta.LanePosition):
+					// The store answers with the position of a record an earlier write left.
+					quickLanePositionsFrom(ctx).add(subtreeIdxs[i], r.Meta.LanePosition)
+				default:
 					collectExisting(txs[i], subtreeIdxs[i])
 				}
 
