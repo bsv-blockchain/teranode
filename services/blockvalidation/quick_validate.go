@@ -2753,10 +2753,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// OnLongestChain: quick validation runs only on the checkpointed chain, and the block is stored
 	// mined, so no setMined run clears the unmined mark full validation's records carry.
 	// At lanes the stamp, a second write to records that already exist, stops with the mined write:
-	// the block's lane rows say where it mined them.
+	// the block's lane rows say where it mined them. A mark takes the stamp's place in keeping away
+	// the delete of one that block assembly refused.
 	stamped := existingTxHashes
 	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		stamped = nil
+
+		if err := u.markExistingSeen(ctx, block, existingTxHashes, existingCount); err != nil {
+			return err
+		}
 	}
 
 	for subtreeIdx, hashes := range stamped {
@@ -2774,6 +2779,51 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	}
 
 	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
+
+	return nil
+}
+
+// markExistingSeen marks as seen by a block the count transactions of existing, the records the
+// batch found already stored. A record missing at the mark or a failed mark is a ServiceError, so
+// the block is retried as a local fault.
+func (u *BlockValidation) markExistingSeen(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash, count int) error {
+	if count == 0 {
+		return nil
+	}
+
+	hashes := make([]chainhash.Hash, 0, count)
+
+	for _, subtreeHashes := range existing {
+		for _, hash := range subtreeHashes {
+			hashes = append(hashes, *hash)
+		}
+	}
+
+	missing, err := u.utxoStore.MarkBlockSeen(ctx, hashes)
+	if err != nil {
+		return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] failed to mark %d txs already stored", block.Hash().String(), len(hashes), err)
+	}
+
+	var (
+		first chainhash.Hash
+		gone  int
+	)
+
+	for i, isMissing := range missing {
+		if !isMissing {
+			continue
+		}
+
+		if gone == 0 {
+			first = hashes[i]
+		}
+
+		gone++
+	}
+
+	if gone > 0 {
+		return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] %d of %d txs found already stored are missing at the mark, the first %s", block.Hash().String(), gone, len(hashes), first.String())
+	}
 
 	return nil
 }

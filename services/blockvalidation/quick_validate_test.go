@@ -335,38 +335,116 @@ func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
 		suite.MockUTXOStore.AssertCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	// At lanes the stamp of records that already exist stops with the mined write.
-	t.Run("all existing transactions at lanes - no SetMinedMulti call", func(t *testing.T) {
-		suite := NewCatchupTestSuite(t)
-		defer suite.Cleanup()
+	// At lanes the stamp of records that already exist stops with the mined write, and they are
+	// marked as seen by a block instead.
+	for _, tc := range []struct {
+		name     string
+		lanes    bool
+		existing bool
+		// gone is the index of the transaction the mark reports missing, -1 for none.
+		gone     int
+		markErr  error
+		wantMark bool
+		wantErr  bool
+	}{
+		{name: "all existing transactions at lanes", lanes: true, existing: true, gone: -1, wantMark: true},
+		{name: "at lanes, one reported missing", lanes: true, existing: true, gone: 1, wantMark: true, wantErr: true},
+		{name: "at lanes, the mark fails", lanes: true, existing: true, gone: -1, markErr: errors.NewStorageError("mark failed"), wantMark: true, wantErr: true},
+		{name: "at lanes, all new transactions", lanes: true, gone: -1},
+		{name: "lanes off, existing transactions", existing: true, gone: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suite := NewCatchupTestSuite(t)
+			defer suite.Cleanup()
 
-		suite.Server.blockValidation.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			if tc.lanes {
+				suite.Server.blockValidation.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			}
 
-		txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			regularTxs := txs[1:3]
 
-		block := testhelpers.CreateTestBlocks(t, 1)[0]
-		block.Height = 100
-		block.ID = 50
+			block := testhelpers.CreateTestBlocks(t, 1)[0]
+			block.Height = 100
+			block.ID = 50
 
-		batch := &SubtreeProcessingBatch{
-			batchTxs:   txs[1:3],
-			txRanges:   [][2]int{{0, 1}, {1, 2}},
-			batchStart: 0,
-			batchEnd:   2,
-		}
+			batch := &SubtreeProcessingBatch{
+				batchTxs:   regularTxs,
+				txRanges:   [][2]int{{0, 1}, {1, 2}},
+				batchStart: 0,
+				batchEnd:   2,
+			}
 
-		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCreateOnly()).
-			Return((*meta.Data)(nil), nil, errors.ErrTxExists).Maybe()
-		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).
-			Return((*meta.Data)(nil), []*utxo.Spend{}, errors.ErrTxExists).Maybe()
-		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
-			Return(nil, []*utxo.Spend{}, nil).Maybe()
+			var createErr error
+			if tc.existing {
+				createErr = errors.ErrTxExists
+			}
 
-		require.NoError(t, suite.Server.blockValidation.createAndSpendUTXOsForBatch(suite.Ctx, block, batch))
-		// Each transaction still went through its create; only the stamp of the existing records stopped.
-		require.Equal(t, 2, countCreatingCalls(suite.MockUTXOStore))
-		suite.MockUTXOStore.AssertNotCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
-	})
+			suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCreateOnly()).
+				Return(&meta.Data{}, nil, createErr).Maybe()
+			suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).
+				Return(&meta.Data{}, []*utxo.Spend{}, createErr).Maybe()
+			suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
+				Return(nil, []*utxo.Spend{}, nil).Maybe()
+			suite.MockUTXOStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32{}, nil).Maybe()
+
+			want := []chainhash.Hash{*regularTxs[0].TxIDChainHash(), *regularTxs[1].TxIDChainHash()}
+			missing := make([]bool, len(want))
+			mark := suite.MockUTXOStore.On("MarkBlockSeen", mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					for i, hash := range args.Get(1).([]chainhash.Hash) {
+						missing[i] = tc.gone >= 0 && hash == want[tc.gone]
+					}
+				}).
+				Return(missing, tc.markErr)
+
+			if tc.wantMark {
+				mark.Once()
+			} else {
+				mark.Maybe()
+			}
+
+			err := suite.Server.blockValidation.createAndSpendUTXOsForBatch(suite.Ctx, block, batch)
+
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrServiceError)
+			} else {
+				require.NoError(t, err)
+			}
+
+			if tc.markErr != nil {
+				require.ErrorIs(t, err, tc.markErr, "the cause is kept")
+			}
+
+			if tc.gone >= 0 {
+				require.ErrorContains(t, err, block.Hash().String())
+				require.ErrorContains(t, err, want[tc.gone].String())
+				require.ErrorContains(t, err, "1 of 2")
+			}
+
+			// Each transaction still went through its create.
+			require.Equal(t, 2, countCreatingCalls(suite.MockUTXOStore))
+
+			if tc.lanes {
+				suite.MockUTXOStore.AssertNotCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
+			}
+
+			if !tc.wantMark {
+				suite.MockUTXOStore.AssertNotCalled(t, "MarkBlockSeen", mock.Anything, mock.Anything)
+
+				return
+			}
+
+			suite.MockUTXOStore.AssertExpectations(t)
+
+			for _, call := range suite.MockUTXOStore.Calls {
+				if call.Method == "MarkBlockSeen" {
+					require.ElementsMatch(t, want, call.Arguments.Get(1).([]chainhash.Hash))
+				}
+			}
+		})
+	}
 
 	t.Run("SetMinedMulti error is propagated", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
