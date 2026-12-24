@@ -22,7 +22,7 @@ Components of the URL:
 Example:
 
 ```text
-kafka://localhost:9092/blocks?partitions=4&replication=3
+kafka://localhost:9092/blocks?partitions=4&replication=3&flush_frequency=5ms
 ```
 
 ### In-Memory Kafka URL Format (Testing)
@@ -67,9 +67,9 @@ memory://test_blocks?partitions=2
 | `replication` | int | 1 | Replication factor |
 | `retention` | string | "600000" | Message retention period in milliseconds (10 minutes default) |
 | `segment_bytes` | string | "1073741824" | Maximum size of a single log segment file (1GB default) |
-| `flush_bytes` | int | 1048576 | Bytes to accumulate before flushing (1MB default) |
-| `flush_messages` | int | 50000 | Messages to accumulate before flushing |
-| `flush_frequency` | duration | "10s" | Maximum time between flushes |
+| `flush_bytes` | int | 1048576 | Largest batch in bytes. Values below 1MB are raised to 1MB |
+| `flush_messages` | int | 50000 | Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message still waits for `flush_frequency`, even at `1` |
+| `flush_frequency` | duration | "10s" | How long the Kafka client holds a message while it waits for more. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 
 ### Producer Parameters (Sync)
 
@@ -79,7 +79,7 @@ memory://test_blocks?partitions=2
 | `replication` | int | 1 | Replication factor |
 | `retention` | string | "600000" | Message retention period in milliseconds (10 minutes default) |
 | `segment_bytes` | string | "1073741824" | Maximum size of a single log segment file (1GB default) |
-| `flush_bytes` | int | 1024 | Bytes to accumulate before flushing |
+| `flush_bytes` | int | 16384 | Largest batch in bytes. Values below 1MB, the default included, are raised to 1MB |
 
 **Example Consumer URL:**
 
@@ -90,7 +90,7 @@ kafka://localhost:9092/subtrees?partitions=8&sessionTimeout=15000&heartbeatInter
 **Example Async Producer URL:**
 
 ```text
-kafka://localhost:9092/blocks?partitions=4&replication=3&retention=3600000&flush_frequency=5s&flush_messages=100000
+kafka://localhost:9092/blocks?partitions=1&replication=3&retention=3600000&flush_frequency=5ms
 ```
 
 ## Individual Settings
@@ -272,7 +272,7 @@ Block Persister has no Kafka producer or consumer. It polls the Blockchain servi
 ### High-Throughput Producer
 
 ```text
-kafka://localhost:9092/blocks?partitions=8&replication=3&retention=3600000&flush_bytes=10485760&flush_messages=100000&flush_frequency=5s
+kafka://localhost:9092/txmeta?partitions=8&replication=3&retention=3600000&flush_messages=10000&flush_frequency=10ms
 ```
 
 ### Slow Processing Consumer
@@ -284,7 +284,7 @@ kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=60000&heartbeatInter
 ### Low-Latency Producer
 
 ```text
-kafka://localhost:9092/txmeta?partitions=4&flush_bytes=524288&flush_messages=1000&flush_frequency=1s
+kafka://localhost:9092/blocks?partitions=1&flush_frequency=5ms
 ```
 
 ### Offset Reset Consumer
@@ -302,7 +302,7 @@ KAFKA_ENABLE_TLS=true
 KAFKA_TLS_CA_FILE=/path/to/ca.pem
 KAFKA_TLS_CERT_FILE=/path/to/client-cert.pem
 KAFKA_TLS_KEY_FILE=/path/to/client-key.pem
-kafka_blocksConfig=kafka://broker1:9093,broker2:9093/blocks?partitions=4
+kafka_blocksConfig=kafka://broker1:9093,broker2:9093/blocks?partitions=4&flush_frequency=5ms
 ```
 
 **Note:** `KAFKA_TLS_CERT_FILE` and `KAFKA_TLS_KEY_FILE` must both be provided for mutual TLS authentication. Omit both for server-only TLS.
