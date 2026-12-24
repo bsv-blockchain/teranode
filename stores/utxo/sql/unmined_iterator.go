@@ -43,7 +43,7 @@ func newUnminedTxIterator(store *Store) (*unminedTxIterator, error) {
 		ORDER BY t.id ASC
 	`
 
-	rows, err := store.db.Query(q)
+	rows, err := store.db.Query(q) //nolint:rowserrcheck // readOne checks it.rows.Err
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +390,7 @@ func newPrunableUnminedTxIterator(store *Store, cutoffBlockHeight uint32) (*unmi
 		ORDER BY t.id ASC
 	`
 
-	rows, err := store.db.Query(q, cutoffBlockHeight)
+	rows, err := store.db.Query(q, cutoffBlockHeight) //nolint:rowserrcheck // readOne checks it.rows.Err
 	if err != nil {
 		return nil, err
 	}

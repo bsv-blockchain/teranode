@@ -207,5 +207,9 @@ func (s *SQL) getBlocksWithQuery(ctx context.Context, q string) ([]*model.Block,
 		blocks = append(blocks, block)
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read blocks", err)
+	}
+
 	return blocks, nil
 }

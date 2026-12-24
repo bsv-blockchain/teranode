@@ -1395,6 +1395,8 @@ func TestGetBestBlockHeader(t *testing.T) {
 			t.Logf("  ID=%d, height=%d, chainWork=%x, txCount=%d, peerID=%s", id, height, chainWork, txCount, peerID)
 		}
 
+		require.NoError(t, rows.Err())
+
 		resp, err := ctx.server.GetBestBlockHeader(context.Background(), &emptypb.Empty{})
 		require.NoError(t, err)
 		require.NotNil(t, resp)

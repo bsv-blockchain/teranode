@@ -64,6 +64,10 @@ func (s *SQL) processBlockRows(rows *sql.Rows) ([]*model.BlockInfo, error) {
 		blockInfos = append(blockInfos, info)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read block info rows", err)
+	}
+
 	return blockInfos, nil
 }
 
@@ -161,6 +165,10 @@ func (s *SQL) processFullBlockRows(rows *sql.Rows) ([]*model.Block, error) {
 			return nil, err
 		}
 		blocks = append(blocks, block)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read block rows", err)
 	}
 
 	return blocks, nil

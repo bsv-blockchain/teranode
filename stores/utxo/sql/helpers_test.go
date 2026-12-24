@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +46,39 @@ type driverFaults struct {
 	// corrupt counts and spoils row fetches only: the failAt-th fetch succeeds but hands back values
 	// no Scan accepts, the way a column holding bad data would.
 	corrupt bool
+	// failQuery, when set, is text whose first matching query fails once with failQueryWith.
+	failQuery     string
+	failQueryWith error
+	queryFired    bool
+}
+
+// armQuery makes the first query from now whose text contains match fail with err, once.
+func (d *driverFaults) armQuery(match string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.failQuery, d.failQueryWith, d.queryFired = match, err, false
+}
+
+// queryFaultFired reports whether the armQuery fault was reached.
+func (d *driverFaults) queryFaultFired() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.queryFired
+}
+
+func (d *driverFaults) hitQuery(query string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.failQuery == "" || d.queryFired || !strings.Contains(query, d.failQuery) {
+		return nil
+	}
+
+	d.queryFired = true
+
+	return d.failQueryWith
 }
 
 // arm makes the n-th driver call from now fail, and resets the count; arm(0) disarms.
@@ -164,6 +198,10 @@ func (c *faultConn) QueryContext(ctx context.Context, query string, args []drive
 	queryer, ok := c.Conn.(driver.QueryerContext)
 	if !ok {
 		return nil, driver.ErrSkip
+	}
+
+	if err := c.faults.hitQuery(query); err != nil {
+		return nil, err
 	}
 
 	if err := c.faults.hit(); err != nil {

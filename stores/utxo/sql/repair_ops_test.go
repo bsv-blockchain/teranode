@@ -170,6 +170,7 @@ func TestSQLRemoveBlockIDs(t *testing.T) {
 			require.NoError(t, rows.Scan(&id))
 			remaining = append(remaining, id)
 		}
+		require.NoError(t, rows.Err())
 		assert.Equal(t, []uint32{20}, remaining)
 	})
 }

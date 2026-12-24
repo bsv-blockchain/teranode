@@ -27,6 +27,7 @@
       "gosec",
       "misspell",
       "prealloc",
+      "rowserrcheck",
       "staticcheck",
       "unconvert",
       "whitespace"
