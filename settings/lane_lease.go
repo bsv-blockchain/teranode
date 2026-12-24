@@ -27,7 +27,8 @@ const (
 
 // StopsMinedWrites reports whether this step stops the mined write, quick validation's stamp of
 // records that already exist, and the coinbase's mined-at-create: lanes only. Quick validation's
-// own creates below the checkpoint still carry the block. An unknown value keeps them.
+// own creates below the checkpoint still pass the block, which utxoset does not store. An unknown value
+// keeps them.
 func (m LaneMigration) StopsMinedWrites() bool {
 	return m == LaneMigrationLanes
 }

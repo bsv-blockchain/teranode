@@ -626,7 +626,9 @@ func belowListedRanges(listed []byte, p belowPartition, width uint64) (firsts, l
 }
 
 // closeBelow adds a constraint no new row satisfies, so nothing lands in the partition while it is
-// judged and dropped. It reports false when the lock was not granted in time.
+// judged and dropped. The ALTER takes ACCESS EXCLUSIVE, so it waits for every transaction that has
+// written to the partition: what they commit, the recheck sees. It reports false when the lock was
+// not granted in time.
 func (s *Store) closeBelow(ctx context.Context, p belowPartition) (bool, error) {
 	return s.alterBelow(ctx, p, fmt.Sprintf("ALTER TABLE %[1]s ADD CONSTRAINT %[1]s_closed CHECK (false) NOT VALID", p.name()))
 }

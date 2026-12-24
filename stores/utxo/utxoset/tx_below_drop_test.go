@@ -384,26 +384,35 @@ func TestBelowPartitionFinalizeGivesUpOnAnOldSnapshot(t *testing.T) {
 	d.requireDropped(t)
 }
 
-// A reader that holds the partition past the close's lock wait leaves it for a later pass.
+// A reader or an uncommitted write that holds the partition past the close's lock wait leaves it for a
+// later pass, so no row can land in it unseen by the recheck.
 func TestBelowPartitionCloseGivesUpOnABusyLock(t *testing.T) {
-	d := newBelowDrop(t)
-	d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
-	require.NoError(t, d.pass(belowFirstPass))
+	for name, statement := range map[string]string{
+		"a reader": `SELECT count(*) FROM tx_below_l5_p0`,
+		"an uncommitted write": `INSERT INTO tx_below (lane_position, created_height, txid)
+			SELECT max(lane_position), 1, sha256('open') FROM tx_below_l5_p0`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newBelowDrop(t)
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+			require.NoError(t, d.pass(belowFirstPass))
 
-	reader, err := d.s.pool.Begin(d.ctx)
-	require.NoError(t, err)
+			holder, err := d.s.pool.Begin(d.ctx)
+			require.NoError(t, err)
 
-	defer func() { _ = reader.Rollback(d.ctx) }()
+			defer func() { _ = holder.Rollback(d.ctx) }()
 
-	var n int
-	require.NoError(t, reader.QueryRow(d.ctx, `SELECT count(*) FROM tx_below_l5_p0`).Scan(&n))
-	require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
-	require.False(t, d.closed(t))
-	require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+			_, err = holder.Exec(d.ctx, statement)
+			require.NoError(t, err)
+			require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
+			require.False(t, d.closed(t))
+			require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
 
-	require.NoError(t, reader.Rollback(d.ctx))
-	require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
-	d.requireDropped(t)
+			require.NoError(t, holder.Rollback(d.ctx))
+			require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
+			d.requireDropped(t)
+		})
+	}
 }
 
 // The width follows the retention, is recorded once, and the wait before a drop is the stamp margin
