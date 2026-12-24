@@ -4,7 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -342,8 +346,8 @@ func TestCreateMinedUnspendableGetsDAH(t *testing.T) {
 		"a mined unspendable tx must be assigned deleteAtHeight = minedHeight + retention so the pruner can expire it")
 }
 
-// A transaction stored as the loser of a double spend takes a delete height on its master below
-// lanes and none at lanes, on both create routes.
+// A transaction stored as the loser of a double spend takes a delete height on its master at every
+// lane step, on both create routes.
 func TestCreateConflictingDAHByLaneStep(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -371,11 +375,8 @@ func TestCreateConflictingDAHByLaneStep(t *testing.T) {
 
 				dah, ok := recordBin(t, client, store, tx, 0, fields.DeleteAtHeight)
 
-				if step == settings.LaneMigrationLanes {
-					require.False(t, ok, "no delete height, has %v", dah)
-				} else {
-					require.Equal(t, int(1000+retention), dah)
-				}
+				require.True(t, ok, "a delete height")
+				require.Equal(t, int(1000+retention), dah)
 
 				if outputs > 4 {
 					page, ok := recordBin(t, client, store, tx, 1, fields.DeleteAtHeight)
@@ -1278,4 +1279,185 @@ func TestCreateStampsAfterCreatedAfter(t *testing.T) {
 	_, err = store.Create(ctx, other, 0, utxo.WithCreatedAfter(1))
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, createdAt(t, other), before, "a floor in the past leaves this clock's stamp")
+}
+
+// A losing child whose create stalls while the pruner removes its due parent either ends up beside
+// that parent or is refused with a retryable error: it is never readable without it.
+func TestLosingChildCreateBesideThePrunerAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+
+	for _, tc := range []struct {
+		name string
+		// onName stalls at the write that adds the child's name, rather than at its record.
+		onName, after bool
+	}{
+		{name: "before its record"},
+		{name: "after its record", after: true},
+		{name: "after its name", onName: true, after: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+
+			_, loser, loserPosition := f.dueLoser(1)
+			_, control, _ := f.dueLoser(1)
+
+			child := loserSpending(t, loser, 1)
+			position := f.position()
+
+			keyOf := func(tx *bt.Tx) *aerospike.Key {
+				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+				require.NoError(t, err)
+
+				return key
+			}
+			stallKey := keyOf(child)
+			if tc.onName {
+				stallKey = keyOf(loser)
+			}
+
+			var (
+				stalled  atomic.Bool
+				pruneErr error
+			)
+
+			f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				stall := false
+
+				for _, record := range records {
+					if write, ok := record.(*aerospike.BatchWrite); ok && write.Key.Equals(stallKey) &&
+						(tc.onName || (write.Policy != nil && write.Policy.RecordExistsAction == aerospike.CREATE_ONLY)) {
+						stall = stalled.CompareAndSwap(false, true)
+					}
+				}
+
+				prune := func() {
+					_, pruneErr = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+				}
+
+				if stall && !tc.after {
+					prune()
+				}
+
+				err := f.client.Client.BatchOperate(policy, records)
+
+				if stall && tc.after {
+					prune()
+				}
+
+				return err
+			})
+			t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+			// The child must not be due in the pass that runs during its create.
+			f.atPruneHeight(t)
+
+			_, _, err := f.store.SpendAndCreate(f.ctx, child, loserPruneHeight, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+				utxo.WithLanePosition(position), utxo.WithParentLanePositions([]uint64{loserPosition}))
+			f.store.SetBatchOperateFn(nil)
+
+			require.True(t, stalled.Load(), "the create reaches the write the test stalls at")
+			require.NoError(t, pruneErr)
+
+			f.copies.Add(child)
+			f.agree("the stalled create")
+
+			if err != nil {
+				require.True(t, errors.IsRetryableError(err), "a refused losing child is retried: %v", err)
+				f.requireNotStored(child, "the refused child")
+			} else {
+				require.NotNil(t, f.record(child, 0), "the child is stored")
+				f.requireKept(loser, loserPosition, "the parent of a stored child")
+			}
+
+			f.requireRemoved(control, "control: a loser with no child")
+		})
+	}
+}
+
+// An ordinary create and an ordinary spend at lanes cost the server a fixed number of operations, so
+// a change that adds one to either shows here.
+func TestCreateAndSpendServerOperationsAtLanes(t *testing.T) {
+	s := test.CreateBaseTestSettings(t)
+	s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, s, ulogger.New("lanes-ops-test"))
+	t.Cleanup(cleanup)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	counters := []string{"client_write_success", "client_udf_complete", "client_read_success",
+		"batch_sub_write_success", "batch_sub_udf_complete", "batch_sub_read_success"}
+	name := "namespace/" + store.GetNamespace()
+
+	read := func() map[string]int {
+		nodes := client.GetNodes()
+		require.Len(t, nodes, 1)
+
+		info, err := nodes[0].RequestInfo(aerospike.NewInfoPolicy(), name)
+		require.NoError(t, err)
+
+		out := map[string]int{}
+
+		for _, stat := range strings.Split(info[name], ";") {
+			counter, value, _ := strings.Cut(stat, "=")
+			if !slices.Contains(counters, counter) {
+				continue
+			}
+
+			n, convErr := strconv.Atoi(value)
+			require.NoError(t, convErr)
+
+			out[counter] = n
+		}
+
+		require.Len(t, out, len(counters), "fixture: the server reports every counter")
+
+		return out
+	}
+
+	// The store does work of its own just after it opens, so a reading waits for the counters to
+	// stop moving.
+	settled := func() map[string]int {
+		last := read()
+
+		require.Eventually(t, func() bool {
+			time.Sleep(200 * time.Millisecond)
+
+			next := read()
+			same := maps.Equal(last, next)
+			last = next
+
+			return same
+		}, 30*time.Second, 10*time.Millisecond, "the server's counters stop moving")
+
+		return last
+	}
+
+	added := func(op func()) map[string]int {
+		before := settled()
+		op()
+		after := settled()
+
+		for counter := range after {
+			after[counter] -= before[counter]
+		}
+
+		return after
+	}
+
+	want := func(write, udf, read int) map[string]int {
+		return map[string]int{"client_write_success": write, "client_udf_complete": udf, "client_read_success": read,
+			"batch_sub_write_success": 0, "batch_sub_udf_complete": 0, "batch_sub_read_success": 0}
+	}
+
+	parent := laneParent(t, 1, 1)
+	require.Equal(t, want(1, 0, 0), added(func() {
+		_, err := store.Create(ctx, parent, 1000, utxo.WithLanePosition(lane.Pack(7, 1)))
+		require.NoError(t, err)
+	}), "an ordinary create")
+
+	child := laneChild(t, parent, 0)
+	require.Equal(t, want(1, 1, 1), added(func() {
+		_, _, err := store.SpendAndCreate(ctx, child, 1000, utxo.WithLanePosition(lane.Pack(7, 2)))
+		require.NoError(t, err)
+	}), "an ordinary spend and create")
 }

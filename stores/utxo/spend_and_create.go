@@ -2366,9 +2366,7 @@ type TentativeSettler interface {
 // leaves the record creating and conflicting, with a delete-at-height of the node's height plus the
 // retention. The pruner removes the record at that height, and it runs as the chain advances, so a
 // block that is itself the next block of the chain is refused on every attempt until other blocks
-// advance the chain or the spender gets its record. The Aerospike store at utxostore_laneMigration
-// lanes gives a conflicting record no delete-at-height, so there only the spender getting its record
-// ends it.
+// advance the chain or the spender gets its record.
 //
 // A roll-forward that this call completed owns the hand-off of the transaction. The caller is
 // storing the transaction for a block, so the block is what carries it from here.

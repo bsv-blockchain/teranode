@@ -2658,9 +2658,8 @@ func (s *Store) handleExtraRecords(ctx context.Context, txID *chainhash.Hash, in
 // verify the children really are all spent (the spentExtraRecs counter can
 // drift after interrupted rollbacks), clear the drifted master DAH when they
 // are not, and otherwise propagate the DAH to the child records. A conflicting
-// master that signals, which none does at lanes, is prunable whatever its spent
-// state, so a signal reported as conflicting skips the verification and only
-// stamps the children.
+// master is prunable whatever its spent state, so a signal reported as
+// conflicting skips the verification and only stamps the children.
 func (s *Store) handleDAHSetSignal(ctx context.Context, txID *chainhash.Hash, res *LuaMapResponse, blockHeight uint32) error {
 	childCount := res.ChildCount
 

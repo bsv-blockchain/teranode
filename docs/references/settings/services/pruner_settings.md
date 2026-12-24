@@ -204,10 +204,9 @@ skip without either protection, and with preservation off a child unmined for lo
 
 When `SkipProcessExpiredPreservations` is off (the default), each pruner cycle clears expired
 `PreserveUntil` markers and re-stamps `DeleteAtHeight` on preserved parents that have become safe to
-prune (mined, on the longest chain, and fully spent, or conflicting). At `utxostore_laneMigration`
-`lanes` the Aerospike store never stamps a conflicting one. When on, preserved parents keep
-`PreserveUntil` set and `DeleteAtHeight` cleared indefinitely and are never pruned - an emergency
-kill-switch only.
+prune (mined, on the longest chain, and fully spent, or conflicting). When on, preserved parents
+keep `PreserveUntil` set and `DeleteAtHeight` cleared indefinitely and are never pruned - an
+emergency kill-switch only.
 
 ### DAH Cleaner (Phase 2)
 
@@ -276,7 +275,8 @@ Enable it for production environments with high transaction resubmission rates, 
 frequent reorgs, or wherever data integrity outweighs pruning speed.
 
 At `utxostore_laneMigration=lanes` this child check does not run on Aerospike, where the pruner's lane
-rule decides instead. A record marked conflicting is kept there.
+rule decides instead. A record marked conflicting goes at its delete height whatever the lane rule or
+its spenders say.
 
 ## Context-Specific Configuration
 

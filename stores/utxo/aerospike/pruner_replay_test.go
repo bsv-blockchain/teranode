@@ -2,28 +2,31 @@ package aerospike_test
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	astore "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	apruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -193,207 +196,6 @@ func TestPrunerDeletesConflictingLoserWithReleasedUncontestedInput(t *testing.T)
 	require.False(t, exists, "a conflicting loser past its delete-at height is pruned although its uncontested input was released")
 }
 
-// installSettledLaneIndex installs a lane reader over a main chain of heights 1 to 30 with settle
-// depth 10, block 5 taking the given positions, so they are settled. Each block takes a filler too. It
-// returns the tip's hash.
-func installSettledLaneIndex(t *testing.T, settled ...uint64) chainhash.Hash {
-	t.Helper()
-
-	hash := func(height uint32) chainhash.Hash {
-		var h chainhash.Hash
-		binary.LittleEndian.PutUint32(h[:], height)
-		h[31] = 3
-
-		return h
-	}
-
-	idx := lane.NewIndex(10)
-
-	for height := uint32(1); height <= 30; height++ {
-		byLane := map[uint8]*roaring64.Bitmap{250: roaring64.BitmapOf(uint64(height))}
-
-		if height == 5 {
-			for _, position := range settled {
-				l, pos := lane.Unpack(position)
-				if byLane[l] == nil {
-					byLane[l] = roaring64.New()
-				}
-
-				byLane[l].Add(pos)
-			}
-		}
-
-		var rows []lane.MapRow
-
-		for l, bm := range byLane {
-			r, err := lane.BuildMapRows(l, bm)
-			require.NoError(t, err)
-
-			rows = append(rows, r...)
-		}
-
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: height + 100, Height: height, Hash: hash(height), Parent: hash(height - 1)}, rows))
-	}
-
-	require.NoError(t, idx.SetTip(hash(30)))
-
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
-	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
-
-	return hash(30)
-}
-
-// prunerLosersCleared reads the pruner's count of records whose delete height it cleared for losers.
-func prunerLosersCleared(t *testing.T) float64 {
-	t.Helper()
-
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
-
-	for _, family := range families {
-		if family.GetName() == "utxo_pruner_dah_cleared_losers_total" {
-			return family.GetMetric()[0].GetCounter().GetValue()
-		}
-	}
-
-	return 0
-}
-
-// At lanes a double spend loser is never deleted, so a block that mines it later finds the position
-// its children copied. markedAt off stamps it as a server that ignores lanesDAH does.
-func TestPrunerKeepsConflictingLoserAtLanes(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		markedAt settings.LaneMigration
-	}{
-		{name: "marked at lanes", markedAt: settings.LaneMigrationLanes},
-		{name: "stamped by a server that ignores the rule", markedAt: settings.LaneMigrationOff},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := test.CreateBaseTestSettings(t)
-			s.UtxoStore.DisableDAHCleaner = false
-			s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-			s.Pruner.UTXODefensiveEnabled = false
-			s.Aerospike.EnableSpendFilterExpressions = true
-
-			client, store, ctx, cleanup := initAerospikeOwnServer(t, s, ulogger.New("pruner-lanes-loser-test"))
-			t.Cleanup(cleanup)
-			require.NoError(t, store.SetBlockHeight(1000))
-
-			var (
-				parentPPos, parentQPos = lane.Pack(7, 1), lane.Pack(7, 2)
-				loserPos, childPos     = lane.Pack(7, 3), lane.Pack(7, 4)
-				winnerPos              = lane.Pack(7, 5)
-				controlPos             = lane.Pack(7, 500)
-				controlSpenderPos      = lane.Pack(9, 40)
-			)
-
-			create := func(tx *bt.Tx, position uint64) {
-				_, err := store.Create(ctx, tx, 1000, utxo.WithLanePosition(position))
-				require.NoError(t, err)
-			}
-			spendAndCreate := func(tx *bt.Tx, position uint64) {
-				_, _, err := store.SpendAndCreate(ctx, tx, 1000, utxo.WithLanePosition(position))
-				require.NoError(t, err)
-			}
-
-			// These blocks' IDs differ from their heights, so one stored as the other shows.
-			_, _, loser, winner := storeDoubleSpend(t, ctx, store,
-				doubleSpendPositions{parentP: parentPPos, parentQ: parentQPos, loser: loserPos, winner: winnerPos},
-				utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
-
-			child := laneChild(t, loser, 0)
-			spendAndCreate(child, childPos)
-
-			// The control is deleted by the same passes: fully spent, both positions settled.
-			control := laneParent(t, 3, 1)
-			create(control, controlPos)
-			spendAndCreate(laneChild(t, control, 0), controlSpenderPos)
-
-			s.UtxoStore.LaneMigration = tc.markedAt
-			winDoubleSpend(t, ctx, store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
-			s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
-
-			binOf := func(tx *bt.Tx, bin fields.FieldName) interface{} {
-				v, _ := recordBin(t, client, store, tx, 0, bin)
-
-				return v
-			}
-
-			for _, tx := range []*bt.Tx{loser, child} {
-				require.Equal(t, true, binOf(tx, fields.Conflicting), "fixture: a conflicting loser")
-
-				if tc.markedAt == settings.LaneMigrationOff {
-					require.NotNil(t, binOf(tx, fields.DeleteAtHeight), "fixture: the mark gave a delete-at height")
-				}
-			}
-
-			require.NotNil(t, binOf(control, fields.DeleteAtHeight), "fixture: the control is due")
-
-			tip := installSettledLaneIndex(t, controlPos, controlSpenderPos)
-
-			// parentPlacement is block validation's answer, on the chain ending at tip, for the parent
-			// position the child's record holds.
-			parentPlacement := func(tip chainhash.Hash) lanereader.Placement {
-				copied, ok := binOf(child, fields.ParentLanePositions).([]interface{})
-				require.True(t, ok)
-				require.Len(t, copied, 1)
-
-				return lanereader.Current().ParentJudge(ctx, tip).Place(lane.FromSigned(int64(copied[0].(int))))
-			}
-
-			svc := startPrunerService(t, ctx, store)
-
-			prune := func(height uint32) float64 {
-				before := prunerLosersCleared(t)
-
-				_, err := svc.PruneWithPartitions(ctx, height, "lanes-loser", 1)
-				require.NoError(t, err)
-
-				return prunerLosersCleared(t) - before
-			}
-
-			wantCleared := 0.0
-			if tc.markedAt == settings.LaneMigrationOff {
-				wantCleared = 2
-			}
-
-			firstCleared := prune(5000)
-
-			controlKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), control.TxIDChainHash().CloneBytes())
-			require.NoError(t, err)
-			exists, err := client.Exists(nil, controlKey)
-			require.NoError(t, err)
-			require.False(t, exists, "the pass deletes a settled record, so it judged the chunk")
-
-			loserKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), loser.TxIDChainHash().CloneBytes())
-			require.NoError(t, err)
-			exists, err = client.Exists(nil, loserKey)
-			require.NoError(t, err)
-			require.True(t, exists, "the loser is kept")
-
-			require.Nil(t, binOf(loser, fields.DeleteAtHeight))
-			require.Nil(t, binOf(child, fields.DeleteAtHeight))
-			require.Equal(t, int(lane.ToSigned(loserPos)), binOf(loser, fields.LanePosition))
-			require.Equal(t, []interface{}{int(lane.ToSigned(loserPos))}, binOf(child, fields.ParentLanePositions))
-			require.Equal(t, wantCleared, firstCleared)
-			require.Zero(t, prune(6000), "nothing is left to clear")
-			require.False(t, parentPlacement(tip).Mined, "no block holds the loser yet")
-
-			// A later block mines the loser.
-			winDoubleSpend(t, ctx, store, loser, utxo.MinedBlockInfo{BlockID: 83, BlockHeight: 1002, OnLongestChain: true})
-
-			require.Equal(t, false, binOf(loser, fields.Conflicting))
-			require.Equal(t, []interface{}{83}, binOf(loser, fields.BlockIDs))
-			require.Equal(t, []interface{}{1002}, binOf(loser, fields.BlockHeights))
-			require.Equal(t, int(lane.ToSigned(loserPos)), binOf(loser, fields.LanePosition))
-			require.Nil(t, binOf(loser, fields.DeleteAtHeight), "unspent outputs give no delete-at height")
-			require.True(t, parentPlacement(installSettledLaneIndex(t, lane.FromSigned(int64(binOf(loser, fields.LanePosition).(int))))).Mined,
-				"a block holding the position on the loser's record answers for the child's copy")
-		})
-	}
-}
-
 // rollbackFixtureParent creates a parent with the given number of outputs; tag
 // keeps its txid apart from other parents in the same test.
 func rollbackFixtureParent(t *testing.T, ctx context.Context, store *astore.Store, tag byte, outputs int) *bt.Tx {
@@ -501,4 +303,865 @@ func TestBlessedInputIsNotAWrittenSpend(t *testing.T) {
 	require.Equal(t, 2, succeeded, "the blessed input counts as succeeded")
 	require.NoError(t, blessed.Err, "its error is cleared")
 	require.Equal(t, []*utxo.Spend{written}, spent, "but it wrote nothing, so it is not a spend to reverse")
+}
+
+// The tests below prune at loserPruneHeight, past the delete height a loser marked at height 1000
+// takes, over a lane index whose tip is loserIndexTip.
+const (
+	loserPruneHeight = 1900
+	loserIndexTip    = 2000
+)
+
+// lanesLosers is a store at utxostore_laneMigration lanes on its own server, its pruner service and
+// the lane position copy check the loser tests run after every step. Block 5 of its lane index takes
+// positions 1 and 1,000,000 of lane 7, so every position between that no test puts in a block is
+// judged unmined, and lane 8's positions 1 to 100 are settled.
+type lanesLosers struct {
+	t      *testing.T
+	ctx    context.Context
+	s      *settings.Settings
+	client *uaerospike.Client
+	store  *astore.Store
+	svc    *apruner.Service
+	copies *lanecopies.LaneCopies
+
+	nextPos, nextSettled uint64
+	nextSeed             uint32
+}
+
+func loserIndexTaken() map[uint32][]uint64 {
+	taken := make([]uint64, 0, 102)
+	taken = append(taken, lane.Pack(7, 1), lane.Pack(7, 1_000_000))
+
+	for p := range uint64(100) {
+		taken = append(taken, lane.Pack(8, p+1))
+	}
+
+	return map[uint32][]uint64{5: taken}
+}
+
+func newLanesLosers(t *testing.T, configure ...func(*settings.Settings)) *lanesLosers {
+	t.Helper()
+
+	s := test.CreateBaseTestSettings(t)
+	s.UtxoStore.DisableDAHCleaner = false
+	s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	s.Pruner.UTXODefensiveEnabled = false
+	s.Aerospike.EnableSpendFilterExpressions = true
+
+	for _, c := range configure {
+		c(s)
+	}
+
+	client, store, ctx, cleanup := initAerospikeOwnServer(t, s, ulogger.New("lanes-loser-test"))
+	t.Cleanup(cleanup)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	svc := startPrunerService(t, ctx, store)
+	svc.Start(ctx)
+	require.Eventually(t, func() bool {
+		_, err := svc.Prune(ctx, 1, "ready")
+		return err == nil
+	}, 30*time.Second, 50*time.Millisecond, "the pruner service's index is ready")
+
+	lanecopies.InstallLaneIndex(t, lanecopies.LaneIndexOptions{Tip: loserIndexTip, Taken: loserIndexTaken()})
+
+	return &lanesLosers{t: t, ctx: ctx, s: s, client: client, store: store, svc: svc,
+		copies: lanecopies.NewLaneCopies(store), nextPos: 1}
+}
+
+// position is the next lane 7 position, taken by no block.
+func (f *lanesLosers) position() uint64 {
+	f.nextPos++
+
+	return lane.Pack(7, f.nextPos)
+}
+
+// settledPosition is the next lane 8 position, taken by a settled block.
+func (f *lanesLosers) settledPosition() uint64 {
+	f.nextSettled++
+
+	return lane.Pack(8, f.nextSettled)
+}
+
+func (f *lanesLosers) agree(step string) {
+	f.t.Helper()
+
+	f.copies.RequireLaneCopiesAgree(f.t, step)
+}
+
+// minedParent is a parent with n outputs, mined at height 1000.
+func (f *lanesLosers) minedParent(n int) *bt.Tx {
+	f.t.Helper()
+
+	f.nextSeed++
+	parent := laneParent(f.t, f.nextSeed, n)
+
+	_, err := f.store.Create(f.ctx, parent, 1000, utxo.WithLanePosition(f.position()))
+	require.NoError(f.t, err)
+	_, err = f.store.SetMinedMulti(f.ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
+	require.NoError(f.t, err)
+	f.copies.Add(parent)
+
+	return parent
+}
+
+// spend stores tx, which spends its inputs, at a new position and returns that position.
+func (f *lanesLosers) spend(tx *bt.Tx) uint64 {
+	f.t.Helper()
+
+	position := f.position()
+	f.spendAt(tx, position)
+
+	return position
+}
+
+func (f *lanesLosers) spendAt(tx *bt.Tx, position uint64) {
+	f.t.Helper()
+
+	_, _, err := f.store.SpendAndCreate(f.ctx, tx, 1000, utxo.WithLanePosition(position))
+	require.NoError(f.t, err)
+	f.copies.Add(tx)
+}
+
+func (f *lanesLosers) setConflicting(value bool, txs ...*bt.Tx) {
+	f.t.Helper()
+
+	hashes := make([]chainhash.Hash, len(txs))
+	for i, tx := range txs {
+		hashes[i] = *tx.TxIDChainHash()
+	}
+
+	_, _, err := f.store.SetConflicting(f.ctx, hashes, value)
+	require.NoError(f.t, err)
+}
+
+// dueLoser is a mined parent and a loser with the given number of outputs that spends the parent's
+// only output, marked conflicting, so it is due once loserPruneHeight is reached.
+func (f *lanesLosers) dueLoser(outputs int) (parent, loser *bt.Tx, position uint64) {
+	f.t.Helper()
+
+	return f.dueLoserAt(outputs, f.position())
+}
+
+// dueLoserAt is dueLoser with the loser at position.
+func (f *lanesLosers) dueLoserAt(outputs int, position uint64) (parent, loser *bt.Tx, at uint64) {
+	f.t.Helper()
+
+	parent = f.minedParent(1)
+	loser = loserSpending(f.t, parent, outputs)
+	f.spendAt(loser, position)
+	f.setConflicting(true, loser)
+	f.agree("marking a loser")
+
+	return parent, loser, position
+}
+
+// loserSpending spends output 0 of parent and has the given number of outputs.
+func loserSpending(t *testing.T, parent *bt.Tx, outputs int) *bt.Tx {
+	t.Helper()
+
+	tx := laneChild(t, parent, 0)
+	for range outputs - 1 {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	return tx
+}
+
+// settledControl is a settled, fully spent record that today's pruner deletes, so a test can show a
+// pass judged its records.
+func (f *lanesLosers) settledControl() *bt.Tx {
+	f.t.Helper()
+
+	f.nextSeed++
+	control := laneParent(f.t, f.nextSeed, 1)
+	_, err := f.store.Create(f.ctx, control, 1000, utxo.WithLanePosition(f.settledPosition()))
+	require.NoError(f.t, err)
+	f.copies.Add(control)
+
+	spender := laneChild(f.t, control, 0)
+	_, _, err = f.store.SpendAndCreate(f.ctx, spender, 1000, utxo.WithLanePosition(f.settledPosition()))
+	require.NoError(f.t, err)
+	f.copies.Add(spender)
+
+	return control
+}
+
+func (f *lanesLosers) prune() {
+	f.t.Helper()
+
+	_, err := f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+	require.NoError(f.t, err)
+	f.agree("Prune")
+}
+
+// record is the bins of record recordIdx of tx, nil when there is none.
+func (f *lanesLosers) record(tx *bt.Tx, recordIdx uint32) aerospike.BinMap {
+	f.t.Helper()
+
+	key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+	require.NoError(f.t, err)
+
+	rec, getErr := f.client.Get(nil, key)
+	if errors.Is(getErr, aerospike.ErrKeyNotFound) {
+		return nil
+	}
+
+	require.NoError(f.t, getErr)
+
+	return rec.Bins
+}
+
+// requireRemoved fails unless tx is only the placeholder a removal leaves.
+func (f *lanesLosers) requireRemoved(tx *bt.Tx, what string) {
+	f.t.Helper()
+
+	require.NotNil(f.t, f.record(tx, 0), "%s: the removal leaves the placeholder", what)
+	f.requireNotStored(tx, what)
+}
+
+// requireNotStored fails unless tx has no record, or only a placeholder, without a lane position.
+func (f *lanesLosers) requireNotStored(tx *bt.Tx, what string) {
+	f.t.Helper()
+
+	bins := f.record(tx, 0)
+	if bins == nil {
+		return
+	}
+
+	require.Equal(f.t, true, bins[fields.Hold.String()], "%s is removed: a record is still at its key that is not a placeholder: conflicting=%v", what, bins[fields.Conflicting.String()])
+	require.Nil(f.t, bins[fields.LanePosition.String()], "%s: its placeholder holds no lane position", what)
+}
+
+// requireKept fails unless tx is still a readable loser at position.
+func (f *lanesLosers) requireKept(tx *bt.Tx, position uint64, what string) {
+	f.t.Helper()
+
+	bins := f.record(tx, 0)
+	require.NotNil(f.t, bins, "%s is kept", what)
+	require.Nil(f.t, bins[fields.RollingBack.String()], "%s is not claimed", what)
+	require.Equal(f.t, true, bins[fields.Conflicting.String()], "%s is still a loser", what)
+	require.Equal(f.t, int(lane.ToSigned(position)), bins[fields.LanePosition.String()], "%s is still at its position", what)
+}
+
+// requireNotListed fails if parent's list of conflicting children names child.
+func (f *lanesLosers) requireNotListed(parent, child *bt.Tx) {
+	f.t.Helper()
+
+	require.NotContains(f.t, f.conflictingChildren(parent), child.TxIDChainHash().String(), "the removal takes the loser's name off its parent's list")
+}
+
+func (f *lanesLosers) conflictingChildren(tx *bt.Tx) []string {
+	f.t.Helper()
+
+	list, _ := f.record(tx, 0)[fields.ConflictingChildren.String()].([]interface{})
+	names := make([]string, 0, len(list))
+
+	for _, entry := range list {
+		b, ok := entry.([]byte)
+		require.True(f.t, ok, "a conflicting child is a txid, got %T", entry)
+
+		hash, err := chainhash.NewHash(b)
+		require.NoError(f.t, err)
+
+		names = append(names, hash.String())
+	}
+
+	return names
+}
+
+// spenderOf is the txid that spends output vout of tx, nil when it is unspent.
+func (f *lanesLosers) spenderOf(tx *bt.Tx, vout uint32) *chainhash.Hash {
+	f.t.Helper()
+
+	utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), tx.Outputs[vout], vout)
+	require.NoError(f.t, err)
+
+	resp, err := f.store.GetSpend(f.ctx, &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+	require.NoError(f.t, err)
+
+	if resp.SpendingData == nil {
+		return nil
+	}
+
+	return resp.SpendingData.TxID
+}
+
+// At lanes a double spend loser and its child are both deleted once due, the child first, so no
+// record keeps a position no record holds.
+func TestPrunerDeletesLoserAndItsChildAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+	control := f.settledControl()
+
+	positions := doubleSpendPositions{parentP: f.position(), parentQ: f.position(), loser: f.position(), winner: f.position()}
+	parentP, parentQ, loser, winner := storeDoubleSpend(t, f.ctx, f.store, positions,
+		utxo.MinedBlockInfo{BlockID: 71, BlockHeight: 1000, OnLongestChain: true})
+	f.copies.Add(parentP, parentQ, loser, winner)
+
+	child := laneChild(t, loser, 0)
+	f.spend(child)
+	f.agree("the fixture")
+
+	winDoubleSpend(t, f.ctx, f.store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
+	f.agree("ProcessConflicting")
+
+	for _, tx := range []*bt.Tx{loser, child} {
+		require.Equal(t, true, f.record(tx, 0)[fields.Conflicting.String()], "fixture: a loser")
+	}
+
+	f.prune()
+
+	require.Nil(t, f.record(control, 0), "control: the pass deletes a settled record")
+	f.requireRemoved(loser, "the loser")
+	f.requireRemoved(child, "the loser's child")
+
+	for _, parent := range []*bt.Tx{parentP, parentQ} {
+		f.requireNotListed(parent, loser)
+		f.requireNotListed(parent, child)
+	}
+
+	require.Nil(t, f.spenderOf(parentQ, 0), "the uncontested output stays free")
+}
+
+// atPruneHeight moves the store to loserPruneHeight for the rest of t, so what is written from here
+// on, a hold included, is not yet due at that height.
+func (f *lanesLosers) atPruneHeight(t *testing.T) {
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(loserPruneHeight))
+	t.Cleanup(func() { require.NoError(t, f.store.SetBlockHeight(1000)) })
+}
+
+// use makes t the test the fixture's assertions fail, for a subtest.
+func (f *lanesLosers) use(t *testing.T) {
+	outer, copies := f.t, f.copies
+	f.t, f.copies = t, lanecopies.NewLaneCopies(f.store)
+	t.Cleanup(func() { f.t, f.copies = outer, copies })
+}
+
+// A chain of losers, each spending the one before, goes in one pass, although the query finds them
+// in digest order and not in chain order.
+func TestPrunerDeletesAChainOfLosersInOnePassAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+	parent := f.minedParent(1)
+
+	chain := make([]*bt.Tx, 5)
+	previous := parent
+
+	for i := range chain {
+		chain[i] = loserSpending(t, previous, 1)
+		f.spend(chain[i])
+		previous = chain[i]
+	}
+
+	_, _, err := utxo.MarkConflictingRecursively(f.ctx, f.store, []chainhash.Hash{*chain[0].TxIDChainHash()})
+	require.NoError(t, err)
+	f.agree("marking the chain")
+
+	for _, tx := range chain {
+		require.Equal(t, true, f.record(tx, 0)[fields.Conflicting.String()], "fixture: the whole chain lost")
+	}
+
+	f.prune()
+
+	for i, tx := range chain {
+		f.requireRemoved(tx, fmt.Sprintf("loser %d of the chain", i+1))
+	}
+
+	f.requireNotListed(parent, chain[0])
+	require.Nil(t, f.spenderOf(parent, 0), "the first loser's input is free")
+}
+
+// A loser stays, at its position, while a block holds that position, the lane index cannot say that
+// none does, or the loser has no unminedSince.
+func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+	base := lanecopies.LaneIndexOptions{Tip: loserIndexTip, Taken: loserIndexTaken()}
+
+	with := func(change func(*lanecopies.LaneIndexOptions)) lanecopies.LaneIndexOptions {
+		opts := lanecopies.LaneIndexOptions{Tip: loserIndexTip, Taken: loserIndexTaken()}
+		change(&opts)
+
+		return opts
+	}
+
+	for _, tc := range []struct {
+		name     string
+		position func() uint64
+		index    func(position uint64) lanecopies.LaneIndexOptions
+		// judgesOthers says the index can still judge another loser, which the same pass removes.
+		judgesOthers bool
+		// proves checks that the installed index answers as the row's name says.
+		proves func(t *testing.T, r *lanereader.Reader, position uint64)
+		// change edits the loser's record through raw bins.
+		change func(t *testing.T, loser *bt.Tx)
+	}{
+		{name: "mined on the main chain", position: f.position, judgesOthers: true,
+			index: func(position uint64) lanecopies.LaneIndexOptions {
+				return with(func(o *lanecopies.LaneIndexOptions) { o.Taken[1500] = []uint64{position} })
+			},
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				mined, reason := r.MinedOnMainChain(position)
+				require.True(t, mined, "fixture: %s", reason)
+			}},
+		{name: "taken by a fork block", position: f.position, judgesOthers: true,
+			index: func(position uint64) lanecopies.LaneIndexOptions {
+				return with(func(o *lanecopies.LaneIndexOptions) { o.Forks = map[uint32][]uint64{1995: {position}} })
+			},
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				mined, _ := r.MinedOnMainChain(position)
+				require.False(t, mined, "fixture: not on the main chain")
+				ids, unjudged := r.BlocksTaking(position)
+				require.Empty(t, unjudged)
+				require.NotEmpty(t, ids, "fixture: a fork block took the position")
+			}},
+		{name: "in a lane the index has never seen", position: func() uint64 { return lane.Pack(9, 5) }, judgesOthers: true,
+			index: func(uint64) lanecopies.LaneIndexOptions { return base },
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				// MinedOnMainChain and BlocksTaking both answer this position "judged, not taken".
+				require.NotEmpty(t, r.PlaceOnMain(position).Unjudged, "fixture: PlaceOnMain cannot judge the position")
+				verdict := r.PruneJudge(lanereader.PruneStoreAerospike).Retire(position, false, loserPruneHeight)
+				require.Equal(t, lanereader.ReasonNotLoaded, verdict.Reason, "fixture: the pruner's judge has not loaded the position")
+			}},
+		{name: "with no unminedSince", position: f.position, judgesOthers: true,
+			index: func(uint64) lanecopies.LaneIndexOptions { return base },
+			change: func(t *testing.T, loser *bt.Tx) {
+				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
+				require.NoError(t, err)
+				require.NoError(t, f.client.PutBins(nil, key, aerospike.NewBin(fields.UnminedSince.String(), aerospike.NewNullValue())))
+				require.Nil(t, f.record(loser, 0)[fields.UnminedSince.String()], "fixture: the loser has no unminedSince")
+			},
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				mined, _ := r.MinedOnMainChain(position)
+				require.False(t, mined, "fixture: no block holds the position")
+			}},
+		{name: "index behind the prune height", position: f.position,
+			index: func(uint64) lanecopies.LaneIndexOptions {
+				return with(func(o *lanecopies.LaneIndexOptions) { o.Tip = loserPruneHeight - 100 })
+			},
+			proves: func(t *testing.T, r *lanereader.Reader, _ uint64) {
+				require.True(t, r.PruneJudge(lanereader.PruneStoreAerospike).Behind(loserPruneHeight), "fixture: the index is behind")
+			}},
+		{name: "a main chain block without rows", position: f.position,
+			index: func(uint64) lanecopies.LaneIndexOptions {
+				return with(func(o *lanecopies.LaneIndexOptions) { o.Rowless = loserIndexTip - 1 })
+			},
+			proves: func(t *testing.T, r *lanereader.Reader, _ uint64) {
+				require.Positive(t, r.Snapshot().MainBlocksWithoutRows(), "fixture: a main chain block has no rows")
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+			lanecopies.InstallLaneIndex(t, base)
+
+			position := tc.position()
+			_, loser, _ := f.dueLoserAt(1, position)
+
+			var control *bt.Tx
+			if tc.judgesOthers {
+				_, control, _ = f.dueLoser(1)
+			}
+
+			if tc.change != nil {
+				tc.change(t, loser)
+			}
+
+			lanecopies.InstallLaneIndex(t, tc.index(position))
+			tc.proves(t, lanereader.Current(), position)
+			f.prune()
+			f.requireKept(loser, position, "the loser")
+
+			if tc.judgesOthers {
+				f.requireRemoved(control, "control: a loser no block holds")
+				return
+			}
+
+			lanecopies.InstallLaneIndex(t, base)
+			f.prune()
+			f.requireRemoved(loser, "control: the same loser once the index can judge it")
+		})
+	}
+}
+
+// A parent already pruned does not stop a loser's removal, and a loser whose body cannot be read
+// is not claimed, since its inputs would be unknown.
+func TestPrunerRemovingALoserWithSomethingMissingAtLanes(t *testing.T) {
+	f := newLanesLosers(t, func(s *settings.Settings) { s.UtxoStore.ExternalizeAllTransactions = true })
+
+	t.Run("its parent is already pruned", func(t *testing.T) {
+		f.use(t)
+
+		parent, loser, _ := f.dueLoser(1)
+		require.NoError(t, f.store.DeleteComplete(f.ctx, parent.TxIDChainHash()))
+		f.agree("pruning the parent")
+
+		f.prune()
+
+		f.requireRemoved(loser, "the loser whose parent is gone")
+	})
+
+	t.Run("its external body is missing", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, position := f.dueLoser(1)
+		_, control, _ := f.dueLoser(1)
+
+		require.Equal(t, true, f.record(loser, 0)[fields.External.String()], "fixture: the body is in the external store")
+		require.NoError(t, f.store.GetExternalStore().Del(f.ctx, loser.TxIDChainHash()[:], fileformat.FileTypeTx))
+
+		// The pass may report the loser it could not remove.
+		_, _ = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+		f.agree("Prune")
+
+		f.requireKept(loser, position, "the loser with no body")
+		f.requireRemoved(control, "control: a loser with its body")
+	})
+}
+
+// A name on a loser's list with no record is removed and the loser goes. A child with that name
+// arriving after the pruner looked keeps its name, and so keeps the loser.
+func TestPrunerDropsAConflictingChildWithNoRecordAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+
+	// ghost leaves child's name on loser's list and no record at child's txid.
+	ghost := func(t *testing.T) (loser, child *bt.Tx, loserPosition uint64, create func() error) {
+		_, loser, loserPosition = f.dueLoser(1)
+		child = loserSpending(t, loser, 1)
+		position := f.position()
+		create = func() error {
+			_, _, err := f.store.SpendAndCreate(f.ctx, child, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+				utxo.WithLanePosition(position), utxo.WithParentLanePositions([]uint64{loserPosition}))
+
+			return err
+		}
+
+		require.NoError(t, create())
+		require.NoError(t, f.store.DeleteComplete(f.ctx, child.TxIDChainHash()))
+		require.Contains(t, f.conflictingChildren(loser), child.TxIDChainHash().String(), "fixture: a name with no record")
+		require.Nil(t, f.record(child, 0), "fixture: a name with no record")
+
+		return loser, child, loserPosition, create
+	}
+
+	t.Run("no record", func(t *testing.T) {
+		f.use(t)
+
+		loser, _, _, _ := ghost(t)
+
+		f.prune()
+
+		f.requireRemoved(loser, "the loser")
+	})
+
+	t.Run("the child arrives between the check and the removal", func(t *testing.T) {
+		f.use(t)
+
+		loser, child, loserPosition, create := ghost(t)
+
+		var (
+			arrived   atomic.Bool
+			createErr error
+		)
+
+		// The child stored during the pass must not be due in it.
+		f.atPruneHeight(t)
+
+		f.store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+			if step == "name" && arrived.CompareAndSwap(false, true) {
+				createErr = create()
+			}
+
+			return write()
+		})
+		t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
+
+		f.prune()
+
+		require.True(t, arrived.Load(), "the pass removes the name in a write of step name")
+		require.NoError(t, createErr)
+
+		f.copies.Add(child)
+		f.agree("the child's arrival")
+		f.requireKept(loser, loserPosition, "the loser with a child again")
+		require.Contains(t, f.conflictingChildren(loser), child.TxIDChainHash().String(), "the name stays")
+		require.NotNil(t, f.record(child, 0), "the child is stored")
+	})
+}
+
+// A loser with outputs on page records carries the flag on every page, loses no page behind when it
+// is removed, and keeps no flag once it wins again.
+func TestPrunerAndPagedLosersAtLanes(t *testing.T) {
+	f := newLanesLosers(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = 128 })
+
+	const outputs, pageVout = 300, 200
+
+	// pageChild spends a loser's output on a page and pays on what it takes.
+	pageChild := func(t *testing.T, loser *bt.Tx) *bt.Tx {
+		t.Helper()
+
+		child := bt.NewTx()
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: loser.TxIDChainHash(), Vout: pageVout,
+			LockingScript: loser.Outputs[pageVout].LockingScript, Satoshis: loser.Outputs[pageVout].Satoshis}))
+		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", loser.Outputs[pageVout].Satoshis))
+
+		return child
+	}
+
+	pageFlags := func(t *testing.T, tx *bt.Tx, want bool, step string) {
+		t.Helper()
+
+		for _, recordIdx := range []uint32{1, 2} {
+			bins := f.record(tx, recordIdx)
+			require.NotNil(t, bins, "fixture: page %d", recordIdx)
+			require.Equal(t, want, bins[fields.Conflicting.String()] == true, "page %d carries the flag %s", recordIdx, step)
+		}
+	}
+
+	t.Run("a page spend after marking is refused", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, _ := f.dueLoser(outputs)
+
+		child := pageChild(t, loser)
+		_, _, err := f.store.SpendAndCreate(f.ctx, child, 1000, utxo.WithLanePosition(f.position()))
+		f.copies.Add(child)
+		require.Error(t, err, "a spend of a loser's output on a page is refused")
+		require.Nil(t, f.spenderOf(loser, pageVout))
+		f.agree("the refused spend")
+		pageFlags(t, loser, true, "after marking")
+	})
+
+	t.Run("a page spend before marking blocks the removal", func(t *testing.T) {
+		f.use(t)
+
+		parent := f.minedParent(1)
+		loser := loserSpending(t, parent, outputs)
+		position := f.spend(loser)
+		child := pageChild(t, loser)
+		f.spend(child)
+		f.setConflicting(true, loser)
+		f.agree("marking a loser with a spent page output")
+
+		_, control, _ := f.dueLoser(1)
+
+		f.prune()
+
+		f.requireKept(loser, position, "the loser whose page output is spent")
+		require.Equal(t, child.TxIDChainHash(), f.spenderOf(loser, pageVout))
+		require.NotNil(t, f.record(child, 0), "the spender is kept")
+		f.requireRemoved(control, "control: a loser with no spent output")
+	})
+
+	t.Run("removal leaves no page behind", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, _ := f.dueLoser(outputs)
+		require.NotNil(t, f.record(loser, 2), "fixture: the loser has pages")
+
+		f.prune()
+
+		f.requireRemoved(loser, "the paged loser")
+
+		for _, recordIdx := range []uint32{1, 2} {
+			require.Nil(t, f.record(loser, recordIdx), "page %d is removed", recordIdx)
+		}
+
+		for _, fileType := range []fileformat.FileType{fileformat.FileTypeTx, fileformat.FileTypeOutputs} {
+			exists, err := f.store.GetExternalStore().Exists(f.ctx, loser.TxIDChainHash()[:], fileType)
+			require.NoError(t, err)
+			require.False(t, exists, "the %s file is removed", fileType)
+		}
+	})
+
+	t.Run("winning again clears every page and a late flag write does not set it back", func(t *testing.T) {
+		f.use(t)
+
+		loser := loserSpending(t, f.minedParent(1), outputs)
+		f.spend(loser)
+
+		pageKeys := make([]*aerospike.Key, 0, 2)
+		for _, recordIdx := range []uint32{1, 2} {
+			key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), uaerospike.CalculateKeySourceInternal(loser.TxIDChainHash(), recordIdx))
+			require.NoError(t, err)
+
+			pageKeys = append(pageKeys, key)
+		}
+
+		var (
+			lock  sync.Mutex
+			marks []aerospike.BatchRecordIfc
+		)
+
+		f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			lock.Lock()
+			defer lock.Unlock()
+
+			for _, record := range records {
+				switch record.(type) {
+				case *aerospike.BatchWrite, *aerospike.BatchUDF:
+					if key := record.BatchRec().Key; key.Equals(pageKeys[0]) || key.Equals(pageKeys[1]) {
+						marks = append(marks, record)
+					}
+				}
+			}
+
+			return f.client.Client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+		f.setConflicting(true, loser)
+		f.store.SetBatchOperateFn(nil)
+		f.agree("marking a paged loser")
+		pageFlags(t, loser, true, "after marking")
+		require.NotEmpty(t, marks, "marking writes to the pages")
+
+		f.setConflicting(false, loser)
+		f.agree("clearing the mark")
+		pageFlags(t, loser, false, "once it wins again")
+
+		// The writes of the mark arrive again, late. A version filter refuses them, which the batch reports.
+		_ = f.client.Client.BatchOperate(aerospike.NewBatchPolicy(), marks)
+
+		pageFlags(t, loser, false, "after a late copy of the mark")
+		child := pageChild(t, loser)
+		f.spend(child)
+		f.agree("spending the winner's page output")
+	})
+}
+
+// A conflict run holds every loser it names, so a prune pass during a run that then fails leaves no
+// output naming a removed record.
+func TestPruneDuringAFailedConflictRunAtLanes(t *testing.T) {
+	type run struct {
+		// arrange stores the losers and returns the loser that holds or takes back parent's output,
+		// the winner that contests it, and the run.
+		arrange func(t *testing.T, f *lanesLosers) (parent, loser, winner *bt.Tx, call func() error)
+		// failAt is the flag write of the winner, or of the loser with failLoser, that fails, counted
+		// from 1.
+		failLoser bool
+		failAt    int32
+	}
+
+	for _, tc := range []struct {
+		name string
+		run
+	}{
+		{name: "ProcessConflicting rolls the loser's spend back", run: run{failAt: 2,
+			arrange: func(t *testing.T, f *lanesLosers) (*bt.Tx, *bt.Tx, *bt.Tx, func() error) {
+				parent, loser, _ := f.dueLoser(1)
+				winner := loserSpending(t, parent, 2)
+				_, _, err := f.store.SpendAndCreate(f.ctx, winner, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+					utxo.WithLanePosition(f.position()))
+				require.NoError(t, err)
+				f.copies.Add(winner)
+
+				return parent, loser, winner, func() error {
+					_, _, err := utxo.ProcessConflicting(f.ctx, f.store, 1001, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()},
+						map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
+
+					return err
+				}
+			}}},
+		{name: "ReverseProcessConflicting brings the losers back", run: run{failLoser: true, failAt: 1,
+			arrange: func(t *testing.T, f *lanesLosers) (*bt.Tx, *bt.Tx, *bt.Tx, func() error) {
+				parent := f.minedParent(1)
+				loser := loserSpending(t, parent, 1)
+				f.spend(loser)
+				child := loserSpending(t, loser, 1)
+				f.spend(child)
+
+				winner := loserSpending(t, parent, 2)
+				_, _, err := f.store.SpendAndCreate(f.ctx, winner, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+					utxo.WithLanePosition(f.position()))
+				require.NoError(t, err)
+				f.copies.Add(winner)
+				winDoubleSpend(t, f.ctx, f.store, winner, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1001, OnLongestChain: true})
+				f.agree("the block's winner")
+
+				return parent, loser, winner, func() error {
+					_, _, err := utxo.ReverseProcessConflicting(f.ctx, f.store, 1002, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()})
+
+					return err
+				}
+			}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLanesLosers(t)
+			_, control, _ := f.dueLoser(1)
+
+			parent, loser, winner, call := tc.arrange(t, f)
+
+			keyOf := func(tx *bt.Tx) *aerospike.Key {
+				key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+				require.NoError(t, err)
+
+				return key
+			}
+
+			// The pass runs before the first flag write of the loser in ProcessConflicting, and of the
+			// winner in ReverseProcessConflicting. Both come after the run has read who owns parent's
+			// output.
+			first, failing := keyOf(loser), keyOf(winner)
+			if tc.failLoser {
+				first, failing = keyOf(winner), keyOf(loser)
+			}
+
+			var (
+				pruned, failed atomic.Bool
+				writes         atomic.Int32
+				pruneErr       error
+			)
+
+			writesTo := func(records []aerospike.BatchRecordIfc, key *aerospike.Key) bool {
+				// The flag writes are the store's Lua calls; a hold is a plain write and does not count.
+				for _, record := range records {
+					if udf, ok := record.(*aerospike.BatchUDF); ok && udf.Key.Equals(key) {
+						return true
+					}
+				}
+
+				return false
+			}
+
+			f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if writesTo(records, first) && pruned.CompareAndSwap(false, true) {
+					_, pruneErr = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+				}
+
+				if writesTo(records, failing) && writes.Add(1) == tc.failAt {
+					failed.Store(true)
+
+					return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+				}
+
+				return f.client.Client.BatchOperate(policy, records)
+			})
+			t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+			// The losers marked before the run are due; a hold taken during it is not.
+			f.atPruneHeight(t)
+
+			err := call()
+			f.store.SetBatchOperateFn(nil)
+
+			require.True(t, pruned.Load(), "the pass ran during the run")
+			require.NoError(t, pruneErr)
+			require.Error(t, err)
+			f.agree("the failed run")
+
+			bins := f.record(loser, 0)
+			stored := bins != nil && bins[fields.Hold.String()] == nil
+
+			if spender := f.spenderOf(parent, 0); spender != nil && *spender == *loser.TxIDChainHash() {
+				require.True(t, stored, "parent's output names a loser that is stored")
+			}
+
+			require.True(t, stored, "the loser the run named is held from the pass")
+			require.True(t, failed.Load(), "the run's write failed")
+
+			f.requireRemoved(control, "control: a loser the run does not name")
+		})
+	}
 }

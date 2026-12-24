@@ -220,7 +220,7 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 		run(t, false, nil, dahParityInt(int(currentHeight)+100), settings.LaneMigrationLanes)
 	})
 
-	// A transaction that lost a double spend: stamped below lanes, never at lanes.
+	// A transaction that lost a double spend is stamped at lanes as it is below.
 	conflicting := aerospike.NewBin(fields.Conflicting.String(), true)
 
 	for _, c := range []struct {
@@ -231,9 +231,9 @@ func TestExpiredPreservationDAHParity(t *testing.T) {
 		want  *int
 	}{
 		{name: "conflicting, DAH absent at shadow -> set", step: settings.LaneMigrationShadow, want: dahParityInt(int(currentHeight) + 100)},
-		{name: "conflicting, DAH absent at lanes -> stays absent", step: settings.LaneMigrationLanes},
+		{name: "conflicting, DAH absent at lanes -> set", step: settings.LaneMigrationLanes, want: dahParityInt(int(currentHeight) + 100)},
 		{name: "conflicting, stale DAH at shadow -> kept", step: settings.LaneMigrationShadow, dah: dahParityInt(5), want: dahParityInt(5)},
-		{name: "conflicting, stale DAH at lanes -> cleared", step: settings.LaneMigrationLanes, dah: dahParityInt(5)},
+		{name: "conflicting, stale DAH at lanes -> kept", step: settings.LaneMigrationLanes, dah: dahParityInt(5), want: dahParityInt(5)},
 		// Without totalExtraRecs the record is a page, which keeps the flag its create wrote.
 		{name: "conflicting page, stale DAH at lanes -> untouched", step: settings.LaneMigrationLanes, dah: dahParityInt(5), want: dahParityInt(5),
 			extra: []*aerospike.Bin{aerospike.NewBin(fields.TotalExtraRecs.String(), nil)}},
@@ -447,9 +447,9 @@ func TestSpendChildDAH(t *testing.T) {
 				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
 				run(t, 2, false, false, nil, dahParityInt(dahParitySpendHeight+retention), dahParityInt(dahParitySpendHeight+retention))
 			})
-			t.Run("conflicting, stale DAH at lanes -> master cleared, child cleared", func(t *testing.T) {
+			t.Run("conflicting, stale DAH at lanes -> master kept, child kept", func(t *testing.T) {
 				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
-				run(t, 3, false, true, dahParityInt(5), nil, nil)
+				run(t, 3, false, true, dahParityInt(5), dahParityInt(5), dahParityInt(5))
 			})
 			t.Run("conflicting, stale DAH at shadow -> master kept, child kept", func(t *testing.T) {
 				atLaneStep(t, tSettings, settings.LaneMigrationShadow)
@@ -540,8 +540,8 @@ func TestLanesDAHOtherWriters(t *testing.T) {
 	}
 }
 
-// At lanes a transaction that lost a double spend takes no delete height, and one it carries is
-// cleared from the master and its pages; below lanes both are stamped as before.
+// SetConflicting stamps a loser's master and its pages at every lane step, and leaves a delete
+// height they already have.
 func TestSetConflictingDAHByLaneStep(t *testing.T) {
 	t.Parallel()
 
@@ -580,16 +580,9 @@ func TestSetConflictingDAHByLaneStep(t *testing.T) {
 				_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*hash}, true)
 				require.NoError(t, err)
 
-				lanes := step == settings.LaneMigrationLanes
-
-				var want *int
-
-				switch {
-				case lanes:
-				case stale:
+				want := dahParityInt(dahParitySpendHeight + retention)
+				if stale {
 					want = dahParityInt(5)
-				default:
-					want = dahParityInt(dahParitySpendHeight + retention)
 				}
 
 				for page := range uint32(2) {
@@ -599,12 +592,6 @@ func TestSetConflictingDAHByLaneStep(t *testing.T) {
 
 						return dahParityShow(dahParityBinInt(rec, fields.DeleteAtHeight)) == dahParityShow(want)
 					}, 5*time.Second, 50*time.Millisecond, "record %d delete height, want %s", page, dahParityShow(want))
-				}
-
-				// A clear counts the master's version and the page takes it.
-				if lanes && stale {
-					require.Equal(t, 1, floorDAHVersion(t, client, store, hash, 0))
-					require.Equal(t, 1, floorDAHVersion(t, client, store, hash, 1))
 				}
 			})
 		}

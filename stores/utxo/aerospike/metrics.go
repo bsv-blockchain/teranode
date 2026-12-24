@@ -362,7 +362,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "aerospike",
 			Name:      "conflicting_transactions",
-			Help:      "Number of transactions in the store that lost a double spend, set at utxostore_laneMigration lanes when block validation reads the list, which happens for a block with already-checked subtrees. At lanes losers are never deleted, so it only falls when one wins",
+			Help:      "Number of transactions in the store that lost a double spend, set at utxostore_laneMigration lanes when block validation reads the list, which happens for a block with already-checked subtrees. It falls when a loser wins or is deleted",
 		},
 	)
 

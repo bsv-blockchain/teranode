@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,7 +205,7 @@ func conflictingGauge(t *testing.T) float64 {
 	return -1
 }
 
-// At lanes a read of the list reports its size as a gauge, since losers are kept there; below lanes
+// At lanes a read of the list reports its size as a gauge; below lanes
 // the gauge is left alone. Not parallel: the gauge is the process's.
 func TestConflictingTxHashes_GaugeAtLanes(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
@@ -396,4 +397,104 @@ func TestConflictingIndex_NotTrustedWhenItMissesTheFlag(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, indexed)
 	require.Nil(t, hashes)
+}
+
+// A spend that lands while a loser is being marked is returned as its child or refused, and a loser
+// whose output a non-loser holds is kept with it.
+func TestSetConflictingMissesNoChildAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+
+	for _, tc := range []struct {
+		name  string
+		after bool
+	}{
+		{name: "a spend just before the flag write"},
+		{name: "a spend just after the flag write", after: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+
+			loser := loserSpending(t, f.minedParent(1), 1)
+			f.spend(loser)
+			child := laneChild(t, loser, 0)
+			position := f.position()
+
+			key, keyErr := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
+			require.NoError(t, keyErr)
+
+			var (
+				spent    atomic.Bool
+				spendErr error
+			)
+
+			spend := func() {
+				_, _, spendErr = f.store.SpendAndCreate(f.ctx, child, 1000, utxo.WithLanePosition(position))
+			}
+
+			f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				stall := false
+
+				for _, record := range records {
+					switch record.(type) {
+					case *aerospike.BatchWrite, *aerospike.BatchUDF:
+						if record.BatchRec().Key.Equals(key) {
+							stall = spent.CompareAndSwap(false, true)
+						}
+					}
+				}
+
+				if stall && !tc.after {
+					spend()
+				}
+
+				batchErr := f.client.Client.BatchOperate(policy, records)
+
+				if stall && tc.after {
+					spend()
+				}
+
+				return batchErr
+			})
+			t.Cleanup(func() { f.store.SetBatchOperateFn(nil) })
+
+			_, children, err := f.store.SetConflicting(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()}, true)
+			f.store.SetBatchOperateFn(nil)
+			require.NoError(t, err)
+			require.True(t, spent.Load(), "the mark writes the loser's record in a batch")
+
+			if spendErr == nil {
+				f.copies.Add(child)
+				require.Contains(t, children, *child.TxIDChainHash(), "a spend that landed is returned as a child")
+			} else {
+				require.Nil(t, f.spenderOf(loser, 0), "a refused spend leaves the output free")
+			}
+
+			f.agree("the mark")
+		})
+	}
+
+	t.Run("a child that is not a loser keeps both", func(t *testing.T) {
+		f.use(t)
+
+		loser := loserSpending(t, f.minedParent(1), 1)
+		position := f.spend(loser)
+		child := laneChild(t, loser, 0)
+		childPosition := f.spend(child)
+		f.setConflicting(true, loser)
+		f.agree("marking the loser alone")
+
+		_, control, _ := f.dueLoser(1)
+
+		for pass := 1; pass <= 2; pass++ {
+			f.prune()
+
+			f.requireKept(loser, position, "the loser whose output is held")
+			bins := f.record(child, 0)
+			require.NotNil(t, bins, "pass %d keeps the child", pass)
+			require.Equal(t, int(lane.ToSigned(childPosition)), bins[fields.LanePosition.String()])
+			require.Equal(t, child.TxIDChainHash(), f.spenderOf(loser, 0))
+		}
+
+		f.requireRemoved(control, "control: a loser with no child")
+	})
 }

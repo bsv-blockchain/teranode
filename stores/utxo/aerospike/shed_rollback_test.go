@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests/lanecopies"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -1321,4 +1322,70 @@ func TestMarkBlockSeenSendsInBatches(t *testing.T) {
 			require.Equal(t, []bool{true, true, true, false, false}, missing)
 		})
 	}
+}
+
+// MarkBlockSeen raises a loser's delete height, so a pass after it keeps the loser. A claim that
+// came first hides the loser, and the transaction then stores again as new.
+func TestMarkBlockSeenHoldsALoserFromThePrunerAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+
+	t.Run("a hold before the claim", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, position := f.dueLoser(1)
+		_, control, _ := f.dueLoser(1)
+
+		f.atPruneHeight(t)
+
+		missing, err := f.store.MarkBlockSeen(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()})
+		require.NoError(t, err)
+		require.Equal(t, []bool{false}, missing)
+		f.agree("MarkBlockSeen")
+
+		deleteAt, _ := f.record(loser, 0)[fields.DeleteAtHeight.String()].(int)
+		require.GreaterOrEqual(t, deleteAt, loserPruneHeight+int(f.s.GetUtxoStoreBlockHeightRetention()),
+			"MarkBlockSeen raises a loser's delete height a retention ahead")
+
+		f.prune()
+
+		f.requireKept(loser, position, "the held loser")
+		f.requireRemoved(control, "control: a loser with no hold")
+	})
+
+	t.Run("a claim before the hold", func(t *testing.T) {
+		f.use(t)
+
+		_, loser, position := f.dueLoser(1)
+
+		crash := &lanecopies.Crash{Step: "claim", Nth: 1}
+		disarm := crash.Arm(t, f.store)
+
+		// The pass may report the removal it could not finish.
+		_, _ = f.svc.Prune(f.ctx, loserPruneHeight, "lanes-loser")
+		disarm()
+
+		require.True(t, crash.Fired(), "the pass claims the loser in a write of step claim")
+		f.agree("the claim")
+
+		missing, err := f.store.MarkBlockSeen(f.ctx, []chainhash.Hash{*loser.TxIDChainHash()})
+		require.NoError(t, err)
+		require.Equal(t, []bool{true}, missing, "a claimed loser is reported missing")
+
+		// The crashed claimant's hold lapses.
+		key, keyErr := as.NewKey(f.store.GetNamespace(), f.store.GetName(), loser.TxIDChainHash().CloneBytes())
+		require.NoError(t, keyErr)
+
+		if f.record(loser, 0)[fields.HoldUntil.String()] != nil {
+			require.NoError(t, f.client.PutBins(nil, key, as.NewBin(fields.HoldUntil.String(), 1)))
+		}
+
+		newPosition := f.position()
+		_, _, err = f.store.SpendAndCreate(f.ctx, loser, loserPruneHeight, utxo.WithCreateOnly(), utxo.WithConflicting(true),
+			utxo.WithIgnoreLocked(true), utxo.WithLanePosition(newPosition))
+		require.NoError(t, err)
+
+		f.agree("storing the loser again")
+		require.NotEqual(t, position, newPosition)
+		f.requireKept(loser, newPosition, "the loser stored again")
+	})
 }

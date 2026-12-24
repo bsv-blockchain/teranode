@@ -89,7 +89,7 @@ const responseIdempotentLanePos = "idempotentLanePos"
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v80" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v79" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -459,7 +459,7 @@ type LuaMapResponse struct {
 	// DAHVersion is the master's deleteAtHeight version after the update, present with a DAHSET or DAHUNSET signal and with a paginated master's page state.
 	DAHVersion    int64 `json:"dahVer,omitempty"`
 	HasDAHVersion bool  `json:"-"`
-	// Conflicting is true when a DAHSET signal comes from a conflicting master, which below utxostore_laneMigration lanes is prunable whatever its spent state.
+	// Conflicting is true when a DAHSET signal comes from a conflicting master, which is prunable whatever its spent state.
 	Conflicting bool `json:"conflicting,omitempty"`
 	// OldDeleteAtHeight and OldUnminedSince are the values the native longest-chain mark (sub-op 14)
 	// replaced on an external master whose signal fired, for the master restore after a failed page write.

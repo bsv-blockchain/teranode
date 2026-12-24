@@ -237,7 +237,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
 		return errors.NewStorageError("could not update parent conflicting children", err)
 	}
 

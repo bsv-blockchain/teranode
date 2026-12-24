@@ -21,8 +21,7 @@ import (
 // clears a parent's references, and deletes only what gate lets through:
 //
 //   - Both rules delete it: deleted.
-//   - A conflict loser at rows: today's rule alone decides, so it is deleted. At lanes it never gets
-//     here: dropUnminedRecords takes it out of the chunk and clears its delete height, so it is kept.
+//   - A conflict loser: today's rule alone decides, so it is deleted.
 //   - The lane rule keeps it (an unmined, fork-only or shallow parent or spender), or cannot judge it
 //     for a reason that does not pass (no_position, coinbase): kept, and its delete height moved to
 //     the pass's height plus the lane depth (pushBack).

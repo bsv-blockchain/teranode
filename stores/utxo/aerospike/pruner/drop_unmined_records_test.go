@@ -99,8 +99,8 @@ func TestDropUnminedRecords(t *testing.T) {
 	}
 }
 
-// At lanes a conflict loser is held back and handed over for clearing, judged by its master alone,
-// and counted as no unmined record.
+// At lanes a conflict loser is held back no more than any other record: nothing is cleared, and a
+// page follows its master whatever either one's flag says.
 func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
 	svc, record := newDropTestService(t)
 	svc.unminedSinceStale = true
@@ -110,7 +110,6 @@ func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
 
 	const (
 		deletable = "deletable"
-		kept      = "kept loser"
 		follows   = "follows its master"
 		unread    = "held, master unread"
 	)
@@ -120,14 +119,12 @@ func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
 		rec   *aerospike.Result
 		reads []masterRead
 		want  string
-		// pages is how many page keys the clear names.
-		pages int
 	}{
-		{name: "loser master with a page", rec: record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 1, svc.fieldConflicting: true}), want: kept, pages: 1},
+		{name: "loser master with a page", rec: record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 1, svc.fieldConflicting: true}), want: deletable},
 		{name: "master that lost nothing", rec: record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 0, svc.fieldUnminedSince: 7}), want: deletable},
-		{name: "legacy loser master", rec: record(0, aerospike.BinMap{svc.fieldConflicting: true}), want: kept},
+		{name: "legacy loser master", rec: record(0, aerospike.BinMap{svc.fieldConflicting: true}), want: deletable},
 		{name: "legacy master that lost nothing", rec: record(0, aerospike.BinMap{}), want: deletable},
-		{name: "page of a loser", rec: record(1, aerospike.BinMap{}), reads: read(loser), want: kept, pages: 1},
+		{name: "page of a loser", rec: record(1, aerospike.BinMap{}), reads: read(loser), want: follows},
 		{name: "page with a stale flag under a master that won", rec: record(1, aerospike.BinMap{svc.fieldConflicting: true}),
 			reads: read(aerospike.BinMap{svc.fieldUnminedSince: 7}), want: follows},
 		{name: "orphan page with a stale flag", rec: record(1, aerospike.BinMap{svc.fieldConflicting: true}),
@@ -156,13 +153,7 @@ func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
 				require.Empty(t, chunk)
 			}
 
-			if c.want != kept {
-				require.Empty(t, clears)
-				return
-			}
-
-			require.Len(t, clears, 1)
-			require.Len(t, clears[0].pageKeys, c.pages)
+			require.Empty(t, clears)
 		})
 	}
 }

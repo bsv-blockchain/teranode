@@ -1381,8 +1381,7 @@ end
 --     fully spent master takes its delete height with no mined test, and the pruner's lane rule
 --     keeps it while it or a spender is unmined, off the main chain or shallow. teranode sends it
 --     only at lanes, so at off and shadow, and from a teranode that predates it, the rule is
---     exactly as before. At lanes a conflicting record also takes no delete height, and loses one it
---     has: a later block may mine it, and its children already carry its lane position.
+--     exactly as before.
 -- Returns:
 --   string - A signal indicating the action taken
 --   number - The number of extra records, when the signal concerns a paginated master
@@ -1457,18 +1456,6 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesD
 
     -- Handle conflicting transactions first
     if rec[BIN_CONFLICTING] then
-        -- At lanes a transaction that lost a double spend is never pruned.
-        if lanesDAH == true then
-            if existingDeleteAtHeight then
-                assignDeleteAtHeight(rec, nil)
-                if rec[BIN_EXTERNAL] then
-                    return SIGNAL_DELETE_AT_HEIGHT_UNSET, totalExtraRecs
-                end
-            end
-
-            return "", nil
-        end
-
         if not existingDeleteAtHeight then
             -- Set the deleteAtHeight for the record
             assignDeleteAtHeight(rec, newDeleteHeight)

@@ -293,9 +293,6 @@ func (s *Store) laneShadow() bool {
 // it as a trailing true only then, so at off and shadow they send exactly what they did, and a
 // server that predates the argument keeps the mined test. The start-up probe logs that as an error
 // for each node it probes and does not refuse to open for it (requireLaneSlotsOnEveryNode).
-//
-// At lanes a transaction that lost a double spend takes no delete height and loses one it has, so
-// it is kept. A server that predates that still stamps one, which the pruner then clears.
 func (s *Store) lanesDAH() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 }
