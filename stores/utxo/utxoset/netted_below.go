@@ -265,9 +265,9 @@ type netBelowTx struct {
 	txid  chainhash.Hash
 	ident bool
 	// burn says why the transaction's lane position burned once its chunk failed: outcome_unknown,
-	// set before the chunk sends its COMMIT, since a failure from then on may have landed, or
-	// rolled_back for one that failed before. A byte in ident's padding,
-	// so the struct does not grow. Each chunk writes only its own transactions', and they are read
+	// set before the chunk sends its COMMIT, since a failure from then on may have landed; refused
+	// when a closed or dropped tx_below partition rejected the chunk; rolled_back for any other
+	// failure before the COMMIT. A byte in ident's padding, so the struct does not grow. Each chunk writes only its own transactions', and they are read
 	// after every chunk ends.
 	burn listBurn
 	// netted[vin] is true when input vin spends an output of an earlier transaction of the
