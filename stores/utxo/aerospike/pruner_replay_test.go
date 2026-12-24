@@ -1312,9 +1312,11 @@ func TestPrunerKeepsALoserWhoseListIsFullAtLanes(t *testing.T) {
 	f.setConflicting(true, parent, unmarked, packed)
 	f.agree("marking the full parents")
 	_, control, _ := f.dueLoser(1)
+	hasChild := loserOutcomes(t, "has_child")
 
 	f.prune()
 
+	require.Greater(t, loserOutcomes(t, "has_child"), hasChild, "a marked parent is kept before any claim")
 	f.requireRemoved(control, "control: a loser with no mark")
 	f.requireKept(parent, position, "the parent whose list was full")
 	require.NotNil(t, f.record(second, 0), "the child it could not name keeps its record")
