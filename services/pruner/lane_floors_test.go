@@ -781,7 +781,7 @@ func TestLaneFloorWriterLeavesARefusedLaneWithoutAnEraFloor(t *testing.T) {
 	}
 
 	s := newFloorServer(client, settings.LaneMigrationShadow)
-	s.writeLaneFloors(ctx, c.sig(260))
+	s.writeLaneFloors(ctx, c.sig(255))
 	require.Equal(t, 1, eraInserts)
 	require.Equal(t, lane.MaxLane, c.eraLanes(t, genesisEra))
 
@@ -789,8 +789,11 @@ func TestLaneFloorWriterLeavesARefusedLaneWithoutAnEraFloor(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got)
 
-	s.writeLaneFloors(ctx, c.sig(260))
+	s.writeLaneFloors(ctx, c.sig(255))
 	require.Equal(t, 1, eraInserts)
+
+	s.writeLaneFloors(ctx, c.sig(260))
+	require.Equal(t, 1, eraInserts, "a later block does not compute the era floors again")
 }
 
 // A run that jumps over an era height stores every lane's floor at exactly it and keeps it past the

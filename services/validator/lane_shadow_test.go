@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -124,7 +125,7 @@ func startLaneReader(t *testing.T, lane9 ...uint64) uint32 {
 
 // At shadow each distinct parent of the parent read is answered from the lane index beside the
 // store's answer and counted, under validator for a store answer and subtree_prefetch for a
-// prefetched parent; at off nothing is counted.
+// prefetched parent; at off and at lanes nothing is counted.
 func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 	ctx := context.Background()
 	base := parentOutputsStore(t)
@@ -203,6 +204,42 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 		after, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 		require.Equal(t, before, after)
 	})
+
+	t.Run("lanes", func(t *testing.T) {
+		lanetest.Install(t, lanetest.Options{})
+
+		// fresh has no block in its record, as a record mined after the switch: only its position
+		// says it is mined.
+		fresh := storedParent(t, base, 5, 0, s0, s0)
+		positions[*mined.TxIDChainHash()] = lanetest.RowPos
+		positions[*unmined.TxIDChainHash()] = lanetest.UnminedPos
+		positions[*fresh.TxIDChainHash()] = lanetest.RowPos
+
+		lanesTx := parentOutputsChild(t, []chainhash.Hash{*unmined.TxIDChainHash(), *mined.TxIDChainHash(), *fresh.TxIDChainHash(), *fresh.TxIDChainHash()}, []uint32{0, 0, 0, 1})
+		prefetched := prefetchedOutputs(lanesTx, map[chainhash.Hash]*meta.Data{
+			*mined.TxIDChainHash(): {Tx: mined, BlockHeights: []uint32{120}, LanePosition: lanetest.RowPos},
+			*fresh.TxIDChainHash(): {Tx: fresh, LanePosition: lanetest.RowPos},
+		})
+
+		answers := func() float64 {
+			validatorAll, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
+			prefetchAll, _ := laneReaderAnswers(t, lanereader.ReaderSubtreePrefetch, lanereader.KindAgree)
+
+			return validatorAll + prefetchAll
+		}
+
+		before := answers()
+
+		// The heights are the lane index's: the lower of the record's and the row's block, the row's
+		// block for a record with none, and unconfirmed for a position no block took.
+		for _, options := range []*Options{{}, {PrefetchedOutputs: prefetched}} {
+			heights, _, _, _, _, err := laneValidatorAt(t, store, settings.LaneMigrationLanes).getTransactionInputBlockHeightsAndExtendTx(ctx, lanesTx, lanesTx.TxID(), options)
+			require.NoError(t, err)
+			require.Equal(t, []uint32{unconfirmedParentHeight, 120, lanetest.RowHeight, lanetest.RowHeight}, heights)
+		}
+
+		require.Equal(t, before, answers(), "nothing compares a lane answer with the old one at lanes")
+	})
 }
 
 // A coinbase parent outside the coinbase lane counts coinbase under validator and subtree_prefetch:
@@ -273,6 +310,33 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 		require.Equal(t, [4]float64{before[0] + 4, before[1] + 1, before[2] + 1, before[3] + 2}, counts(),
 			"%s: [all, coinbase, today_only, agree]", tc.reader)
 	}
+
+	t.Run("lanes", func(t *testing.T) {
+		lanetest.Install(t, lanetest.Options{})
+
+		answers[*laneCoinbase.TxIDChainHash()] = utxostore.ParentOutput{LanePosition: lane.CoinbasePosition(lanetest.RowHeight), IsCoinbase: true}
+
+		prefetched := map[chainhash.Hash]*meta.Data{}
+		for _, p := range []*bt.Tx{coinbase, ordinary, held, laneCoinbase} {
+			a := answers[*p.TxIDChainHash()]
+			prefetched[*p.TxIDChainHash()] = &meta.Data{Tx: p, BlockIDs: []uint32{blockID}, BlockHeights: []uint32{1}, LanePosition: a.LanePosition, IsCoinbase: a.IsCoinbase}
+		}
+
+		for _, reader := range []string{lanereader.ReaderValidator, lanereader.ReaderSubtreePrefetch} {
+			before, _ := laneReaderAnswers(t, reader, lanereader.KindCoinbase)
+			beforeAll, _ := laneReaderAnswers(t, reader, lanereader.KindAgree)
+
+			for _, options := range []*Options{{}, {PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}} {
+				_, _, _, _, _, err := laneValidatorAt(t, store, settings.LaneMigrationLanes).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), options)
+				require.NoError(t, err)
+			}
+
+			after, _ := laneReaderAnswers(t, reader, lanereader.KindCoinbase)
+			afterAll, _ := laneReaderAnswers(t, reader, lanereader.KindAgree)
+			require.Equal(t, before, after, "%s: no coinbase is counted at lanes", reader)
+			require.Equal(t, beforeAll, afterAll, "%s: nothing is counted at lanes", reader)
+		}
+	})
 }
 
 // The shadow answers each distinct parent once, past the linear stretch too.
