@@ -54,8 +54,11 @@ type LaneWindowRecord struct {
 	// run counts such a coinbase apart, and judges one a row does take like any other record.
 	Coinbase bool
 	// Missing is a row of the window whose transaction has no record the reload would read:
-	// utxoset's tx_body row with no tx_ident row, which the deep stamp deletes once a block is
-	// settled, or whose transaction was first seen in a block.
+	// utxoset's tx_body or tx_body_carry row with no tx_ident row. The deep stamp, or at
+	// utxostore_laneMigration lanes the pruner's lane rule, deleted that row once the transaction
+	// was settled, a Delete removed a transaction whose body was carried, or a create at or below
+	// the highest checkpoint wrote none. A Delete that commits between the window's read of the bodies
+	// and its read of the identity rows also leaves Missing set, though the body it read may be gone.
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
