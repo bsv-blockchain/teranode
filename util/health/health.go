@@ -2,9 +2,12 @@ package health
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/bsv-blockchain/teranode/util/jsontext"
 )
 
 // Check represents a health check with a name and a function that performs the check,
@@ -28,10 +31,15 @@ func CheckAll(ctx context.Context, checkLiveness bool, checks []Check) (int, str
 
 		var msg string
 
-		if len(message) > 0 && message[0] == '{' && message[len(message)-1] == '}' {
-			msg = fmt.Sprintf(`{"resource": "%s", "status": "%d", "error": "%v", "dependencies": [%s]}`, check.Name, status, err, message)
+		resource := jsontext.Quote(check.Name)
+		errText := jsontext.Quote(fmt.Sprintf("%v", err))
+
+		// A message is nested only when it is one or more comma-separated JSON objects, such as
+		// another CheckAll report.
+		if len(message) > 0 && message[0] == '{' && message[len(message)-1] == '}' && json.Valid([]byte("["+message+"]")) {
+			msg = fmt.Sprintf(`{"resource": %s, "status": "%d", "error": %s, "dependencies": [%s]}`, resource, status, errText, message)
 		} else {
-			msg = fmt.Sprintf(`{"resource": "%s", "status": "%d", "error": "%v", "message": "%s"}`, check.Name, status, err, message)
+			msg = fmt.Sprintf(`{"resource": %s, "status": "%d", "error": %s, "message": %s}`, resource, status, errText, jsontext.Quote(message))
 		}
 
 		messages = append(messages, msg)

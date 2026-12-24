@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/servicemanager"
+	"github.com/stretchr/testify/require"
 )
 
 // Test helpers
@@ -531,4 +534,110 @@ func TestCheckAllRealWorldScenario(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Quotes, backslashes and newlines in a name, message or error must not break the report.
+func TestCheckAllEscapesStrings(t *testing.T) {
+	const hostile = "say \"hi\" to C:\\temp\nnext line <tag>"
+
+	tests := []struct {
+		name    string
+		check   string
+		message string
+		err     error
+	}{
+		{name: "message", check: "db", message: hostile},
+		{name: "error", check: "db", message: "down", err: errors.NewProcessingError(hostile)},
+		{name: "resource name", check: hostile, message: "connected"},
+		{name: "braces around invalid JSON", check: "db", message: `{not "json}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, response, err := CheckAll(context.Background(), false, []Check{{
+				Name: tc.check,
+				Check: func(context.Context, bool) (int, string, error) {
+					return http.StatusOK, tc.message, tc.err
+				},
+			}})
+			require.NoError(t, err)
+
+			var report struct {
+				Dependencies []map[string]interface{} `json:"dependencies"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(response), &report), response)
+			require.Len(t, report.Dependencies, 1)
+
+			dep := report.Dependencies[0]
+			require.Equal(t, tc.check, dep["resource"])
+			require.Equal(t, tc.message, dep["message"])
+			require.Equal(t, fmt.Sprintf("%v", tc.err), dep["error"])
+		})
+	}
+}
+
+// Monitoring and tests match the raw text, so ordinary input keeps its exact layout.
+func TestCheckAllHealthyLayout(t *testing.T) {
+	connected := func(context.Context, bool) (int, string, error) {
+		return http.StatusOK, "connected", nil
+	}
+
+	_, response, err := CheckAll(context.Background(), false, []Check{{Name: "database", Check: connected}, {Name: "kafka", Check: connected}})
+	require.NoError(t, err)
+	require.Equal(t, `{"status":"200", "dependencies":[{"resource": "database", "status": "200", "error": "<nil>", "message": "connected"},
+{"resource": "kafka", "status": "200", "error": "<nil>", "message": "connected"}]}`, response)
+}
+
+// A readiness report passed on by the service manager stays valid JSON, with each check nested.
+func TestCheckAllThroughServiceManagerHealthHandler(t *testing.T) {
+	ctx := context.Background()
+	sm := servicemanager.NewServiceManager(ctx, ulogger.TestLogger{})
+
+	checkErr := errors.NewProcessingError(`connect to "kafka" refused`)
+	require.NoError(t, sm.AddService("readiness", &readinessService{checks: []Check{{
+		Name: "kafka",
+		Check: func(context.Context, bool) (int, string, error) {
+			return http.StatusServiceUnavailable, "down", checkErr
+		},
+	}}}))
+
+	status, response, err := sm.HealthHandler(ctx, false)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+
+	var report struct {
+		Services []struct {
+			Dependencies []struct {
+				Dependencies []map[string]interface{} `json:"dependencies"`
+				Message      interface{}              `json:"message"`
+			} `json:"dependencies"`
+		} `json:"services"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(response), &report), response)
+	require.Len(t, report.Services, 1)
+	require.Len(t, report.Services[0].Dependencies, 1)
+
+	readiness := report.Services[0].Dependencies[0]
+	require.Nil(t, readiness.Message, "the report was embedded as a string: %s", response)
+	require.Len(t, readiness.Dependencies, 1)
+	require.Equal(t, "kafka", readiness.Dependencies[0]["resource"])
+	require.Equal(t, checkErr.Error(), readiness.Dependencies[0]["error"])
+}
+
+// readinessService is a service whose Health is CheckAll over checks, as the node's services do.
+type readinessService struct {
+	checks []Check
+}
+
+func (s *readinessService) Init(context.Context) error { return nil }
+
+func (s *readinessService) Start(_ context.Context, ready chan<- struct{}) error {
+	close(ready)
+	return nil
+}
+
+func (s *readinessService) Stop(context.Context) error { return nil }
+
+func (s *readinessService) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
+	return CheckAll(ctx, checkLiveness, s.checks)
 }

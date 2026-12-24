@@ -1044,8 +1044,9 @@ func WrapPublic(err error) *TError {
 	return Wrap(PublicError(err))
 }
 
-// UnwrapGRPC unwraps a gRPC error and returns the underlying Error type.
-func UnwrapGRPC(err error) *Error {
+// UnwrapGRPC converts a gRPC error into a Teranode error. It returns an error whose concrete type
+// is *Error; nil only for nil.
+func UnwrapGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -1061,13 +1062,6 @@ func UnwrapGRPC(err error) *Error {
 		}
 	}
 
-	if len(st.Details()) == 0 {
-		return &Error{
-			code:    ERR_ERROR,
-			message: err.Error(),
-		}
-	}
-
 	links := make([]*TError, 0, len(st.Details()))
 
 	for _, detail := range st.Details() {
@@ -1079,8 +1073,16 @@ func UnwrapGRPC(err error) *Error {
 		}
 
 		customDetails := &TError{}
-		if err = anypb.UnmarshalTo(detailAny, customDetails, proto.UnmarshalOptions{}); err == nil {
+		if unmarshalErr := anypb.UnmarshalTo(detailAny, customDetails, proto.UnmarshalOptions{}); unmarshalErr == nil {
 			links = append(links, customDetails)
+		}
+	}
+
+	// No details, or none that holds a TError: the call still failed, so this must not be nil.
+	if len(links) == 0 {
+		return &Error{
+			code:    ERR_ERROR,
+			message: err.Error(),
 		}
 	}
 
@@ -1095,8 +1097,8 @@ func UnwrapGRPC(err error) *Error {
 // unconverted leaves every consumer that reads a Teranode error with As seeing a
 // foreign one, so this is the same conversion UnwrapGRPC applies to a status.
 //
-// Returns nil for a nil or empty *TError.
-func UnwrapTError(t *TError) *Error {
+// It returns an error whose concrete type is *Error; nil only for a nil or empty *TError.
+func UnwrapTError(t *TError) error {
 	if t.IsNil() {
 		return nil
 	}
@@ -1207,7 +1209,9 @@ func ErrorCodeToGRPCCode(code ERR) codes.Code {
 	}
 }
 
-// Join combines multiple errors into a single error.
+// Join combines multiple errors into a single error. Nil arguments, a nil *Error included, are
+// ignored in any position. When the first non-nil error is an *Error the others are attached to it
+// and it is returned.
 func Join(errs ...error) error {
 	var (
 		messages    []string
@@ -1215,6 +1219,19 @@ func Join(errs ...error) error {
 		tErr2       *Error
 		previousErr *Error
 	)
+
+	// Filter into a new slice, so the caller's is left as it was.
+	nonNil := make([]error, 0, len(errs))
+
+	for _, err := range errs {
+		if typed, ok := err.(*Error); err == nil || (ok && typed == nil) {
+			continue
+		}
+
+		nonNil = append(nonNil, err)
+	}
+
+	errs = nonNil
 
 	// If the first error is a custom Error type, chain the rest as wrapped errors.
 	if len(errs) > 0 && errors.As(errs[0], &tErr) {

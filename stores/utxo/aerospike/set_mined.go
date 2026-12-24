@@ -262,7 +262,6 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 	// stays free of follow-up I/O. Runs even when err != nil so a tx mined
 	// successfully is fully unlocked despite a sibling failure in the same batch.
 	if clearErr := s.applyLockClearWork(ctx, work); clearErr != nil {
-		// errors.Join(nil, clearErr) would flatten clearErr into a plain error and drop its code.
 		if err == nil {
 			err = clearErr
 		} else {
@@ -520,7 +519,6 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	var postErr error
 
 	if len(extraRecords) > 0 {
-		// Assigned, not joined: errors.Join(nil, err) would drop the error's storage code.
 		postErr = s.IncrementSpentRecordsMulti(ctx, extraRecords, 1, minedBlockInfo.BlockHeight)
 	}
 
@@ -765,8 +763,6 @@ type lockClearWork struct {
 // applyLockClearWork performs the lock-clearing follow-up I/O collected by a
 // setMined result processor. Safe to call with empty work (no-op).
 func (s *Store) applyLockClearWork(ctx context.Context, work lockClearWork) error {
-	// Assign the first non-nil error directly rather than errors.Join(nil, err),
-	// which would wrap it in a stdlib joinError and drop the rich *errors.Error type.
 	var err error
 
 	items := work.items

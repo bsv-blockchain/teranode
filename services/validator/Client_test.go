@@ -705,3 +705,20 @@ func TestValidateWithOptions_ReturnsTheLanePositionOverGRPC(t *testing.T) {
 		require.Zero(t, batch[0].result.lanePosition)
 	})
 }
+
+// A not-ready answer with no RPC error is reported by its status and details, with a nil error.
+func TestClient_Health_NotOk(t *testing.T) {
+	client := &Client{
+		client: &MockValidatorAPIClient{
+			healthGRPCFunc: func(context.Context, *validator_api.EmptyMessage) (*validator_api.HealthResponse, error) {
+				return &validator_api.HealthResponse{Ok: false, Details: "not ready"}, nil
+			},
+		},
+		logger: ulogger.TestLogger{},
+	}
+
+	code, details, err := client.Health(context.Background(), false)
+	require.Equal(t, http.StatusFailedDependency, code)
+	require.Equal(t, "not ready", details)
+	require.NoError(t, err)
+}

@@ -2439,8 +2439,7 @@ type readinessReport struct {
 	deps   map[string]string
 }
 
-// readinessDependency matches one dependency in CheckAll's report. Its error text is not
-// escaped, so the report is not always valid JSON.
+// readinessDependency matches one dependency in CheckAll's report.
 var readinessDependency = regexp.MustCompile(`\{"resource": "([^"]+)", "status": "(\d+)"`)
 
 func readiness(t *testing.T, server *Server) readinessReport {

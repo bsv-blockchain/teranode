@@ -66,7 +66,9 @@ func TestSendFSMEvent_InTransitionReturnsStateError(t *testing.T) {
 	require.ErrorIs(t, b.finiteStateMachine.Event(ctx, "RUN"), context.Canceled)
 	_, err := b.SendFSMEvent(context.Background(), &blockchain_api.SendFSMEventRequest{Event: blockchain_api.FSMEventType_RUN})
 	require.Error(t, err)
-	require.Equal(t, errors.ERR_STATE_ERROR, errors.UnwrapGRPC(err).Code())
+	var stateErr *errors.Error
+	require.True(t, errors.As(errors.UnwrapGRPC(err), &stateErr))
+	require.Equal(t, errors.ERR_STATE_ERROR, stateErr.Code())
 	require.ErrorContains(t, err, "pending transition has not retired; restart required")
 }
 

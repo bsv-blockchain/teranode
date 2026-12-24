@@ -158,7 +158,7 @@ func TestClient_Health_Readiness_ServiceUnhealthy(t *testing.T) {
 
 	assert.Equal(t, http.StatusFailedDependency, code)
 	assert.Equal(t, "Service degraded", message)
-	assert.Error(t, err)
+	require.NoError(t, err) // no RPC error: the status and details carry the answer
 	mockAPIClient.AssertExpectations(t)
 }
 
@@ -346,9 +346,9 @@ func TestClient_Health_Readiness_NilResponse(t *testing.T) {
 
 	code, _, err := client.Health(ctx, false)
 
-	// When response is nil, GetOk() will panic or return false, so we expect error handling
+	// GetOk() on a nil response is false, so the status reports the failure; there is no RPC error to return
 	assert.Equal(t, http.StatusFailedDependency, code)
-	assert.Error(t, err) // Should handle nil response gracefully
+	require.NoError(t, err)
 	mockAPIClient.AssertExpectations(t)
 }
 

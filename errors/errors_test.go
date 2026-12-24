@@ -22,8 +22,68 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/protoadapt"
 	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+// asConcreteError requires an unwrapped error to be a non-nil *Error, for assertions on its fields.
+func asConcreteError(t *testing.T, err error) *Error {
+	t.Helper()
+
+	tErr, ok := err.(*Error)
+	require.True(t, ok, "not an *Error: %T", err)
+	require.NotNil(t, tErr, "nil *Error")
+
+	return tErr
+}
+
+// A nil or empty input must come back as a nil error, not a nil *Error inside a non-nil interface.
+func TestUnwrapNilInputReturnsNilError(t *testing.T) {
+	tests := []struct {
+		name   string
+		unwrap func() error
+	}{
+		{"UnwrapGRPC nil", func() error { return UnwrapGRPC(nil) }},
+		{"UnwrapTError nil", func() error { return UnwrapTError(nil) }},
+		{"UnwrapTError empty", func() error { return UnwrapTError(&TError{}) }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.unwrap())
+		})
+	}
+}
+
+// A status whose details hold no TError is still a failed call, so it must not unwrap to nil.
+func TestUnwrapGRPC_ForeignDetailsStayAnError(t *testing.T) {
+	foreign := wrapperspb.String("not a TError")
+
+	packed, err := anypb.New(foreign)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		detail protoadapt.MessageV1
+	}{
+		{"a detail that is not an Any", foreign},
+		{"an Any holding another type", packed},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := status.New(codes.Internal, "backend failed").WithDetails(tc.detail)
+			require.NoError(t, err)
+
+			original := st.Err()
+			got := asConcreteError(t, UnwrapGRPC(original))
+
+			require.Equal(t, ERR_ERROR, got.Code())
+			require.Equal(t, original.Error(), got.Message())
+		})
+	}
+}
 
 // TestNewCustomError tests the creation of custom errors.
 func TestNewCustomError(t *testing.T) {
@@ -76,7 +136,7 @@ func TestWrapUnwrapGRPC(t *testing.T) {
 	err := NewNotFoundError("not found")
 	wrappedErr := WrapGRPC(err)
 	// Unwrap
-	unwrappedErr := UnwrapGRPC(wrappedErr)
+	unwrappedErr := asConcreteError(t, UnwrapGRPC(wrappedErr))
 
 	// Check error properties
 	require.True(t, unwrappedErr.Is(err))
@@ -260,7 +320,7 @@ func TestUnwrapGRPC_DifferentErrors(t *testing.T) {
 	// Run test cases
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			unwrappedErr := UnwrapGRPC(tc.grpcError)
+			unwrappedErr := asConcreteError(t, UnwrapGRPC(tc.grpcError))
 
 			if unwrappedErr.Code() != tc.expectedCode {
 				t.Errorf("expected code %v; got %v", tc.expectedCode, unwrappedErr.Code())
@@ -293,7 +353,7 @@ func TestUnwrapChain(t *testing.T) {
 func TestGRPCErrorsRoundTrip(t *testing.T) {
 	originalErr := New(ERR_BLOCK_NOT_FOUND, "not found")
 	wrappedGRPCError := WrapGRPC(originalErr)
-	unwrappedError := UnwrapGRPC(wrappedGRPCError)
+	unwrappedError := asConcreteError(t, UnwrapGRPC(wrappedGRPCError))
 
 	require.True(t, unwrappedError.Is(originalErr))
 }
@@ -373,7 +433,7 @@ func Test_UtxoSpentError(t *testing.T) {
 		require.NotNil(t, grpcErr)
 
 		// unwrap the gRPC error
-		unwrappedErr := UnwrapGRPC(grpcErr)
+		unwrappedErr := asConcreteError(t, UnwrapGRPC(grpcErr))
 		require.NotNil(t, unwrappedErr)
 
 		// check unwrapped error is the same as the original error
@@ -421,7 +481,7 @@ func Test_UtxoSpentError(t *testing.T) {
 		wrappedErr := WrapGRPC(invalidBlockError)
 		require.NotNil(t, wrappedErr)
 
-		unwrappedErr := UnwrapGRPC(wrappedErr)
+		unwrappedErr := asConcreteError(t, UnwrapGRPC(wrappedErr))
 		require.NotNil(t, unwrappedErr)
 
 		require.True(t, unwrappedErr.Is(invalidBlockError))
@@ -465,7 +525,7 @@ func TestVariousChainedErrorsWithWrapUnwrapGRPC(t *testing.T) {
 	require.True(t, baseBlockInvalidErr.Is(baseBlockInvalidErrWithNew))
 
 	wrappedOnce := WrapGRPC(baseServiceErr)
-	unwrapped := UnwrapGRPC(wrappedOnce)
+	unwrapped := asConcreteError(t, UnwrapGRPC(wrappedOnce))
 
 	require.True(t, baseServiceErr.Is(unwrapped))
 	require.True(t, unwrapped.Is(baseServiceErr))
@@ -489,7 +549,7 @@ func TestVariousChainedErrorsWithWrapUnwrapGRPC(t *testing.T) {
 
 	// Test that we don't lose any data when wrapping and unwrapping GRPC
 	wrapped := WrapGRPC(level4ContextError)
-	unwrapped = UnwrapGRPC(wrapped)
+	unwrapped = asConcreteError(t, UnwrapGRPC(wrapped))
 
 	// checks with the Is function
 	require.True(t, unwrapped.Is(fmtError))
@@ -663,7 +723,7 @@ func Test_VariousChainedErrorsConvertedToStandardErrorWithWrapUnwrapGRPC(t *test
 
 	wrapped := WrapGRPC(topError)
 	// fmt.Println("\nWrapped error:\n", wrapped)
-	unwrapped := UnwrapGRPC(wrapped)
+	unwrapped := asConcreteError(t, UnwrapGRPC(wrapped))
 	// fmt.Println("\nUnwrapped error:\n", unwrapped)
 
 	// checks with the Is function
@@ -695,7 +755,7 @@ func TestUnwrapGRPCWithStandardError(t *testing.T) {
 	grpcErr := status.Error(codes.InvalidArgument, "Invalid argument provided")
 
 	// Unwrap the gRPC error using the UnwrapGRPC function
-	unwrapped := UnwrapGRPC(grpcErr)
+	unwrapped := asConcreteError(t, UnwrapGRPC(grpcErr))
 
 	// Ensure that the unwrapped error is not nil
 	require.NotNil(t, unwrapped)
@@ -708,7 +768,7 @@ func TestUnwrapGRPCWithStandardError(t *testing.T) {
 	grpcErrNotFound := status.Error(codes.NotFound, "Resource not found")
 
 	// Unwrap the gRPC error using the UnwrapGRPC function
-	unwrappedNotFound := UnwrapGRPC(grpcErrNotFound)
+	unwrappedNotFound := asConcreteError(t, UnwrapGRPC(grpcErrNotFound))
 
 	// Ensure that the unwrapped error is not nil
 	require.NotNil(t, unwrappedNotFound)
@@ -729,7 +789,7 @@ func TestUnwrapGRPCWithAnotherStandardError(t *testing.T) {
 	// fmt.Println("WrapGRPC returned: ", wrappedErr)
 
 	// Unwrap the gRPC error using the UnwrapGRPC function
-	unwrapped := UnwrapGRPC(wrappedErr)
+	unwrapped := asConcreteError(t, UnwrapGRPC(wrappedErr))
 
 	// Ensure that the unwrapped error is not nil
 	require.NotNil(t, unwrapped)
@@ -744,7 +804,7 @@ func TestUnwrapGRPCWithAnotherStandardError(t *testing.T) {
 	wrappedErrResourceExhausted := WrapGRPC(grpcErr)
 
 	// Unwrap the gRPC error using the UnwrapGRPC function
-	unwrappedResourceExhausted := UnwrapGRPC(wrappedErrResourceExhausted)
+	unwrappedResourceExhausted := asConcreteError(t, UnwrapGRPC(wrappedErrResourceExhausted))
 
 	// Ensure that the unwrapped error is not nil
 	require.NotNil(t, unwrappedResourceExhausted)
@@ -1618,7 +1678,7 @@ func TestWrapGRPCPublicMissingParent(t *testing.T) {
 
 	// And the detail must still reconstruct the application code, for clients
 	// that decode it rather than gating on the status.
-	reconstructed := UnwrapGRPC(wrapped)
+	reconstructed := asConcreteError(t, UnwrapGRPC(wrapped))
 	require.NotNil(t, reconstructed)
 	require.Equal(t, ERR_TX_MISSING_PARENT, reconstructed.Code())
 	require.Contains(t, reconstructed.Message(), parentTxID)
@@ -1692,13 +1752,12 @@ func TestJoin(t *testing.T) {
 		err3 := NewServiceError("err3")
 
 		err := Join(err1, err2, err3)
-		expected := "PROCESSING (4): err2, SERVICE_ERROR (59): err3"
+		expected := "PROCESSING (4): err2 -> SERVICE_ERROR (59): err3"
 		require.Equal(t, expected, err.Error())
 
-		// check we have the error all wrapped up properly and can be identified
-		// should not be the case since the first error was a nil
-		assert.NotErrorIs(t, err, ErrProcessing)
-		assert.NotErrorIs(t, err, ErrServiceError)
+		// a leading nil is ignored, so the codes are kept
+		assert.ErrorIs(t, err, ErrProcessing)
+		assert.ErrorIs(t, err, ErrServiceError)
 	})
 
 	t.Run("join native errors - with golang error", func(t *testing.T) {
@@ -1714,6 +1773,52 @@ func TestJoin(t *testing.T) {
 		// ErrorIs only works like this with our custom errors
 		assert.NotErrorIs(t, err, ErrProcessing)
 		assert.NotErrorIs(t, err, ErrServiceError)
+	})
+
+	// A nil argument, typed or not, is ignored wherever it sits and the other errors keep their codes.
+	t.Run("ignores nils", func(t *testing.T) {
+		var typedNil *Error
+
+		// Join attaches to the first *Error, so every row builds its own.
+		tests := []struct {
+			name string
+			args func(first, second *Error) []error
+		}{
+			{"nil first", func(a, b *Error) []error { return []error{nil, a, b} }},
+			{"nil middle", func(a, b *Error) []error { return []error{a, nil, b} }},
+			{"nil last", func(a, b *Error) []error { return []error{a, b, nil} }},
+			{"several nils", func(a, b *Error) []error { return []error{nil, nil, a, nil, b, nil} }},
+			{"typed nil first", func(a, b *Error) []error { return []error{typedNil, a, b} }},
+			{"typed nil middle", func(a, b *Error) []error { return []error{a, typedNil, b} }},
+			{"typed nil last", func(a, b *Error) []error { return []error{a, b, typedNil} }},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				args := tc.args(NewProcessingError("err2"), NewServiceError("err3"))
+				before := append([]error(nil), args...)
+
+				err := Join(args...)
+				require.Error(t, err)
+				require.Equal(t, "PROCESSING (4): err2 -> SERVICE_ERROR (59): err3", err.Error())
+				require.ErrorIs(t, err, ErrProcessing)
+				require.ErrorIs(t, err, ErrServiceError)
+
+				for i := range before {
+					require.True(t, before[i] == args[i], "caller's slice changed at %d", i)
+				}
+			})
+		}
+
+		t.Run("only a typed nil", func(t *testing.T) {
+			require.NoError(t, Join(typedNil))
+		})
+
+		t.Run("plain error and a typed nil", func(t *testing.T) {
+			err := Join(errors.New("plain"), typedNil)
+			require.Error(t, err)
+			require.Equal(t, "plain", err.Error())
+		})
 	})
 }
 
@@ -2530,7 +2635,7 @@ func TestPublicCauseSurfacing(t *testing.T) {
 		require.Equal(t, lockTimeMsg, st.Message())
 
 		// The attached TError detail carries the same allowlisted cause and no internals.
-		unwrapped := UnwrapGRPC(result)
+		unwrapped := asConcreteError(t, UnwrapGRPC(result))
 		require.NotNil(t, unwrapped)
 		require.Equal(t, ERR_TX_LOCK_TIME, unwrapped.code)
 		require.Equal(t, lockTimeMsg, unwrapped.message)
@@ -2576,7 +2681,7 @@ func TestWrapGRPC_PlainWrappedErrorDoesNotHang(t *testing.T) {
 	require.NotNil(t, result)
 
 	// The outer code is still reconstructable through the gRPC round-trip.
-	unwrapped := UnwrapGRPC(result)
+	unwrapped := asConcreteError(t, UnwrapGRPC(result))
 	require.NotNil(t, unwrapped)
 	require.Equal(t, ERR_PROCESSING, unwrapped.code)
 
@@ -2644,7 +2749,7 @@ func TestWrapGRPCPublic(t *testing.T) {
 		require.Len(t, st.Details(), 1)
 
 		// Verify the detail contains only code and message, no internal info
-		unwrapped := UnwrapGRPC(result)
+		unwrapped := asConcreteError(t, UnwrapGRPC(result))
 		require.NotNil(t, unwrapped)
 		require.Equal(t, ERR_SERVICE_ERROR, unwrapped.code)
 		require.Equal(t, "service unavailable", unwrapped.message)
@@ -2745,7 +2850,7 @@ func TestWrapGRPCPublic(t *testing.T) {
 					tc.sentinel.code.String(), grpcErr)
 
 				// Also verify direct UnwrapGRPC + Is works (what propagation.Client does)
-				unwrapped := UnwrapGRPC(grpcErr)
+				unwrapped := asConcreteError(t, UnwrapGRPC(grpcErr))
 				require.NotNil(t, unwrapped)
 				require.True(t, Is(unwrapped, tc.sentinel),
 					"Is(unwrapped, sentinel) should match %s after UnwrapGRPC, got code %s",
@@ -2761,7 +2866,7 @@ func TestWrapGRPCPublic(t *testing.T) {
 		topErr := New(ERR_PROCESSING, "processing failed", midErr)
 
 		grpcErr := WrapGRPCPublic(topErr)
-		unwrapped := UnwrapGRPC(grpcErr)
+		unwrapped := asConcreteError(t, UnwrapGRPC(grpcErr))
 
 		// Should have the top-level code and message
 		require.Equal(t, ERR_PROCESSING, unwrapped.code)
