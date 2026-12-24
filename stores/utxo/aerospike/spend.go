@@ -1502,6 +1502,7 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 				result.idempotentSpends = append(result.idempotentSpends, spend)
 			}
 		default:
+			spend.Written = true
 			result.spentSpends = append(result.spentSpends, spend)
 		}
 	}
@@ -1603,8 +1604,9 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 // spend is not a replay of a pruned record.
 //
 // The claimed record of a conflict loser (loserSince) whose inputs are not yet free owns a spend
-// whose output's slot holds its lane position, and one recorded at or after loserSince. The create
-// that follows finds the record and finishes its removal. Any other rolling-back record owns none.
+// whose output's slot holds its lane position, the spend of an input whose slot move it lists as
+// owed, and one recorded at or after loserSince. The create that follows finds the record and
+// finishes its removal. Any other rolling-back record owns none.
 func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	switch {
 	case state.absent, state.hold:
@@ -1612,7 +1614,9 @@ func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	case state.rollingBack && state.hasLoserSince && !state.reversed:
 		ownSlot := item.spend.SlotLaneHeld && lane.Valid(state.lanePosition) && item.spend.SlotLanePosition == state.lanePosition
 
-		return ownSlot || (state.loserSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.loserSince))
+		owed := item.spend.SpendingData != nil && slices.Contains(state.slotMovesOwed, uint32(item.spend.SpendingData.Vin)) //nolint:gosec // an input index
+
+		return ownSlot || owed || (state.loserSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.loserSince))
 	case state.rollingBack:
 		return false
 	case !state.creating:

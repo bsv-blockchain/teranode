@@ -3,6 +3,7 @@ package aerospike
 import (
 	"bytes"
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -32,6 +33,12 @@ import (
 // caller's deadline, or once the caller's context is done (shedDeadline). The counter and
 // delete-at-height updates on a parent with pagination records, which follow an unspend, keep their
 // own retries and waits. A failure keeps the claim, which another actor can take once it is stale (notBusyOrStale).
+
+// HoldsLosers implements utxo.LoserHolder: the pruner removes conflict losers at
+// utxostore_laneMigration lanes, so a caller that works on one holds it first with MarkBlockSeen.
+func (s *Store) HoldsLosers() bool {
+	return s.lanesDAH()
+}
 
 // MarkBlockSeen sets the blockSeen bin of each master record, which the claim of a shed rollback
 // refuses. A record that is absent, or carries the creating bin, as every record that is rolling back
@@ -277,6 +284,8 @@ func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error
 // loserClaim is what the finisher of a conflict loser's removal takes from the claimed record.
 type loserClaim struct {
 	position uint64
+	// owed is the input indexes whose slot moves the record lists as owed.
+	owed []uint32
 	// height is the height the parents it releases are judged due at.
 	height uint32
 	pages  int
@@ -289,7 +298,7 @@ func (s *Store) loserClaimOf(state creatingState) *loserClaim {
 		return nil
 	}
 
-	return &loserClaim{position: state.lanePosition, height: s.GetBlockHeight(), pages: state.childCount}
+	return &loserClaim{position: state.lanePosition, owed: state.slotMovesOwed, height: s.GetBlockHeight(), pages: state.childCount}
 }
 
 // removeLoser is aeropruner.Options.RemoveLoser: it removes the conflict loser hash, whose lane
@@ -341,12 +350,19 @@ func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position 
 		return result(aeropruner.LoserNoHeight)
 	}
 
-	spends, err := utxo.SpendsForTx(tx)
+	// A body stored without its parents' outputs names each spend by outpoint alone, which a store
+	// authorises by the spender, so no parent is read.
+	spendsOf := utxo.SpendsForTx
+	if !tx.IsExtended() {
+		spendsOf = utxo.GetSpendsOutpointOnly
+	}
+
+	spends, err := spendsOf(tx)
 	if err != nil {
 		return aeropruner.LoserResult{}, err
 	}
 
-	if outcome, err := s.checkLoserChildren(key, rec); err != nil || outcome != "" {
+	if outcome, goOn, err := s.checkLoserChildren(key, rec); err != nil || !goOn {
 		return aeropruner.LoserResult{Outcome: outcome}, err
 	}
 
@@ -354,9 +370,12 @@ func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position 
 	pages := state.childCount
 
 	if pages > 0 {
-		var outcome aeropruner.LoserOutcome
+		var (
+			outcome aeropruner.LoserOutcome
+			goOn    bool
+		)
 
-		if version, outcome, err = s.flagLoserPages(key, hash, pages, version); err != nil || outcome != "" {
+		if version, outcome, goOn, err = s.flagLoserPages(key, hash, pages, version); err != nil || !goOn {
 			return aeropruner.LoserResult{Outcome: outcome}, err
 		}
 	}
@@ -399,7 +418,9 @@ func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position 
 		}
 	}
 
-	released, err := s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends, &loserClaim{position: position, height: height, pages: pages})
+	claim := &loserClaim{position: position, owed: state.slotMovesOwed, height: height, pages: pages}
+
+	released, err := s.finishOpenShedRollback(ctx, key, hash, attempt, holdUntil, spends, claim)
 	if err != nil {
 		return aeropruner.LoserResult{}, errors.NewStorageError("the record stays rolling back and claimed, a sweep or a block will finish it", err)
 	}
@@ -408,8 +429,8 @@ func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position 
 }
 
 // loserTx is the transaction of the loser hash, read from the bins of its master record or from the
-// external store, with its parent outputs. It is nil when the store holds no body that names its
-// inputs.
+// external store, with the parent outputs that body carries. It is nil when the store holds no body
+// that names its inputs.
 func (s *Store) loserTx(ctx context.Context, hash *chainhash.Hash, bins aerospike.BinMap) (*bt.Tx, error) {
 	var (
 		tx  *bt.Tx
@@ -432,29 +453,24 @@ func (s *Store) loserTx(ctx context.Context, hash *chainhash.Hash, bins aerospik
 		if tx, err = s.getTxFromBins(bins); err != nil {
 			return nil, err
 		}
-
-		tx = withoutParentOutputs(bins, tx)
 	}
 
 	if tx == nil || len(tx.Inputs) == 0 {
 		return nil, nil
 	}
 
-	if err = s.decorateMissingParents(ctx, tx); err != nil {
-		return nil, err
-	}
-
-	return tx, nil
+	return withoutParentOutputs(bins, tx), nil
 }
 
 // checkLoserChildren looks at the records the conflictingChildren list of the loser rec names. A
 // hold or an absent record is a stale name; any other record is a child, and the outcome is
 // has_child. With no child it takes the stale names off with one write, filtered on the generation
-// of rec, and a refusal is has_child too. LoserGone says the removal goes on.
-func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (aeropruner.LoserOutcome, error) {
+// of rec, and a refusal is has_child too. goOn says the removal goes on; when it is false, outcome
+// says why.
+func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (outcome aeropruner.LoserOutcome, goOn bool, err error) {
 	names, _ := rec.Bins[fields.ConflictingChildren.String()].([]interface{})
 	if len(names) == 0 {
-		return "", nil
+		return "", true, nil
 	}
 
 	records := make([]aerospike.BatchRecordIfc, len(names))
@@ -464,14 +480,14 @@ func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (a
 
 		childKey, err := aerospike.NewKey(s.namespace, s.setName, txID)
 		if err != nil {
-			return "", errors.NewProcessingError("error in aerospike NewKey", err)
+			return "", false, errors.NewProcessingError("error in aerospike NewKey", err)
 		}
 
 		records[i] = aerospike.NewBatchRead(nil, childKey, []string{fields.Hold.String()})
 	}
 
 	if err := s.batchOperateInChunks(records); err != nil {
-		return "", errors.NewStorageError("error reading the conflicting children", err)
+		return "", false, errors.NewStorageError("error reading the conflicting children", err)
 	}
 
 	for _, record := range records {
@@ -480,10 +496,10 @@ func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (a
 		switch {
 		case isKeyNotFound(batchRec.Err):
 		case batchRec.Err != nil:
-			return "", errors.NewStorageError("error reading a conflicting child", batchRec.Err)
+			return "", false, errors.NewStorageError("error reading a conflicting child", batchRec.Err)
 		default:
 			if hold, _ := batchRec.Record.Bins[fields.Hold.String()].(bool); !hold {
-				return aeropruner.LoserHasChild, nil
+				return aeropruner.LoserHasChild, false, nil
 			}
 		}
 	}
@@ -492,31 +508,31 @@ func (s *Store) checkLoserChildren(key *aerospike.Key, rec *aerospike.Record) (a
 	policy.GenerationPolicy = aerospike.EXPECT_GEN_EQUAL
 	policy.Generation = rec.Generation
 
-	err := s.shedWrite("name", func() aerospike.Error {
+	writeErr := s.shedWrite("name", func() aerospike.Error {
 		_, err := s.client.Operate(policy, key, aerospike.ListRemoveByValueListOp(fields.ConflictingChildren.String(), names, aerospike.ListReturnTypeNone))
 		return err
 	})
-	if err != nil {
+	if writeErr != nil {
 		switch {
-		case err.Matches(types.GENERATION_ERROR):
-			return aeropruner.LoserHasChild, nil
-		case errors.Is(err, aerospike.ErrKeyNotFound):
-			return aeropruner.LoserGone, nil
+		case writeErr.Matches(types.GENERATION_ERROR):
+			return aeropruner.LoserHasChild, false, nil
+		case errors.Is(writeErr, aerospike.ErrKeyNotFound):
+			return aeropruner.LoserGone, false, nil
 		}
 
-		return "", errors.NewStorageError("error removing the stale names", err)
+		return "", false, errors.NewStorageError("error removing the stale names", writeErr)
 	}
 
-	return "", nil
+	return "", true, nil
 }
 
 // flagLoserPages sets the conflicting flag on the pages of a loser that lack it (a mark made by an
 // older build), with the page write SetConflicting uses. It returns the master's dahVer, which the
-// claim is filtered on; an empty outcome says the removal goes on.
-func (s *Store) flagLoserPages(key *aerospike.Key, hash *chainhash.Hash, pages, version int) (int, aeropruner.LoserOutcome, error) {
+// claim is filtered on; goOn says the removal goes on, and outcome why it does not.
+func (s *Store) flagLoserPages(key *aerospike.Key, hash *chainhash.Hash, pages, version int) (current int, outcome aeropruner.LoserOutcome, goOn bool, err error) {
 	bins, err := s.readLoserPages(hash, pages)
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 
 	flagged := true
@@ -528,29 +544,29 @@ func (s *Store) flagLoserPages(key *aerospike.Key, hash *chainhash.Hash, pages, 
 	}
 
 	if flagged {
-		return version, "", nil
+		return version, "", true, nil
 	}
 
 	masters, err := s.writeConflictingMasters([]*aerospike.Key{key}, true, 0)
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 
 	master := masters[0]
 	if master.gone || !master.conflicting {
-		return 0, aeropruner.LoserUnjudged, nil
+		return 0, aeropruner.LoserUnjudged, false, nil
 	}
 
 	differ, err := s.writeConflictingPages([]conflictingPageWrite{{hash: hash, master: master}})
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
 
 	if len(differ) > 0 {
-		return 0, aeropruner.LoserUnjudged, nil
+		return 0, aeropruner.LoserUnjudged, false, nil
 	}
 
-	return master.version, "", nil
+	return master.version, "", true, nil
 }
 
 // readLoserPages reads what a removal needs of pagination records 1 to pages of hash, one bin map
@@ -740,9 +756,10 @@ func (s *Store) claimLoserRecord(ctx context.Context, key *aerospike.Key, attemp
 }
 
 // splitOwnSpends reads, once per parent record, the slot of each output spends names, and returns
-// apart those whose slot holds position, which this record's transaction spent, and the others. A
-// spend of a parent record that is gone is in neither.
-func (s *Store) splitOwnSpends(spends []*utxo.Spend, position uint64) (own, others []*utxo.Spend, err error) {
+// apart the spends this record's transaction made (those whose slot holds the loser's position, and
+// those of an input the record lists as owing its slot move) and the others. A spend of a parent
+// record that is gone is in neither.
+func (s *Store) splitOwnSpends(spends []*utxo.Spend, loser *loserClaim) (own, others []*utxo.Spend, err error) {
 	var (
 		records []aerospike.BatchRecordIfc
 		index   = make([]int, len(spends))
@@ -784,7 +801,9 @@ func (s *Store) splitOwnSpends(spends []*utxo.Spend, position uint64) (own, othe
 
 		slot := slotAt(batchRec.Record.Bins[fields.SpendingLanePositions.String()], int(s.calculateOffsetForOutput(spend.Vout)))
 
-		if lane.Valid(position) && slot == position {
+		owed := slices.Contains(loser.owed, uint32(spend.SpendingData.Vin)) //nolint:gosec // an input index
+
+		if owed || (lane.Valid(loser.position) && slot == loser.position) {
 			own = append(own, spend)
 		} else {
 			others = append(others, spend)
@@ -796,10 +815,9 @@ func (s *Store) splitOwnSpends(spends []*utxo.Spend, position uint64) (own, othe
 
 // unlistLoser takes hash off the conflictingChildren list of the parent of each of spends, one
 // write per parent, sent once before the claim's deadline, and returns the parents the write
-// answers as released at height. A parent that is gone is done.
-func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, height uint32) ([]aeropruner.LoserParent, error) {
-	var released []aeropruner.LoserParent
-
+// answers as released at height. A parent that is gone is done. With an error, mayLand reports that
+// the removal that failed may still be applied.
+func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, height uint32) (released []aeropruner.LoserParent, mayLand bool, err error) {
 	done := make(map[chainhash.Hash]struct{})
 	listBin := fields.ConflictingChildren.String()
 
@@ -817,7 +835,7 @@ func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil
 
 		key, err := aerospike.NewKey(s.namespace, s.setName, parent[:])
 		if err != nil {
-			return nil, errors.NewProcessingError("error in aerospike NewKey", err)
+			return nil, false, errors.NewProcessingError("error in aerospike NewKey", err)
 		}
 
 		var rec *aerospike.Record
@@ -847,7 +865,7 @@ func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil
 				continue
 			}
 
-			return nil, errors.NewStorageError("error taking %s off the list of %s", hash.String(), parent.String(), writeErr)
+			return nil, isInDoubt(writeErr), errors.NewStorageError("error taking %s off the list of %s", hash.String(), parent.String(), writeErr)
 		}
 
 		if rec == nil {
@@ -879,7 +897,7 @@ func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil
 		released = append(released, loser)
 	}
 
-	return released, nil
+	return released, false, nil
 }
 
 // deleteLoserPages deletes pagination records 1 to pages of a claimed loser, one request per batch,
@@ -1095,7 +1113,8 @@ func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, 
 	if loser != nil {
 		var err error
 
-		if released, err = s.unlistLoser(ctx, hash, holdUntil, spends, loser.height); err != nil {
+		// The claim is kept whatever the failure, so whether the removal may still land is not asked.
+		if released, _, err = s.unlistLoser(ctx, hash, holdUntil, spends, loser.height); err != nil {
 			return nil, err
 		}
 	}
@@ -1115,8 +1134,8 @@ func (s *Store) finishOpenShedRollback(ctx context.Context, key *aerospike.Key, 
 // freeShedSpends reverses spends under the claim that holdUntil names in one pass, each write sent
 // once, skipping an input the transaction can never have spent. Any other failure is returned. No write
 // of an input starts at or after shedDeadline. A spend recorded before the record and historical
-// stays (keepBelowHeight), except that a conflict loser (loser not nil) frees at any age a spend
-// whose output's slot holds its own lane position (splitOwnSpends).
+// stays (reversalOf), except that a conflict loser (loser not nil) frees at any age a spend
+// that is its own by its slot or its owed slot moves (splitOwnSpends).
 func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, loser *loserClaim) error {
 	if len(spends) == 0 {
 		return nil
@@ -1128,7 +1147,9 @@ func (s *Store) freeShedSpends(ctx context.Context, hash *chainhash.Hash, holdUn
 		return s.Unspend(ctx, spends)
 	}
 
-	own, others, err := s.splitOwnSpends(spends, loser.position)
+	ctx = withLoserUnspend(ctx)
+
+	own, others, err := s.splitOwnSpends(spends, loser)
 	if err != nil {
 		return err
 	}

@@ -529,17 +529,24 @@ func (j *PruneJudge) loser(pos uint64, height uint32) (LoserFate, int, pruneReas
 		return LoserRetry, lanesCannot, reasonNotReady
 	}
 
-	fate, lanes, reason := LoserRemove, lanesDelete, reasonConflicting
+	var (
+		fate   LoserFate
+		lanes  int
+		reason pruneReason
+	)
 
+	// Only the unmined reason removes: a reason this does not name is judged again.
 	switch taken, _ := j.position(false, pos, false); {
 	case taken == reasonNone:
 		fate, lanes, reason = LoserKeep, lanesKeep, reasonSettled
-	case taken.cannotJudge():
-		return LoserRetry, lanesCannot, taken
 	case taken == reasonParentShallow:
 		fate, lanes, reason = LoserKeep, lanesKeep, taken
 	case taken == reasonParentOffChain:
-		fate, lanes = LoserKeep, lanesKeep
+		fate, lanes, reason = LoserKeep, lanesKeep, reasonConflicting
+	case taken == reasonParentUnmined:
+		fate, lanes, reason = LoserRemove, lanesDelete, reasonConflicting
+	default:
+		return LoserRetry, lanesCannot, taken
 	}
 
 	if j.Behind(height) {

@@ -2,8 +2,10 @@ package aerospike
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
@@ -13,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"golang.org/x/sync/errgroup"
@@ -545,6 +548,182 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	}
 
 	return nil
+}
+
+// finishConflictingCreate ends the create of a conflicting record that was stored unfinished: it
+// puts the record's name on its parents' lists and finalizes it. copies is the lane position the
+// record holds for each distinct parent, nil for none. A parent that does not take the name rolls
+// the record back, and the caller is to validate the transaction again. Every error is retryable and
+// none is a verdict on the transaction. A record this leaves unfinished is rolled back by a block
+// that brings the transaction or by the pruner's creating sweep.
+//
+// The name write ends by leaseBy, which is no later than the time the creator's lease holds. As for
+// a spend, the lease is kept when the outcome of that write is unknown: a rollback, which takes the
+// name off, then waits until the lease is stale, which is after the write can have been applied.
+func (s *Store) finishConflictingCreate(ctx context.Context, tx *bt.Tx, copies []uint64, attempt []byte, leaseBy time.Time) error {
+	hash := tx.TxIDChainHash()
+
+	// release gives up the creator's lease, so that a rollback of the record need not wait for it.
+	release := func() {
+		if err := s.ReleaseSpendLease(ctx, hash, attempt, attempt); err != nil {
+			s.logger.Warnf("[Create][%s] the lease of the unfinished conflicting record was not released: %v", hash.String(), err)
+		}
+	}
+
+	nameCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), leaseBy)
+	defer cancel()
+
+	refused, mayLand, err := s.nameConflictingChild(nameCtx, tx, copies)
+	if err != nil {
+		if !mayLand {
+			release()
+		}
+
+		return err
+	}
+
+	if refused != nil {
+		release()
+
+		if rbErr := utxo.RollBackCreating(ctx, s.logger, s, tx, attempt); rbErr != nil {
+			s.logger.Warnf("[Create][%s] the unfinished conflicting record was not rolled back, it is left for the sweep: %v", hash.String(), rbErr)
+		}
+
+		return errors.NewStorageError("[Create][%s] parent %s of the conflicting transaction did not take its name: it is gone, unfinished or not at the position read, so validate the transaction again", hash.String(), refused.String())
+	}
+
+	if err = s.FinalizeTransaction(context.WithoutCancel(ctx), tx, attempt, attempt); err != nil && !utxo.IsAlreadyFinal(err) {
+		release()
+
+		// Only the text of the finalize's error: a record found rolling back is no verdict.
+		return errors.NewStorageError("[Create][%s] the conflicting record could not be finalized, retry: %s", hash.String(), err.Error())
+	}
+
+	return nil
+}
+
+// NameConflictingChild puts a stored conflicting record on its parents' lists at lanes, by
+// nameConflictingChild with the parent positions the record holds. Below lanes the create named the
+// record before it stored it, and this does nothing. The error of a name write whose outcome is
+// unknown is marked with utxo.MarkCreateOutcomeUnknown: the caller keeps its lease then.
+func (s *Store) NameConflictingChild(ctx context.Context, tx *bt.Tx) error {
+	if !s.lanesDAH() {
+		return nil
+	}
+
+	key, err := aerospike.NewKey(s.namespace, s.setName, tx.TxIDChainHash().CloneBytes())
+	if err != nil {
+		return errors.NewProcessingError("could not create aerospike key", err)
+	}
+
+	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.ParentLanePositions.String())
+	if getErr != nil {
+		return errors.NewStorageError("could not read the parent positions of %s", tx.TxIDChainHash().String(), getErr)
+	}
+
+	refused, mayLand, nameErr := s.nameConflictingChild(ctx, tx, anyLaneList(rec.Bins[fields.ParentLanePositions.String()]))
+	if nameErr != nil {
+		if mayLand {
+			return utxo.MarkCreateOutcomeUnknown(errors.NewStorageError("the names of %s may still be written: %s", tx.TxIDChainHash().String(), nameErr.Error()))
+		}
+
+		return nameErr
+	}
+
+	if refused != nil {
+		return errors.NewStorageError("parent %s of %s did not take its name", refused.String(), tx.TxIDChainHash().String())
+	}
+
+	return nil
+}
+
+// nameConflictingChild puts the txid of tx on the conflictingChildren list of each of its parents,
+// with one filtered write per parent, and returns a parent that did not take it: one that is gone,
+// that is unfinished or rolling back, or whose lane position is not the one copies holds for it.
+// copies is the position of each distinct parent in TxInpoints order, and nil, or a list of another
+// length, leaves the position unchecked. The write is safe to repeat. A store that honours it starts
+// no write after the deadline of ctx. With an error, mayLand reports whether a name may still be
+// written (nameMayLand).
+func (s *Store) nameConflictingChild(ctx context.Context, tx *bt.Tx, copies []uint64) (refused *chainhash.Hash, mayLand bool, err error) {
+	var (
+		parents    []chainhash.Hash
+		seen       = make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+		listPolicy = aerospike.NewListPolicy(aerospike.ListOrderUnordered, aerospike.ListWriteFlagsAddUnique|aerospike.ListWriteFlagsNoFail)
+	)
+
+	for _, input := range tx.Inputs {
+		parent := *input.PreviousTxIDChainHash()
+		if _, ok := seen[parent]; !ok {
+			seen[parent] = struct{}{}
+			parents = append(parents, parent)
+		}
+	}
+
+	records := make([]aerospike.BatchRecordIfc, len(parents))
+
+	for i := range parents {
+		key, err := aerospike.NewKey(s.namespace, s.setName, parents[i].CloneBytes())
+		if err != nil {
+			return nil, false, errors.NewProcessingError("could not create aerospike key", err)
+		}
+
+		conditions := []*aerospike.Expression{
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.RollingBack.String())),
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.Creating.String())),
+		}
+
+		if len(copies) == len(parents) {
+			conditions = append(conditions, aerospike.ExpEq(aerospike.ExpIntBin(fields.LanePosition.String()), aerospike.ExpIntVal(lane.ToSigned(copies[i]))))
+		}
+
+		policy := aerospike.NewBatchWritePolicy()
+		policy.RecordExistsAction = aerospike.UPDATE_ONLY
+		policy.FilterExpression = aerospike.ExpAnd(conditions...)
+
+		records[i] = aerospike.NewBatchWrite(policy, key,
+			aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), tx.TxIDChainHash().CloneBytes()))
+	}
+
+	for start := 0; start < len(records); start += maxBatchKeys {
+		chunk := records[start:min(start+maxBatchKeys, len(records))]
+
+		// Only the text of the error: a deadline that left no time to send is no reason for a
+		// caller to read its own context as ended.
+		if answered, batchErr := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), chunk); batchErr != nil {
+			return nil, nameMayLand(answered, batchErr, chunk), errors.NewStorageError("could not add %s to the lists of its parents: %s", tx.TxIDChainHash().String(), batchErr.Error())
+		}
+	}
+
+	for i, record := range records {
+		switch recordErr := record.BatchRec().Err; {
+		case recordErr == nil:
+		case isKeyNotFound(recordErr), isFilteredOut(recordErr):
+			refused = &parents[i]
+		default:
+			return nil, nameMayLand(true, nil, records), errors.NewStorageError("could not add %s to the list of parent %s", tx.TxIDChainHash().String(), parents[i].String(), recordErr)
+		}
+	}
+
+	return refused, false, nil
+}
+
+// nameMayLand reports whether a name write that failed may still be applied: some of it was sent,
+// and the call or one of its records ended without the server's answer. That is a timeout, a
+// connection error or a record in doubt (isInDoubt, the test a create uses), or a record with no
+// answer at all. A write that was never sent cannot land, and nor can one whose every record the
+// server answered.
+func nameMayLand(answered bool, err error, records []aerospike.BatchRecordIfc) bool {
+	sent, unknown := answered, isInDoubt(err)
+
+	for _, record := range records {
+		rec := record.BatchRec()
+		unanswered := rec.ResultCode == types.NO_RESPONSE
+
+		sent = sent || !unanswered || rec.Err != nil
+		unknown = unknown || unanswered || rec.InDoubt || isInDoubt(rec.Err)
+	}
+
+	return sent && unknown
 }
 
 // SpendsMadeBy returns the coins this transaction consumed, as records Unspend can restore.

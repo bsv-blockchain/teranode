@@ -852,6 +852,11 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	return s, nil
 }
 
+// Logger is the store's logger, which a conflict run borrows to end a record it finds stopped.
+func (s *Store) Logger() ulogger.Logger {
+	return s.logger
+}
+
 // SetLogger updates the logger instance used by the store.
 // This method is safe to call concurrently.
 func (s *Store) SetLogger(logger ulogger.Logger) {

@@ -120,6 +120,15 @@ func withSendOnceBefore(ctx context.Context, deadline time.Time) context.Context
 	return context.WithValue(ctx, sendOnceKey{}, deadline)
 }
 
+// loserUnspendKey marks the unspends that reverse a conflict loser: under it a parent that is a hold
+// counts as a parent that is gone.
+type loserUnspendKey struct{}
+
+// withLoserUnspend marks ctx as loserUnspendKey says.
+func withLoserUnspend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, loserUnspendKey{}, true)
+}
+
 // unspend implements the core unspend logic.
 // For each UTXO:
 //  1. Checks context cancellation
@@ -158,9 +167,13 @@ func (s *Store) unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 
 	_, sendOnce := ctx.Value(sendOnceKey{}).(time.Time)
 
-	keepBelow, err := s.keepBelowHeight(ctx)
+	keepBelow, loser, err := s.reversalOf(ctx)
 	if err != nil {
 		return len(spends), err
+	}
+
+	if loser {
+		ctx = withLoserUnspend(ctx)
 	}
 
 loop:
@@ -233,7 +246,7 @@ loop:
 //   - prometheusUtxoMapErrors: Failed operations
 //
 // keepBelow is the optional keepBelowHeight argument of the Lua function: a spend recorded at a
-// lower height stays, and the call still succeeds (see keepBelowHeight). 0 sends no argument.
+// lower height stays, and the call still succeeds (see reversalOf). 0 sends no argument.
 func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uint32) error {
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 
@@ -322,7 +335,8 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 	}
 
 	if res.Status == LuaStatusOK && res.Kept {
-		s.logger.Warnf("[unspend][%s] kept the spend of vout %d: it was recorded before the record being rolled back", spend.TxID.String(), spend.Vout)
+		s.logger.Warnf("[unspend][%s] kept the spend of vout %d: it was recorded before the record being rolled back (for a conflict loser, neither its slot nor an owed slot move names it; a create records no more than %d owed moves)",
+			spend.TxID.String(), spend.Vout, maxSlotMovesOwed)
 	}
 
 	if res.Status == LuaStatusOK {
@@ -345,7 +359,10 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 	} else if res.Status == LuaStatusError {
 		prometheusUtxoMapErrors.WithLabelValues("Reset", "error response").Inc()
 
-		if res.ErrorCode == LuaErrorCodeTxNotFound {
+		// A record with no utxos list is the hold a rolled back or removed transaction leaves. For
+		// a conflict loser its outputs are as absent as with no record.
+		_, loser := ctx.Value(loserUnspendKey{}).(bool)
+		if res.ErrorCode == LuaErrorCodeTxNotFound || (loser && res.ErrorCode == LuaErrorCodeUtxosNotFound) {
 			return errors.NewNotFoundError("output %s:%d not found", spend.TxID, spend.Vout)
 		}
 
@@ -367,36 +384,38 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 	return nil
 }
 
-// keepBelowHeight returns the keepBelowHeight argument of the unspends that run under ctx: the
+// reversalOf reads what the unspends that run under ctx need from the record they reverse, the one a
+// create-first reversal guard names. keepBelow is their keepBelowHeight argument: the
 // height below which a recorded spend stays (utxo.KeepBelowHeight), or 0 when ctx carries no
 // create-first reversal guard. The store reads the unminedSince of the tentative record being
 // rolled back, which is the height the record was created at, or on the claim of a conflict
 // loser's removal its loserSince, since the claim replaces unminedSince. A record that is gone, or
 // one that carries none, leaves the age rule alone to decide. A read that fails fails the unspend,
-// so no spend is cleared that the guard could not judge.
-func (s *Store) keepBelowHeight(ctx context.Context) (uint32, error) {
+// so no spend is cleared that the guard could not judge. loser reports that the record is a conflict
+// loser at lanes: it is conflicting, or the claim of a loser's removal is on it.
+func (s *Store) reversalOf(ctx context.Context) (keepBelow uint32, loser bool, err error) {
 	guard, ok := utxo.ReversalGuardFrom(ctx)
 	if !ok || guard.Record == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	retention := s.settings.GetUtxoStoreBlockHeightRetention()
-	if retention == 0 {
-		return 0, nil
+	if retention == 0 && !s.lanesDAH() {
+		return 0, false, nil
 	}
 
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	key, aErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(guard.Record, 0, s.utxoBatchSize))
 	if aErr != nil {
-		return 0, errors.NewProcessingError("[unspend][%s] error in aerospike NewKey", guard.Record.String(), aErr)
+		return 0, false, errors.NewProcessingError("[unspend][%s] error in aerospike NewKey", guard.Record.String(), aErr)
 	}
 
 	state, err := s.readCreatingState(key)
 	if err != nil {
-		return 0, errors.NewStorageError("[unspend][%s] cannot read the height of the record being rolled back", guard.Record.String(), err)
+		return 0, false, errors.NewStorageError("[unspend][%s] cannot read the height of the record being rolled back", guard.Record.String(), err)
 	}
 
 	var recordHeight uint32
@@ -410,7 +429,13 @@ func (s *Store) keepBelowHeight(ctx context.Context) (uint32, error) {
 		recordHeight = uint32(min(since, math.MaxUint32)) //nolint:gosec // bounded by the min
 	}
 
-	return utxo.KeepBelowHeight(recordHeight, max(s.GetBlockHeight(), guard.CallHeight), retention), nil
+	loser = s.lanesDAH() && (state.conflicting || state.hasLoserSince)
+
+	if retention == 0 {
+		return 0, loser, nil
+	}
+
+	return utxo.KeepBelowHeight(recordHeight, max(s.GetBlockHeight(), guard.CallHeight), retention), loser, nil
 }
 
 // txa & txb both spending txp

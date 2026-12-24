@@ -525,6 +525,35 @@ type recordStateShim struct {
 	clearErr     error
 	clearAdopt   []bool
 	setConflicts int
+	// holds is what the store says of removing losers; the first takes marks answer gone, after
+	// onTake.
+	holds  bool
+	takes  int
+	marks  int
+	onTake func()
+}
+
+func (s *recordStateShim) HoldsLosers() bool { return s.holds }
+
+func (s *recordStateShim) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	s.marks++
+
+	if s.takes == 0 {
+		return s.Store.MarkBlockSeen(ctx, hashes)
+	}
+
+	s.takes--
+
+	if s.onTake != nil {
+		s.onTake()
+	}
+
+	missing := make([]bool, len(hashes))
+	for i := range missing {
+		missing[i] = true
+	}
+
+	return missing, nil
 }
 
 func (s *recordStateShim) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
@@ -666,6 +695,48 @@ func TestBlockPathConflictingFallbackOverARecordThatIsNotATransaction(t *testing
 		require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
 		require.Zero(t, shim.setConflicts)
 	})
+
+	// At lanes the pruner removes a due loser, so the stored one is held before the verdict.
+	for i, tc := range []struct {
+		name           string
+		holds, removed bool
+		takes, marks   int
+		undecided      bool
+	}{
+		{name: "a stored loser is held before the verdict", holds: true, marks: 1},
+		{name: "a stored loser taken before the hold is created again", holds: true, takes: 1, removed: true, marks: 1},
+		{name: "a stored loser taken before every hold is a retryable error", holds: true, takes: 2, marks: 2, undecided: true},
+		{name: "below lanes nothing is held"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, shim, loser := newFixture(t, fmt.Sprintf("conflicting_stored_%d", i), meta.Data{})
+			shim.active = false
+
+			_, err := v.Validate(t.Context(), loser, 100, WithCreateConflicting(true))
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+			shim.holds, shim.takes, shim.marks = tc.holds, tc.takes, 0
+			if tc.removed {
+				shim.onTake = func() { require.NoError(t, shim.Store.Delete(t.Context(), loser.TxIDChainHash())) }
+			}
+
+			_, err = v.Validate(t.Context(), loser, 100, WithCreateConflicting(true))
+			require.Equal(t, tc.marks, shim.marks)
+
+			if tc.undecided {
+				require.True(t, errors.IsRetryableError(err), "the block is kept for a retry: %v", err)
+				require.NotErrorIs(t, err, errors.ErrTxConflicting)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+			stored := &meta.Data{}
+			require.NoError(t, shim.Store.GetMeta(t.Context(), loser.TxIDChainHash(), stored))
+			require.True(t, stored.Conflicting)
+		})
+	}
 
 	for name, state := range map[string]meta.Data{"a tentative record": tentative, "a rolling back record": rollingBack} {
 		t.Run(name+" is a retryable error and is left alone", func(t *testing.T) {

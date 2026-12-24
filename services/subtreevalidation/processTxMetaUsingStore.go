@@ -191,17 +191,31 @@ func (u *Server) markBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]
 	return missing, nil
 }
 
-// markLockedReads marks the records among items that are found, complete, locked and not yet marked,
-// in one store call. It clears the Data of an item whose record is gone by then, so the caller counts
-// it as not found. A locked record may still be deleted by a shed unwind until it carries the mark.
+// marksRead reports whether a record read by a block or subtree check takes the block seen mark
+// before it is accepted: a locked one not yet marked, which a shed unwind may still delete, and,
+// where the pruner removes losers, a conflicting one, marked or not, since the mark also holds it
+// from the pruner.
+func marksRead(data *meta.Data, holdsLosers bool) bool {
+	if data.Creating {
+		return false
+	}
+
+	return (data.Locked && !data.BlockSeen) || (data.Conflicting && holdsLosers)
+}
+
+// markLockedReads marks the records among items that are found and that marksRead names, in one
+// store call. It clears the Data of an item whose record is gone by then, so the caller counts it as
+// not found.
 func (u *Server) markLockedReads(ctx context.Context, items []*utxo.UnresolvedMetaData) error {
 	var (
 		locked []*utxo.UnresolvedMetaData
 		hashes []chainhash.Hash
 	)
 
+	holdsLosers := utxo.HoldsLosers(u.utxoStore)
+
 	for _, item := range items {
-		if item.Data != nil && item.Err == nil && !item.Data.Creating && item.Data.Locked && !item.Data.BlockSeen {
+		if item.Data != nil && item.Err == nil && marksRead(item.Data, holdsLosers) {
 			locked = append(locked, item)
 			hashes = append(hashes, item.Hash)
 		}
@@ -510,11 +524,11 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 								return errors.NewStorageError("error getting tx meta from utxo store", err)
 							}
 
-							// A locked record is marked before it is accepted; one gone by then is
+							// A record marksRead names is marked before it is accepted; one gone by then is
 							// treated as not found.
 							gone := false
 
-							if !txMeta.Creating && txMeta.Locked && !txMeta.BlockSeen {
+							if marksRead(txMeta, utxo.HoldsLosers(u.utxoStore)) {
 								missing, markErr := u.markBlockSeen(gCtx, []chainhash.Hash{txHash})
 								if markErr != nil {
 									return markErr

@@ -30,6 +30,8 @@ type fakeSequentialStore struct {
 	// finalizeErrs is popped once per FinalizeTransaction call; finalizeErr applies when exhausted.
 	finalizeErrs []error
 	deleteErr    error
+	// holds is what HoldsLosers answers.
+	holds bool
 	// beginDeclined makes BeginCreateFirstRollback report that the record was no longer creating.
 	beginDeclined bool
 	beginErr      error
@@ -277,6 +279,8 @@ func (f *fakeSequentialStore) FinalizeTransaction(_ context.Context, _ *bt.Tx, a
 
 	return f.finalizeErr
 }
+
+func (f *fakeSequentialStore) HoldsLosers() bool { return f.holds }
 
 func (f *fakeSequentialStore) SetConflicting(_ context.Context, _ []chainhash.Hash, _ bool) ([]*Spend, []chainhash.Hash, error) {
 	f.callSeq = append(f.callSeq, "conflicting")
@@ -1909,12 +1913,15 @@ type fakeRollForwarder struct {
 	conflictingMarked   [][]chainhash.Hash
 	conflictEvicted     [][]chainhash.Hash
 	conflictingCtxErr   error
-	spends              []*Spend
-	spendErr            error
-	finalizeErr         error
-	finalizeErrs        []error
-	finalizeLease       []byte
-	finalizeCalls       int
+	// holds is what HoldsLosers answers.
+	holds         bool
+	spends        []*Spend
+	spendErr      error
+	nameErr       error
+	finalizeErr   error
+	finalizeErrs  []error
+	finalizeLease []byte
+	finalizeCalls int
 	// finalizeCtxErr and finalizeLeaseBound describe the context of the finalize. afterSpend runs
 	// when the spend has returned.
 	finalizeCtxErr     error
@@ -2046,6 +2053,14 @@ func (f *fakeRollForwarder) SetConflicting(ctx context.Context, txHashes []chain
 	f.conflictingChildren = f.conflictingChildren[1:]
 
 	return nil, children, nil
+}
+
+func (f *fakeRollForwarder) HoldsLosers() bool { return f.holds }
+
+func (f *fakeRollForwarder) NameConflictingChild(context.Context, *bt.Tx) error {
+	f.callSeq = append(f.callSeq, "name")
+
+	return f.nameErr
 }
 
 func (f *fakeRollForwarder) CreatingConflictEvictor() func([]chainhash.Hash) {
@@ -2259,6 +2274,66 @@ func TestRollForwardCreating(t *testing.T) {
 			require.Contains(t, err.Error(), "spend failed", name)
 			require.False(t, completed, name)
 			require.Equal(t, tc.seq, f.callSeq, "%s: the mark is repeated for a record that is marked already, and then it is finalized", name)
+		}
+	})
+
+	t.Run("on a store that holds losers a conflicting record is completed without a re-spend", func(t *testing.T) {
+		attempt := []byte{1}
+		hash := *tx.TxIDChainHash()
+		child := chainhash.HashH([]byte("child"))
+
+		for name, children := range map[string][][]chainhash.Hash{
+			"it has no descendant": nil,
+			"a mark stopped short": {{child}, {child}},
+		} {
+			f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, existing: meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}, conflictingChildren: children}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, attempt, 100)
+			require.True(t, IsEndedConflicting(err), "%s: %v", name, err)
+			require.ErrorIs(t, err, errors.ErrTxConflicting, name)
+			require.False(t, completed, name)
+			require.Zero(t, f.spendCalls, "%s: nothing is spent", name)
+
+			want := [][]chainhash.Hash{{hash}}
+			seq := []string{"getmeta", "lease", "conflicting", "finalize"}
+			if children != nil {
+				want = append(want, []chainhash.Hash{child})
+				seq = []string{"getmeta", "lease", "conflicting", "conflicting", "finalize"}
+			}
+
+			require.Equal(t, want, f.conflictingMarked, name)
+			require.Equal(t, seq, f.callSeq, name)
+		}
+	})
+
+	t.Run("on a store that holds losers a record that cannot be read before the lease is not spent for", func(t *testing.T) {
+		f := &fakeRollForwarder{holds: true, spends: []*Spend{{}, {}}, getMetaErr: errors.NewStorageError("read failed")}
+
+		_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+		require.True(t, errors.IsRetryableError(err), "it may be an unfinished conflicting record: %v", err)
+		require.False(t, completed)
+		require.Equal(t, []string{"getmeta"}, f.callSeq)
+	})
+
+	t.Run("a block's conflicting record keeps the lease while its name may still be written", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			nameErr error
+			seq     []string
+		}{
+			"the name is written":   {nil, []string{"getmeta", "lease", "spend", "name", "finalize"}},
+			"the name is refused":   {errors.NewStorageError("refused"), []string{"getmeta", "lease", "spend", "name", "unlease"}},
+			"the answer is unknown": {MarkCreateOutcomeUnknown(errors.NewStorageError("lost")), []string{"getmeta", "lease", "spend", "name"}},
+		} {
+			f := &fakeRollForwarder{
+				holds:    true,
+				spends:   []*Spend{{}, {}},
+				nameErr:  tc.nameErr,
+				existing: meta.Data{Creating: true, Conflicting: true, MarkOwed: true, Attempt: []byte{1}},
+			}
+
+			_, completed, err := RollForwardCreating(ctx, ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+			require.Equal(t, tc.nameErr == nil, completed, "%s: %v", name, err)
+			require.Equal(t, tc.seq, f.callSeq, name)
 		}
 	})
 
@@ -4455,6 +4530,16 @@ func TestSettleTentativeInTheWay(t *testing.T) {
 			require.True(t, settled, "%s: the record is final, and the conflicting fallback of the block finds it", name)
 			require.Equal(t, []string{"lease", "spend", "getmeta", "conflicting", "finalize"}, f.callSeq, "%s: no lease is read and no rollback is claimed", name)
 		}
+	})
+
+	t.Run("on a store that holds losers a conflicting record is settled without a re-spend", func(t *testing.T) {
+		existing := meta.Data{Creating: true, Finalizing: true, Conflicting: true, Attempt: attempt}
+		f := &fakeSequentialStore{holds: true, spends: []*Spend{{}, {}}, existing: existing, beginDeclined: true}
+
+		settled, err := settle(f, &existing)
+		require.NoError(t, err)
+		require.True(t, settled, "the record is final, and the conflicting fallback of the block finds it")
+		require.Equal(t, []string{"getmeta", "lease", "conflicting", "finalize"}, f.callSeq)
 	})
 
 	t.Run("a failed read of the leases is an error and nothing is rolled back", func(t *testing.T) {

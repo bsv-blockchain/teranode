@@ -286,10 +286,11 @@ func (s *Store) noLiveSpendLease(now int64) *aerospike.Expression {
 }
 
 // EndCreateFirstRollback ends the rollback of the attempt that carries the token. Its callers
-// call it only once every spend of the attempt is reversed and no spend lease is live. Its first
-// write records that on the master as the reversed bin, so that a recovery that finds the record
-// after the external blob is gone finishes the rollback without reading the transaction. The same
-// write marks the record busy, so the call owns the cleanup: it is filtered on the record not being
+// call it only once every spend of the attempt is reversed and no spend lease is live. At lanes it
+// first takes the name of a conflicting record off its parents' lists (unlistRolledBackChild). Its
+// next write sets the reversed bin on the master, which says that both are done, so that a recovery
+// that finds the record after the external blob is gone finishes the rollback without reading the
+// transaction. The same write marks the record busy, so the call owns the cleanup: it is filtered on the record not being
 // busy with a live holder, and a second caller, or an actor that is still reversing spends under
 // TakeRollbackHold, makes it fail. The call then removes the pagination children, filtered on the
 // token, then the external blobs, and last turns the master record into a hold: one REPLACE_ONLY
@@ -330,6 +331,15 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 		return nil
 	}
 
+	// Before the reversed marker: a recovery ends a reversed record without reading its
+	// transaction, and every actor that finds the record not yet reversed takes this step again.
+	if s.lanesDAH() && state.conflicting && !state.reversed {
+		over, unlistErr := s.unlistRolledBackChild(ctx, key, hash, attempt)
+		if unlistErr != nil || over {
+			return unlistErr
+		}
+	}
+
 	proceed, markErr := s.markReversed(key, hash, attempt)
 	if markErr != nil {
 		return markErr
@@ -354,6 +364,86 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 	}
 
 	return endErr
+}
+
+// unlistRolledBackChild takes the name of a rolling back conflicting record off the list of each of
+// its parents. It holds the busy marker of the record meanwhile, so that no other actor ends the
+// rollback, and so no create adopts the hold and stores the transaction again, while one of its
+// removals may still be applied: each is sent once, before the claim ends. A removal whose outcome
+// is unknown keeps the marker, which goes stale only later, and any other failure releases it. A
+// name that is not there, and a parent that is gone, are done.
+//
+// It reports over, with no error, when the rollback has ended meanwhile.
+func (s *Store) unlistRolledBackChild(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte) (over bool, err error) {
+	// Read before the take, so it is no later than the holdUntil the take writes.
+	claimUntil := time.Now().Unix() + s.holdSeconds()
+
+	took, takeErr := s.takeHold(key, aerospike.TTLDontUpdate,
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Reversed.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Hold.String())),
+		attemptFilter(attempt),
+	)
+	if takeErr != nil {
+		return false, wrapTakeErr(hash, takeErr)
+	}
+
+	if !took {
+		after, getErr := s.readCreatingState(key)
+		if getErr != nil {
+			return false, errors.NewStorageError("error reading %s after its claim was refused", hash.String(), getErr)
+		}
+
+		switch {
+		case after.absent, after.hold, !after.rollingBack, !bytes.Equal(after.attempt, attempt):
+			return true, nil
+		case after.reversed:
+			return false, nil
+		}
+
+		return false, errors.NewStorageError("ending the rollback of %s: a holder is reversing spends or removing its records; the record is left rolling back for the sweep", hash.String())
+	}
+
+	mayLand, err := s.unlistRecordParents(ctx, key, hash, claimUntil)
+	if mayLand {
+		return false, err
+	}
+
+	if relErr := s.ReleaseRollbackHold(ctx, hash, attempt); relErr != nil {
+		if err == nil {
+			return false, relErr
+		}
+
+		s.logger.Errorf("[EndCreateFirstRollback] releasing the claim of %s failed, it expires on its own: %v", hash.String(), relErr)
+	}
+
+	return false, err
+}
+
+// unlistRecordParents reads the transaction of the record under key and takes hash off the list of
+// each of its parents (unlistLoser). mayLand reports that a removal may still be applied.
+func (s *Store) unlistRecordParents(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, claimUntil int64) (mayLand bool, err error) {
+	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key)
+	if getErr != nil {
+		return false, errors.NewStorageError("error reading the record of %s to take its name off", hash.String(), getErr)
+	}
+
+	tx, err := s.loserTx(ctx, hash, rec.Bins)
+	if err != nil {
+		return false, errors.NewStorageError("error reading the transaction of %s to take its name off", hash.String(), err)
+	}
+
+	if tx == nil {
+		return false, errors.NewStorageError("the store holds no body of %s that names its parents, so its name cannot be taken off", hash.String())
+	}
+
+	spends, err := utxo.GetSpendsOutpointOnly(tx)
+	if err != nil {
+		return false, errors.NewStorageError("error reading the inputs of %s", hash.String(), err)
+	}
+
+	_, mayLand, err = s.unlistLoser(ctx, hash, claimUntil, spends, s.GetBlockHeight())
+
+	return mayLand, err
 }
 
 // removeRolledBackData removes the pagination children that carry the token and the external
@@ -746,12 +836,16 @@ type creatingState struct {
 	holdUntil    int64
 	unminedSince int
 	// loserSince is set on the claim of a conflict loser's removal (fields.LoserSince).
-	loserSince      int
-	childCount      int
-	lanePosition    uint64
+	loserSince   int
+	childCount   int
+	lanePosition uint64
+	// slotMovesOwed is the input indexes whose parent slot still names an earlier attempt's position
+	// (fields.SlotMovesOwed); the spend recorded there is this record's.
+	slotMovesOwed   []uint32
 	absent          bool
 	creating        bool
 	rollingBack     bool
+	conflicting     bool
 	finalizing      bool
 	markOwed        bool
 	hold            bool
@@ -776,11 +870,13 @@ var creatingStateBins = []string{
 	fields.UnminedSince.String(),
 	fields.LanePosition.String(),
 	fields.LoserSince.String(),
+	fields.SlotMovesOwed.String(),
+	fields.Conflicting.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
 // attempt, and what the finishing of a conflict loser's removal needs from it: loserSince, the lane
-// position and the page count. An absent record is reported, not an error.
+// position, the owed slot moves and the page count. An absent record is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 	return s.readCreatingStateWith(s.client.Get, key)
 }
@@ -810,6 +906,7 @@ func creatingStateFromBins(bins aerospike.BinMap) creatingState {
 	_, state.creating = bins[fields.Creating.String()]
 
 	state.rollingBack, _ = bins[fields.RollingBack.String()].(bool)
+	state.conflicting, _ = bins[fields.Conflicting.String()].(bool)
 	state.finalizing, _ = bins[fields.Finalizing.String()].(bool)
 	state.markOwed, _ = bins[fields.MarkOwed.String()].(bool)
 	state.hold, _ = bins[fields.Hold.String()].(bool)
@@ -836,6 +933,7 @@ func creatingStateFromBins(bins aerospike.BinMap) creatingState {
 	}
 
 	state.lanePosition, _ = lanePositionFromBins(bins)
+	state.slotMovesOwed = decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()])
 
 	return state
 }

@@ -110,6 +110,13 @@ func failureClasses() []failureClass {
 			wantReason: "tx is conflicting",
 		},
 		{
+			// The store's refusal of an unfinished conflicting record whose creator is at work: no
+			// verdict on the transaction is in its chain.
+			name:       "undecided stored transaction",
+			err:        errors.NewProcessingError("error spending utxos", errors.NewStorageError("the stored transaction is not decided")),
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
 			name: "node fault",
 			err:  errors.NewStorageError("utxo store unavailable"),
 			// A fault in this node, not a verdict: no detail is surfaced, and

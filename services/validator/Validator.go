@@ -1585,6 +1585,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				// settled and holdCleared let the create go round once more after each of the two steps
 				// that take a tentative record out of the way, and no more often.
 				settled, holdCleared := false, false
+				// retaken lets it go round once more when the pruner took the stored loser before this
+				// call could hold it.
+				retaken := false
 
 				for {
 					txMetaData, utxoMapErr = v.CreateInUtxoStore(decoupledCtx, tx, blockHeight, true, false, conflictingCreateOpts...)
@@ -1601,7 +1604,34 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					}
 
 					if !txMetaData.Hold && !txMetaData.Creating && !txMetaData.RollingBack {
-						break
+						if !txMetaData.Conflicting {
+							break
+						}
+
+						// At lanes the pruner removes a due loser: the stored one is held before this
+						// call answers from it.
+						gone, _, holdErr := utxo.HoldLosers(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()})
+						if holdErr != nil {
+							err = errors.NewStorageError("[Validate][%s] the stored conflicting tx could not be held", txID, holdErr)
+							span.RecordError(err)
+
+							return nil, err
+						}
+
+						if len(gone) == 0 {
+							break
+						}
+
+						if !retaken {
+							retaken = true
+
+							continue
+						}
+
+						err = errors.NewStorageError("[Validate][%s] the stored conflicting tx is being removed; retry after it has gone", txID)
+						span.RecordError(err)
+
+						return nil, err
 					}
 
 					// The record at this txid is a create-first attempt's tentative record or the hold a rolled

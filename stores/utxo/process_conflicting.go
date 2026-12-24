@@ -7,7 +7,9 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
@@ -26,6 +29,219 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/sync/errgroup"
 )
+
+// retryableIfGone turns a missing record into a retryable error that carries only its text, so that
+// no caller reads in it a verdict on a transaction. Any other error is returned as it is.
+func retryableIfGone(err error) error {
+	if !errors.Is(err, errors.ErrTxNotFound) {
+		return err
+	}
+
+	return errors.NewStorageError("a transaction of the conflict run is not in the store: %s", err.Error())
+}
+
+// holdAll holds the conflicting records among hashes and among the parents that spends name. A
+// record that is gone, unfinished or being removed is a retryable error. One of those among hashes
+// that is unfinished or being removed, and is neither a winner of the run nor a parent that spends
+// name, is ended first (endInTheWay), so that the next run finds it gone or final. The run that
+// ends it plans nothing all the same.
+func holdAll(ctx context.Context, s Store, blockHeight uint32, winners map[chainhash.Hash]struct{}, hashes []chainhash.Hash, spends []*Spend) error {
+	all := append(make([]chainhash.Hash, 0, len(hashes)+len(spends)), hashes...)
+	kept := maps.Clone(winners)
+
+	if kept == nil {
+		kept = make(map[chainhash.Hash]struct{}, len(spends))
+	}
+
+	for _, sp := range spends {
+		all = append(all, *sp.TxID)
+		kept[*sp.TxID] = struct{}{}
+	}
+
+	gone, beingRemoved, unfinished, err := holdLosers(ctx, s, all)
+	if err != nil {
+		return err
+	}
+
+	var causes []string
+
+	for _, hash := range slices.Concat(beingRemoved, unfinished) {
+		if _, ok := kept[hash]; ok {
+			continue
+		}
+
+		if endErr := endInTheWay(ctx, s, hash, blockHeight); endErr != nil {
+			causes = append(causes, fmt.Sprintf("%s: %s", hash.String(), endErr.Error()))
+		}
+	}
+
+	if gone = append(gone, unfinished...); len(gone) > 0 {
+		cause := ""
+		if len(causes) > 0 {
+			cause = ": " + strings.Join(causes, "; ")
+		}
+
+		// Only the text of a cause: none of them is a verdict on a transaction of the run.
+		return errors.NewStorageError("[HoldLosers][%s] %d records of a conflict run are gone, unfinished or being removed, retry%s", gone[0].String(), len(gone), cause)
+	}
+
+	return nil
+}
+
+// loggingStore is a store that lends its logger to a conflict run, which is given none.
+type loggingStore interface {
+	Logger() ulogger.Logger
+}
+
+// endInTheWay ends the record of hash, which a conflict run found unfinished or being removed, by
+// the rule a block ends it by (SettleTentativeInTheWay): an unfinished one is rolled back, or
+// completed if its finalize has begun, and a rollback left open is finished, a loser's removal
+// included. A rollback recorded as reversed is ended without its transaction, which may be gone. A
+// record that is absent or a hold needs nothing. An error says why the record was left as it is.
+func endInTheWay(ctx context.Context, s Store, hash chainhash.Hash, blockHeight uint32) error {
+	settler, found := findIn[TentativeSettler](s)
+	if !found {
+		return nil
+	}
+
+	data, err := s.Get(ctx, &hash, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed)
+	if errors.Is(err, errors.ErrTxNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if data.Hold || len(data.Attempt) == 0 {
+		return nil
+	}
+
+	if data.RollingBack && data.Reversed {
+		if IsShedAttempt(data.Attempt) {
+			step, stepErr := settler.FinishShedRollback(ctx, &hash, data.Attempt, nil)
+			if stepErr == nil && step != ShedRollbackCleaned {
+				return errors.NewStorageError("another holder is ending its rollback")
+			}
+
+			return stepErr
+		}
+
+		return settler.EndCreateFirstRollback(ctx, &hash, data.Attempt)
+	}
+
+	data, err = s.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed,
+		fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition)
+	if err != nil {
+		return err
+	}
+
+	if data.Tx == nil {
+		return errors.NewStorageError("its record holds no transaction to end it with")
+	}
+
+	logger := ulogger.Logger(ulogger.TestLogger{})
+	if lender, ok := findIn[loggingStore](s); ok {
+		logger = lender.Logger()
+	}
+
+	ended, err := SettleTentativeInTheWay(ctx, logger, settler, data.Tx, data, blockHeight)
+	if err == nil && !ended {
+		return errors.NewStorageError("it was left as it is: a live lease, another holder or a failure that ends by itself")
+	}
+
+	return err
+}
+
+// LoserHolder is a store that says whether the pruner of its node removes conflict losers, as it
+// does at utxostore_laneMigration lanes, so that a caller which works on one holds it first
+// (HoldLosers). A wrapper that does not pass this on turns the holds off.
+type LoserHolder interface {
+	HoldsLosers() bool
+}
+
+// HoldsLosers reports whether s, or a store it wraps, holds losers.
+func HoldsLosers(s Store) bool {
+	holder, found := As[LoserHolder](s)
+
+	return found && holder.HoldsLosers()
+}
+
+// HoldLosers holds against the pruner the records among hashes that are conflicting, before the
+// caller works on them: MarkBlockSeen raises the height each is due at. gone lists the hashes whose
+// record is absent or being removed, and unfinished the conflicting ones still creating, which the
+// mark cannot hold. It does nothing on a store that does not hold losers. It reads and marks in one
+// call each, for the whole list.
+func HoldLosers(ctx context.Context, s Store, hashes []chainhash.Hash) (gone, unfinished []chainhash.Hash, err error) {
+	gone, _, unfinished, err = holdLosers(ctx, s, hashes)
+
+	return gone, unfinished, err
+}
+
+// holdLosers is HoldLosers that also lists, in beingRemoved, the hashes of gone whose record is
+// there and rolling back.
+func holdLosers(ctx context.Context, s Store, hashes []chainhash.Hash) (gone, beingRemoved, unfinished []chainhash.Hash, err error) {
+	if !HoldsLosers(s) {
+		return nil, nil, nil, nil
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(hashes))
+	items := make([]*UnresolvedMetaData, 0, len(hashes))
+
+	for _, h := range hashes {
+		if _, ok := seen[h]; ok || h.Equal(subtree.CoinbasePlaceholderHashValue) || h.Equal(subtree.FrozenBytesTxHash) {
+			continue
+		}
+
+		seen[h] = struct{}{}
+		items = append(items, &UnresolvedMetaData{Hash: h, Idx: len(items)})
+	}
+
+	if len(items) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	if err = s.BatchDecorate(ctx, items, fields.Conflicting, fields.Creating, fields.RollingBack); err != nil {
+		return nil, nil, nil, errors.NewStorageError("[HoldLosers] could not read %d records", len(items), err)
+	}
+
+	var hold []chainhash.Hash
+
+	for _, item := range items {
+		switch {
+		case errors.Is(item.Err, errors.ErrTxNotFound):
+			gone = append(gone, item.Hash)
+		case item.Err != nil:
+			return nil, nil, nil, errors.NewStorageError("[HoldLosers][%s] could not read the record", item.Hash.String(), item.Err)
+		case item.Data == nil:
+			gone = append(gone, item.Hash)
+		case item.Data.RollingBack:
+			gone = append(gone, item.Hash)
+			beingRemoved = append(beingRemoved, item.Hash)
+		case item.Data.Conflicting && item.Data.Creating:
+			unfinished = append(unfinished, item.Hash)
+		case item.Data.Conflicting:
+			hold = append(hold, item.Hash)
+		}
+	}
+
+	if len(hold) == 0 {
+		return gone, beingRemoved, unfinished, nil
+	}
+
+	missing, err := s.MarkBlockSeen(ctx, hold)
+	if err != nil {
+		return nil, nil, nil, errors.NewStorageError("[HoldLosers] could not hold %d records", len(hold), err)
+	}
+
+	for i, m := range missing {
+		if m {
+			gone = append(gone, hold[i])
+		}
+	}
+
+	return gone, beingRemoved, unfinished, nil
+}
 
 // prometheusUtxoConflictingWalkNodes and prometheusUtxoConflictingWalkDepth record the
 // shape of each completed GetConflictingChildren walk. The cone is unbounded by
@@ -189,6 +405,17 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 			options.evict(earlier)
 		}
 	}()
+
+	// Until the plan is written, a record the run cannot find, such as a winner the pruner has just
+	// removed at lanes, refuses the run retryably.
+	planned := false
+	if HoldsLosers(s) {
+		defer func() {
+			if !planned {
+				err = retryableIfGone(err)
+			}
+		}()
+	}
 
 	intent := ConflictIntent{Recovery: &ConflictRecovery{Version: 1, Phase: ConflictRecoveryPlanning, Winners: append([]chainhash.Hash(nil), conflictingTxHashes...)}, Kind: ConflictIntentForward, BlockHeight: blockHeight, BlockHash: blockHash, TxHashes: conflictingTxHashes, StartedAt: time.Now().UnixNano()}
 	recovery, err := s.LoadConflictRecovery(ctx, intent.IntentID())
@@ -365,6 +592,11 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
 		return nil, nil, err
 	}
+	// Every conflicting record the plan works on is held before an owner is recorded: at lanes the
+	// pruner removes a due loser. One that cannot be held ends the run with nothing changed.
+	if err = holdAll(ctx, s, blockHeight, winnerSet, affected.order, winningSpends); err != nil {
+		return nil, nil, err
+	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
 		return nil, nil, err
@@ -383,6 +615,7 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 	if err = s.SaveConflictRecovery(ctx, intent.IntentID(), recovery); err != nil {
 		return nil, nil, err
 	}
+	planned = true
 	committed := false
 	defer func() {
 		if err == nil || committed {
@@ -578,6 +811,17 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 		}
 	}()
 
+	// Until the first write for a demoted transaction, a record the run cannot find refuses it
+	// retryably, as in ProcessConflicting.
+	writing := false
+	if HoldsLosers(s) {
+		defer func() {
+			if !writing {
+				err = retryableIfGone(err)
+			}
+		}()
+	}
+
 	for _, guard := range guards {
 		if err := guard.checkTransactions(ctx, s, demotedTxHashes); err != nil {
 			return nil, nil, err
@@ -595,6 +839,8 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 		if demotedHash.Equal(subtree.CoinbasePlaceholderHashValue) {
 			continue
 		}
+
+		writing = false
 
 		demotedMeta, getErr := s.Get(ctx, &demotedHash, fields.Tx, fields.TxInpoints, fields.Conflicting)
 		if getErr != nil {
@@ -687,6 +933,15 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			return nil, nil, laneErr
 		}
 
+		// Each counter, what un-marking it reaches, and each conflicting parent it spends are held
+		// before D is demoted: at lanes the pruner removes a due loser, and a counter removed after
+		// this choice would leave an output naming it.
+		if holdErr := holdCounters(ctx, s, blockHeight, countersToPromote, counterTxs); holdErr != nil {
+			return nil, nil, holdErr
+		}
+
+		writing = true
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -761,6 +1016,42 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// holdCounters holds, before a reverse changes anything, its counters, every transaction that
+// spends their outputs, as UnmarkConflictingRecursively reaches them, and their parents.
+func holdCounters(ctx context.Context, s Store, blockHeight uint32, counters []chainhash.Hash, counterTxs []*bt.Tx) error {
+	if !HoldsLosers(s) {
+		return nil
+	}
+
+	var reached hashSet
+
+	reached.add(counters...)
+
+	for i := 0; i < len(reached.order); i++ {
+		m, err := s.Get(ctx, &reached.order[i], fields.Utxos)
+		if errors.Is(err, errors.ErrTxNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return errors.NewStorageError("[ReverseProcessConflicting][%s] could not read the spenders", reached.order[i].String(), err)
+		}
+
+		if m == nil {
+			continue
+		}
+
+		for _, sd := range m.SpendingDatas {
+			if sd != nil && sd.TxID != nil {
+				reached.add(*sd.TxID)
+			}
+		}
+	}
+
+	// A reverse keeps no winner from being ended: a counter is a candidate to restore.
+	return holdAll(ctx, s, blockHeight, nil, reached.order, counterInputSpends(counterTxs))
 }
 
 // counterInputSpends names the outputs the counters spend, for the strict lane check
@@ -1119,6 +1410,15 @@ type hashSet struct {
 func (h *hashSet) has(hash chainhash.Hash) bool {
 	_, ok := h.seen[hash]
 	return ok
+}
+
+// others is hashes less those h holds, and hashes itself when h holds none.
+func (h *hashSet) others(hashes []chainhash.Hash) []chainhash.Hash {
+	if len(h.order) == 0 {
+		return hashes
+	}
+
+	return slices.DeleteFunc(slices.Clone(hashes), h.has)
 }
 
 // dropAppliedExtraWinners returns the given winners without the ones that the record does not

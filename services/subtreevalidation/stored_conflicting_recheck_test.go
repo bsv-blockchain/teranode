@@ -1,6 +1,8 @@
 package subtreevalidation
 
 import (
+	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/stretchr/testify/require"
@@ -225,13 +228,124 @@ func TestPeerPathTakesStoredConflictingRecords(t *testing.T) {
 	require.Equal(t, calls, f.recorder.total(), "the stored record is taken without a validator call")
 }
 
+// holdingStore is a store of a node that removes losers: holds is what it says of that, the first
+// takes marks answer gone, as for a record the pruner took first, and with unfinished the read
+// before a hold finds the conflicting records still creating.
+type holdingStore struct {
+	utxostore.Store
+	holds      bool
+	takes      int
+	unfinished bool
+	// seen reads every record as locked, marked block seen and not conflicting.
+	seen   bool
+	marked []chainhash.Hash
+}
+
+func (s *holdingStore) BatchDecorate(ctx context.Context, items []*utxostore.UnresolvedMetaData, names ...fields.FieldName) error {
+	err := s.Store.BatchDecorate(ctx, items, names...)
+
+	if s.seen {
+		for _, item := range items {
+			if item.Data != nil {
+				item.Data.Locked, item.Data.BlockSeen, item.Data.Conflicting = true, true, false
+			}
+		}
+	}
+
+	if s.unfinished && slices.Contains(names, fields.RollingBack) {
+		for _, item := range items {
+			if item.Data != nil && item.Data.Conflicting {
+				item.Data.Creating = true
+			}
+		}
+	}
+
+	return err
+}
+
+func (s *holdingStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	err := s.Store.GetMeta(ctx, hash, data)
+
+	if s.seen {
+		data.Locked, data.BlockSeen, data.Conflicting = true, true, false
+	}
+
+	return err
+}
+
+func (s *holdingStore) HoldsLosers() bool { return s.holds }
+
+func (s *holdingStore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	s.marked = append(s.marked, hashes...)
+
+	if s.takes == 0 {
+		return s.Store.MarkBlockSeen(ctx, hashes)
+	}
+
+	s.takes--
+
+	missing := make([]bool, len(hashes))
+	for i := range missing {
+		missing[i] = true
+	}
+
+	return missing, nil
+}
+
+// At lanes a block check holds a stored conflicting record before it copies from it, and counts one
+// the pruner took first as not found. Below lanes it marks nothing.
+func TestBlockCheckHoldsAStoredLoser(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		batched, holds bool
+		takes, missed  int
+		// seen reads a locked record that already carries the block seen mark, not a loser.
+		seen bool
+	}{
+		{name: "locked and already marked, batched", batched: true, holds: true, seen: true},
+		{name: "locked and already marked, one by one", holds: true, seen: true},
+		{name: "held, batched", batched: true, holds: true},
+		{name: "held, one by one", holds: true},
+		{name: "taken first, batched", batched: true, holds: true, takes: 1, missed: 1},
+		{name: "taken first, one by one", holds: true, takes: 1, missed: 1},
+		{name: "below lanes, batched", batched: true},
+		{name: "below lanes, one by one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConflictingFixture(t)
+			tx := storedConflictingAtThisHeight(t, f)
+
+			server, _ := f.newServer(t)
+			store := &holdingStore{Store: server.utxoStore, holds: tc.holds, takes: tc.takes, seen: tc.seen}
+			server.utxoStore = store
+
+			slice := make([]metaSliceItem, 1)
+			missed, err := server.processTxMetaUsingStore(t.Context(), []chainhash.Hash{*tx.TxIDChainHash()}, slice, map[uint32]bool{}, nil, tc.batched, false, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.missed, missed)
+			require.Equal(t, tc.missed == 0, slice[0].isSet)
+
+			if tc.holds && !tc.seen {
+				require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, store.marked)
+			} else {
+				require.Empty(t, store.marked)
+			}
+		})
+	}
+}
+
 // TestCachedSubtreeChecksStoredConflictingTxsAtHeight pins the same for a block that references a
 // subtree this node already validated: it never reaches the lookups above, and took a stored
 // conflicting tx in it with only the ancestry check, so a node holding the subtree accepted a
 // block a node without it rejected.
 func TestCachedSubtreeChecksStoredConflictingTxsAtHeight(t *testing.T) {
-	check := func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
+	check := func(t *testing.T, f *conflictingFixture, tx *bt.Tx, holding ...*holdingStore) error {
 		server, subtreeStore := f.newServer(t)
+
+		for _, store := range holding {
+			store.Store = server.utxoStore
+			server.utxoStore = store
+		}
 
 		subtree, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
 		require.NoError(t, err)
@@ -271,6 +385,26 @@ func TestCachedSubtreeChecksStoredConflictingTxsAtHeight(t *testing.T) {
 		tx := storedConflictingAtThisHeight(t, f)
 
 		require.NoError(t, check(t, f, tx))
+	})
+
+	// at lanes the found ones are held first, one the pruner took is skipped, an unfinished one is not
+	t.Run("a held record is checked, and one taken first is skipped", func(t *testing.T) {
+		f := newConflictingFixture(t)
+		tx := storedConflictingAtLaterHeight(t, f)
+
+		held := &holdingStore{holds: true}
+		require.ErrorIs(t, check(t, f, tx, held), errors.ErrTxInvalid)
+		require.Contains(t, held.marked, *tx.TxIDChainHash())
+
+		require.NoError(t, check(t, f, tx, &holdingStore{holds: true, takes: 1}))
+
+		unfinished := &holdingStore{holds: true, unfinished: true}
+		require.ErrorIs(t, check(t, f, tx, unfinished), errors.ErrTxInvalid)
+		require.Empty(t, unfinished.marked)
+
+		below := &holdingStore{}
+		require.ErrorIs(t, check(t, f, tx, below), errors.ErrTxInvalid)
+		require.Empty(t, below.marked)
 	})
 
 	// unlike the full path, which fails on the same block (TestBlockPathRechecksStoredConflictingTxs)

@@ -206,6 +206,10 @@ type Spend struct {
 	// transaction converge on one position (AdoptedLanePosition).
 	SlotLaneHeld bool `json:"-"`
 
+	// Written is true when this call's own write recorded the spend. It is false for a match of an
+	// earlier spend of the same spender, and where the store does not say. Only Aerospike sets it.
+	Written bool `json:"-"`
+
 	// Vout is the output index in the creating transaction
 	Vout uint32 `json:"vout"`
 
@@ -244,6 +248,7 @@ func (s *Spend) Clone() *Spend {
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
 		SlotLanePosition:        s.SlotLanePosition,
 		SlotLaneHeld:            s.SlotLaneHeld,
+		Written:                 s.Written,
 	}
 
 	if s.TxID != nil {

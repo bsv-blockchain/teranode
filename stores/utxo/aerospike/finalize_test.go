@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -1365,11 +1366,19 @@ func TestRollForwardCreating_EndsAFinalizingRecordThatLostAnInputAsConflicting(t
 		name   string
 		seed   int
 		marked bool
+		// lanes runs the row on a store that holds losers, where a conflicting record is not spent
+		// for again, so its error carries no verdict on an input.
+		lanes bool
 	}{
-		{"conflict processing marked the record", 8211, true},
-		{"nothing marked the record", 8212, false},
+		{name: "conflict processing marked the record", seed: 8211, marked: true},
+		{name: "nothing marked the record", seed: 8212},
+		{name: "conflict processing marked the record, at lanes", seed: 8213, marked: true, lanes: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.lanes {
+				atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+			}
+
 			paginated, md, rival, own := finalizingRecordThatLostAnInput(t, ctx, client, store, tc.seed, func(paginated *bt.Tx) {
 				if tc.marked {
 					_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*paginated.TxIDChainHash()}, true)
@@ -1379,11 +1388,17 @@ func TestRollForwardCreating_EndsAFinalizingRecordThatLostAnInputAsConflicting(t
 			hash := paginated.TxIDChainHash()
 
 			spends, completed, err := utxo.RollForwardCreating(ctx, logger, store, paginated, md.Attempt, 1000)
-			require.ErrorIs(t, err, errors.ErrSpent, "the caller learns that the transaction lost its input")
+			if !tc.lanes {
+				require.ErrorIs(t, err, errors.ErrSpent, "the caller learns that the transaction lost its input")
+			}
 			require.ErrorIs(t, err, errors.ErrTxConflicting)
 			require.True(t, utxo.IsEndedConflicting(err), "and that the record is complete, so that it does not try to roll it back")
 			require.False(t, completed, "this call does not own a hand-off")
-			require.Len(t, spends, 2)
+			if tc.lanes {
+				require.Empty(t, spends, "nothing was spent")
+			} else {
+				require.Len(t, spends, 2)
+			}
 
 			for idx := uint32(0); idx <= 2; idx++ {
 				require.NotContains(t, recordBins(t, client, store, hash, idx, fields.Creating), fields.Creating.String(), "record %d", idx)

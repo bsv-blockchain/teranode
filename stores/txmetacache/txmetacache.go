@@ -197,6 +197,22 @@ func (t *TxMetaCache) CreatingConflictEvictor() func([]chainhash.Hash) {
 	return nil
 }
 
+// NameConflictingChild forwards the step of a roll-forward through the cache wrapper. A store
+// without it names a conflicting record before it stores it, and needs nothing here.
+func (t *TxMetaCache) NameConflictingChild(ctx context.Context, tx *bt.Tx) error {
+	if namer, ok := utxo.As[utxo.ConflictingChildNamer](t.utxoStore); ok {
+		return namer.NameConflictingChild(ctx, tx)
+	}
+
+	return nil
+}
+
+// HoldsLosers forwards utxo.HoldsLosers through the cache wrapper, without which the holds of a
+// conflict run or a block check would be off.
+func (t *TxMetaCache) HoldsLosers() bool {
+	return utxo.HoldsLosers(t.utxoStore)
+}
+
 // CacheStats provides statistical information about the current state of the cache.
 // These statistics are useful for monitoring cache utilization and performance.
 // The metrics exposed through this struct are critical for operational monitoring,

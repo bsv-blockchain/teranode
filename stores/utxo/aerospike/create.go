@@ -259,20 +259,37 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 
 	txMeta.Creating = createOptions.Creating
 
-	var attempt []byte
+	// At lanes a conflicting create writes its record unfinished, then puts its name on its
+	// parents' lists, then finalizes it (finishConflictingCreate): the pruner removes no parent
+	// whose list names a stored record, and a record it cannot name is never readable.
+	nameAfterRecord := txMeta.Conflicting && !createOptions.Creating && s.lanesDAH() &&
+		(createOptions.TxID == nil || createOptions.TxID.IsEqual(tx.TxIDChainHash()))
 
-	if createOptions.Creating {
+	var (
+		attempt []byte
+		// leaseBy is read before the record is queued, so it is no later than the time the lease
+		// the record is written with holds.
+		leaseBy time.Time
+	)
+
+	if nameAfterRecord {
+		leaseBy = time.Now().Add(time.Duration(s.holdSeconds()) * time.Second)
+	}
+
+	if createOptions.Creating || nameAfterRecord {
 		attempt = make([]byte, attemptTokenLength)
 		if _, err = rand.Read(attempt); err != nil {
 			return nil, errors.NewProcessingError("failed to generate the create-first attempt token", err)
 		}
+	}
 
+	if createOptions.Creating {
 		txMeta.Attempt = attempt
 	}
 
 	// when creating conflicting transactions, we must set the conflictingChildren in all the parents
 	// we should do this before we store the transaction, so we are sure the parents have been updated properly
-	if txMeta.Conflicting {
+	if txMeta.Conflicting && !nameAfterRecord {
 		if err = s.updateParentConflictingChildren(tx); err != nil {
 			return nil, errors.NewProcessingError("failed to update parent conflicting children", err)
 		}
@@ -324,7 +341,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 		locked:       createOptions.Locked,
 		skipExtended: createOptions.SkipExtendedInputs,
 		lanes:        newBatchStoreLanes(lanePosition, createOptions.ParentLanePositions, createOptions.SlotMovesOwed),
-		creating:     createOptions.Creating,
+		creating:     createOptions.Creating || nameAfterRecord,
 		createdAfter: createOptions.CreatedAfter,
 		attempt:      attempt,
 		group:        group,
@@ -358,6 +375,12 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 	if item.result != nil {
 		// return raw err, should already be wrapped
 		return nil, item.result
+	}
+
+	if nameAfterRecord {
+		if err = s.finishConflictingCreate(ctx, tx, item.parentLanes(), attempt, leaseBy); err != nil {
+			return nil, err
+		}
 	}
 
 	prometheusUtxostoreCreate.Inc()

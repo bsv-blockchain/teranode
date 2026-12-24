@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -3523,7 +3524,7 @@ const pagedOutputs = 10
 
 // dueLoser is a mined parent with two outputs and a loser with the given number of outputs that
 // spends both, stored and marked at height.
-func (f *sweepLosers) dueLoser(height uint32, outputs int) (parent, loser *bt.Tx) {
+func (f *sweepLosers) dueLoser(height uint32, outputs int, shape ...func(*bt.Tx) []utxo.CreateOption) (parent, loser *bt.Tx) {
 	t := f.t
 	t.Helper()
 
@@ -3536,13 +3537,81 @@ func (f *sweepLosers) dueLoser(height uint32, outputs int) (parent, loser *bt.Tx
 		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
 	}
 
-	_, _, err := f.store.SpendAndCreate(t.Context(), loser, height, utxo.WithLanePosition(f.position()))
+	opts := make([]utxo.CreateOption, 0, len(shape)+1)
+	opts = append(opts, utxo.WithLanePosition(f.position()))
+
+	for _, s := range shape {
+		opts = append(opts, s(loser)...)
+	}
+
+	_, _, err := f.store.SpendAndCreate(t.Context(), loser, height, opts...)
 	require.NoError(t, err)
 
 	_, _, err = f.store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
 	require.NoError(t, err)
 
 	f.copies.Add(loser)
+	f.copies.RequireLaneCopiesAgree(t, "marking the loser")
+
+	return parent, loser
+}
+
+// noParentOutputs takes the parent outputs off tx's inputs and returns the options that store it
+// so, as a below-checkpoint create does.
+func noParentOutputs(tx *bt.Tx) []utxo.CreateOption {
+	for _, input := range tx.Inputs {
+		input.PreviousTxScript, input.PreviousTxSatoshis = nil, 0
+	}
+
+	tx.SetExtended(false)
+
+	return []utxo.CreateOption{utxo.WithSkipExtendedInputs(true), utxo.WithSkipUTXOHashCheck(true)}
+}
+
+// owedLoser is a loser with the given number of outputs whose create at height 1000 recorded the
+// slot move of input 0 as owed. That input spends the parent's output 1, whose slot still names the
+// position of an earlier attempt that spent at height 100.
+func (f *sweepLosers) owedLoser(outputs int) (parent, loser *bt.Tx) {
+	t := f.t
+	t.Helper()
+
+	require.NoError(t, f.store.SetBlockHeight(100))
+
+	parent = f.minedParent(2, 100)
+	loser = spendingOutputs(t, parent, 2)
+	// Input 0 spends output 1, so an owed input index is not the number of its output.
+	loser.Inputs[0], loser.Inputs[1] = loser.Inputs[1], loser.Inputs[0]
+
+	for range outputs - 1 {
+		require.NoError(t, loser.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	position, stale := f.position(), f.position()
+
+	_, err := f.store.SpendWithLanePosition(t.Context(), loser, 100, stale, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	// Output 0's slot holds the record's own position: its move was made.
+	slots, ok := f.record(parent)[fields.SpendingLanePositions.String()].([]byte)
+	require.True(t, ok, "fixture: the parent records its spenders' positions")
+	binary.LittleEndian.PutUint64(slots, position)
+
+	policy := util.GetAerospikeWritePolicy(f.settings, 0)
+	policy.Expiration = aerospike.TTLDontUpdate
+	require.NoError(t, f.store.GetClient().PutBins(policy, f.key(parent, 0), aerospike.NewBin(fields.SpendingLanePositions.String(), slots)))
+
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	_, err = f.store.Create(t.Context(), loser, 1000, utxo.WithLanePosition(position), utxo.WithSlotMovesOwed([]uint32{0}))
+	require.NoError(t, err)
+
+	_, _, err = f.store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
+	require.NoError(t, err)
+
+	require.NotNil(t, f.record(loser)[fields.SlotMovesOwed.String()], "fixture: the move is recorded as owed")
+
+	f.copies.Add(loser)
+	f.copies.Confirmed(parent, 1) // the owed slot
 	f.copies.RequireLaneCopiesAgree(t, "marking the loser")
 
 	return parent, loser
@@ -3838,6 +3907,9 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		// reorged gives a loser whose own spends are older than its unminedSince; noSlot takes the
 		// spender positions off the parent, so only the spend heights say whose the spends are.
 		reorged, noSlot bool
+		// owed gives a loser whose create left the slot move of one input owed; noParents one whose
+		// body holds no parent outputs and whose parent is gone when the removal is finished.
+		owed, noParents bool
 		finisher        string
 	}{
 		{name: "after the claim", step: "claim", nth: 1},
@@ -3860,6 +3932,12 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 		{name: "reorged out, after the claim, finished by a block", step: "claim", nth: 1, paged: true, reorged: true, finisher: byBlock},
 		{name: "no slot on the parent", step: "claim", nth: 1, noSlot: true},
 		{name: "no slot on the parent, finished by a block", step: "claim", nth: 1, paged: true, noSlot: true, finisher: byBlock},
+		{name: "an owed slot, not stopped", step: "hold", nth: 1, done: true, owed: true},
+		{name: "an owed slot, after the claim", step: "claim", nth: 1, owed: true},
+		{name: "an owed slot, after the claim, finished by the sweep", step: "claim", nth: 1, owed: true, finisher: bySweep},
+		{name: "an owed slot, after the claim, finished by a block", step: "claim", nth: 1, paged: true, owed: true, finisher: byBlock},
+		{name: "no parent outputs and the parent gone, finished by the sweep", step: "claim", nth: 1, noParents: true, finisher: bySweep},
+		{name: "no parent outputs and the parent gone, finished by the passes", step: "claim", nth: 1, noParents: true},
 	} {
 		for _, persists := range []bool{false, true} {
 			if persists && tc.finisher != byPasses {
@@ -3887,6 +3965,12 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 					parent, loser = f.reorgedLoser(pagedOutputs)
 				case tc.reorged:
 					parent, loser = f.reorgedLoser(1)
+				case tc.owed && tc.paged:
+					parent, loser = f.owedLoser(pagedOutputs)
+				case tc.owed:
+					parent, loser = f.owedLoser(1)
+				case tc.noParents:
+					parent, loser = f.dueLoser(1000, 1, noParentOutputs)
 				case tc.paged:
 					parent, loser = f.dueLoser(1000, pagedOutputs)
 					require.Len(t, f.pages(loser), 2, "fixture: the loser has pages")
@@ -3931,6 +4015,10 @@ func TestPrunerFinishesALoserRemovalStoppedPartwayAtLanes(t *testing.T) {
 
 				f.copies.RequireLaneCopiesAgree(t, "the stopped removal")
 				f.lapse(loser)
+
+				if tc.noParents {
+					require.NoError(t, f.store.DeleteComplete(ctx, parent.TxIDChainHash()))
+				}
 
 				second := f.restarted(1910)
 
@@ -4032,6 +4120,197 @@ func TestSweepCreatingTxsNeverFinishesAnUnfinishedLoserAtLanes(t *testing.T) {
 	require.Nil(t, resp.SpendingData, "the contested output stays free")
 }
 
+// A conflicting record whose finalize began and did not end is completed as conflicting, without
+// its re-spend: the output it contests stays free, also when a block spent for it first, and
+// conflict processing can still make it the winner.
+func TestConflictingRecordWhoseFinalizeBeganIsCompletedAsALoserAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+	ctx := t.Context()
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	for _, tc := range []struct {
+		name string
+		// block brings the transaction in place of the sweep, and reversalFails is how many of its
+		// calls cannot reverse what they spent.
+		block         bool
+		reversalFails int
+	}{
+		{name: "the sweep"},
+		{name: "a block", block: true},
+		{name: "a block whose reversal fails", block: true, reversalFails: 1},
+		{name: "a block whose reversal fails on the retry too", block: true, reversalFails: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := f.minedParent(1, 1000)
+			loser := pagedSpending(t, parent)
+
+			parentPosition := lane.FromSigned(int64(f.record(parent)[fields.LanePosition.String()].(int)))
+			f.failFinalize(loser, func() error {
+				_, _, err := f.store.SpendAndCreate(ctx, loser, 1000, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+					utxo.WithLanePosition(f.position()), utxo.WithParentLanePositions([]uint64{parentPosition}))
+
+				return err
+			})
+
+			ba := blockassembly.NewMock()
+			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+			if tc.block {
+				failing := &failingUnspend{Store: f.store}
+				block := func() error {
+					_, _, err := utxo.SequentialSpendAndCreate(ctx, ulogger.NewErrorTestLogger(t), failing, loser, 1000, false, utxo.WithIgnoreLocked(true))
+
+					return err
+				}
+
+				failing.fail = true
+
+				for range tc.reversalFails {
+					err := block()
+					require.True(t, errors.IsRetryableError(err), "%v", err)
+					require.NotErrorIs(t, err, errors.ErrTxConflicting, "no verdict on a transaction that is not decided: %v", err)
+					require.True(t, f.meta(loser).Creating, "nothing is ended before the spends are reversed")
+					require.NotNil(t, f.spender(loser), "the reversal failed")
+				}
+
+				failing.fail = false
+				require.ErrorIs(t, block(), errors.ErrTxConflicting)
+			} else {
+				server := f.server(f.store)
+				server.blockAssemblyClient = ba
+				server.sweepCreatingTxs(ctx, 1010)
+			}
+
+			done := f.meta(loser)
+			require.False(t, done.Creating, "the record is completed")
+			require.True(t, done.Conflicting, "as conflicting")
+			require.Nil(t, f.spender(loser), "the contested output stays free")
+			ba.AssertNotCalled(t, "Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			f.copies.RequireLaneCopiesAgree(t, "the completed loser")
+
+			// Conflict processing of a block can still make it the winner, at its own position.
+			_, _, err := utxo.ProcessConflicting(ctx, f.store, 1001, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()},
+				map[chainhash.Hash]struct{}{}, utxo.NoAncestryGuard)
+			require.NoError(t, err)
+
+			require.False(t, f.meta(loser).Conflicting)
+			require.Equal(t, *loser.TxIDChainHash(), *f.spender(loser).TxID)
+			f.copies.RequireLaneCopiesAgree(t, "the winner")
+		})
+	}
+}
+
+// A record conflict processing marked after its creator had spent keeps the creator's spends when a
+// block spends for it: they are answered as repeats at the record's own position.
+func TestConflictingRecordKeepsTheSpendsOfItsCreatorAtLanes(t *testing.T) {
+	f := newSweepLosers(t, 2000)
+	ctx := t.Context()
+	require.NoError(t, f.store.SetBlockHeight(1000))
+
+	parent := f.minedParent(1, 1000)
+	tx := pagedSpending(t, parent)
+
+	f.settings.UtxoStore.UseCreateFirstOrder = true
+	t.Cleanup(func() { f.settings.UtxoStore.UseCreateFirstOrder = false })
+	f.failFinalize(tx, func() error {
+		_, _, err := f.store.SpendAndCreate(ctx, tx, 1000)
+
+		return err
+	})
+	f.settings.UtxoStore.UseCreateFirstOrder = false
+
+	_, _, err := f.store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+	require.NoError(t, err)
+	require.NotNil(t, f.spender(tx), "precondition: the creator spent")
+
+	_, _, err = f.store.SpendAndCreate(ctx, tx, 1000, utxo.WithIgnoreLocked(true))
+	require.ErrorIs(t, err, errors.ErrTxConflicting)
+
+	done := f.meta(tx)
+	require.False(t, done.Creating)
+	require.True(t, done.Conflicting)
+	require.Equal(t, *tx.TxIDChainHash(), *f.spender(tx).TxID, "the creator's spend stays")
+	f.copies.RequireLaneCopiesAgree(t, "the completed loser")
+}
+
+// failingUnspend is the store with its unspends failing while fail is set.
+type failingUnspend struct {
+	*teranode_aerospike.Store
+	fail bool
+}
+
+func (s *failingUnspend) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
+	if s.fail {
+		return errors.NewStorageError("injected")
+	}
+
+	return s.Store.Unspend(ctx, spends, flagAsLocked...)
+}
+
+// pagedSpending spends the first output of parent in a transaction with pages.
+func pagedSpending(t *testing.T, parent *bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := spendingOutputs(t, parent, 1)
+
+	for range pagedOutputs - 1 {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+
+	return tx
+}
+
+// failFinalize runs create with the master write of the finalize of tx failing, which leaves its
+// record creating and finalizing.
+func (f *sweepLosers) failFinalize(tx *bt.Tx, create func() error) {
+	t := f.t
+	t.Helper()
+
+	master := f.key(tx, 0)
+
+	f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			if write, ok := record.(*aerospike.BatchWrite); ok && write.Policy != nil && write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY && write.Key.Equals(master) {
+				return aerospike.ErrNetwork
+			}
+		}
+
+		return f.store.GetClient().BatchOperate(policy, records)
+	})
+
+	err := create()
+
+	f.store.SetBatchOperateFn(nil)
+	require.Error(t, err, "the master write of the finalize failed")
+	f.copies.Add(tx)
+
+	left := f.meta(tx)
+	require.True(t, left.Creating && left.Finalizing, "precondition: creating=%t finalizing=%t", left.Creating, left.Finalizing)
+}
+
+// meta is the stored metadata of tx.
+func (f *sweepLosers) meta(tx *bt.Tx) *meta.Data {
+	f.t.Helper()
+
+	data := &meta.Data{}
+	require.NoError(f.t, f.store.GetMeta(f.t.Context(), tx.TxIDChainHash(), data))
+
+	return data
+}
+
+// spender is what the output the first input of tx spends records, nil for a free one.
+func (f *sweepLosers) spender(tx *bt.Tx) *spend.SpendingData {
+	f.t.Helper()
+
+	spends, err := utxo.GetSpends(tx)
+	require.NoError(f.t, err)
+
+	resp, err := f.store.GetSpend(f.t.Context(), spends[0])
+	require.NoError(f.t, err)
+
+	return resp.SpendingData
+}
+
 // The sweep reads a recent window at lanes, so a claim files an old loser where a later sweep
 // finds and finishes its removal.
 func TestSweepCreatingTxsFinishesAClaimedOldLoserAtLanes(t *testing.T) {
@@ -4058,4 +4337,75 @@ func TestSweepCreatingTxsFinishesAClaimedOldLoserAtLanes(t *testing.T) {
 	f.copies.RequireLaneCopiesAgree(t, "the sweep")
 	// requireRemoved fails unless both old inputs are freed.
 	f.requireRemoved(parent, loser, false)
+}
+
+// The sweep that rolls back a conflicting record its creator left unfinished at lanes takes the
+// record's name off its parent's list, so that no conflict run later meets a name with no transaction.
+func TestSweepCreatingTxsTakesAConflictingRecordsNameOffAtLanes(t *testing.T) {
+	store, aeroURL, tSettings := newSweepAerospikeStoreAt(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+	ctx := t.Context()
+
+	client, err := util.GetAerospikeClient(ulogger.NewErrorTestLogger(t), aeroURL, tSettings)
+	require.NoError(t, err)
+
+	parent := bt.NewTx()
+	require.NoError(t, parent.From(fmt.Sprintf("%064x", 8000), 0, "51", 5_000_000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(7, 1)))
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+	// the creator writes its name and is not heard from again
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		sent := client.Client.BatchOperate(policy, records)
+
+		for _, r := range records {
+			if write, ok := r.(*aerospike.BatchWrite); ok && write.Policy != nil && write.Policy.FilterExpression != nil && write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+			}
+		}
+
+		return sent
+	})
+	_, _, err = store.SpendAndCreate(ctx, child, 100, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+		utxo.WithLanePosition(lane.Pack(7, 2)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 1)}))
+	require.Error(t, err)
+	store.SetBatchOperateFn(nil)
+
+	listed := func() []interface{} {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+		rec, err := client.Get(nil, key, fields.ConflictingChildren.String())
+		require.NoError(t, err)
+
+		names, _ := rec.Bins[fields.ConflictingChildren.String()].([]interface{})
+
+		return names
+	}
+	require.Len(t, listed(), 1, "precondition: the parent names the unfinished record")
+
+	childKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash().CloneBytes())
+	require.NoError(t, err)
+	rec, err := client.Get(nil, childKey, fields.Spenders.String())
+	require.NoError(t, err)
+
+	leases, ok := rec.Bins[fields.Spenders.String()].(map[interface{}]interface{})
+	require.True(t, ok, "precondition: the creator's lease is live")
+
+	for lease := range leases {
+		leases[lease] = int(time.Now().Add(-3 * store.SpendRollbackTimeout()).Unix())
+	}
+
+	require.NoError(t, client.Put(nil, childKey, aerospike.BinMap{fields.Spenders.String(): leases}))
+
+	newSweepServer(t, store).sweepCreatingTxs(ctx, 110)
+
+	md, err := store.Get(ctx, child.TxIDChainHash(), fields.RollingBack)
+	require.NoError(t, err)
+	require.True(t, md.Hold, "the record is a hold")
+	require.Empty(t, listed(), "no name is left")
 }
