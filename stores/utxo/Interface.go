@@ -368,7 +368,10 @@ type CreateOptions struct {
 	// the first input's slot position when another validator of the same transaction spent first
 	// (AdoptedLanePosition). Without it a named position is pinned.
 	ProposedLanePosition bool
-	IgnoreFlags          IgnoreFlags // spend-phase flags (ignored with CreateOnly)
+	// proposedParentLanes says that ParentLanePositions holds positions a list proposed for parents
+	// it writes, not what the parents' records hold. See WithProposedParentLanePositions.
+	proposedParentLanes bool
+	IgnoreFlags         IgnoreFlags // spend-phase flags (ignored with CreateOnly)
 
 	// Caller names the service the create is made for. It only labels a burned lane position;
 	// see WithCaller. It sits after the bools so this struct does not grow.
@@ -387,14 +390,16 @@ type CreateOptions struct {
 	// or a path that reads no parents. Utxoset writes the list beside the inpoints when it holds
 	// one valid position per distinct parent and the row stores inpoints. Aerospike writes its
 	// parentLanePos bin when every entry is valid, without checking the length against the parent
-	// count, and leaves a list too long for the record off. The SQL column is installed and not
-	// written in this build. A store never reads a parent to fill it.
+	// count, and stores a list too long for the record in part records. The SQL column is
+	// installed and not written in this build. Create never reads a parent to fill it. The calls
+	// around it may, for a parent whose spend did not answer its position.
 	ParentLanePositions []uint64
 
 	// SlotMovesOwed is the input indexes whose parent slot names this record's transaction at a
 	// lane position other than the one the create carries, which the create records on the record
 	// (fields.SlotMovesOwed) so a later validation of the transaction or the pruner can move them
 	// if the caller dies first. SequentialSpendAndCreate sets it only after a race; nil otherwise.
+	// A store may record a long list as owing every input (OwedSlotMoves.All).
 	// A pointer, so this struct stays in its size class (TestCreateOptionsSize). Only
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
@@ -475,6 +480,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.SubtreeIdxs = nil
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
+	c.proposedParentLanes = false
 	c.SlotMovesOwed = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
@@ -566,6 +572,15 @@ func WithProposedLanePosition(position uint64) CreateOption {
 	return func(o *CreateOptions) {
 		o.LanePosition = position
 		o.ProposedLanePosition = true
+	}
+}
+
+// WithProposedParentLanePositions is WithParentLanePositions for a transaction with a parent in the
+// same list: that parent's position is the one the list proposed, which its record may not hold.
+func WithProposedParentLanePositions(positions []uint64) CreateOption {
+	return func(o *CreateOptions) {
+		o.ParentLanePositions = positions
+		o.proposedParentLanes = true
 	}
 }
 

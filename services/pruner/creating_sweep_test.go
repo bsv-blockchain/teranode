@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	utxologger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
@@ -3004,6 +3005,99 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			ba.AssertNumberOfCalls(t, "Store", len(tentative))
 		})
 	}
+}
+
+// The sweep writes a record's list of its parents' positions before it finishes it, also through a
+// wrapped store, and leaves the record creating while it cannot.
+func TestSweepCreatingTxsWritesTheParentListBeforeItFinishes(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+		s.UtxoStore.NettedListWrite = true
+		s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	})
+	client := store.GetClient()
+
+	// While failing is set, every write of a parent list fails.
+	var failing atomic.Bool
+
+	failing.Store(true)
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+		for _, record := range records {
+			write, ok := record.(*aerospike.BatchWrite)
+			if ok && len(write.Ops) == 1 && strings.Contains(fmt.Sprintf("%+v", *write.Ops[0]), fields.ParentLanePositions.String()) && failing.Load() {
+				write.Err = aerospike.ErrTimeout
+
+				continue
+			}
+
+			send = append(send, record)
+		}
+
+		if len(send) == 0 {
+			return nil
+		}
+
+		return client.BatchOperate(policy, send)
+	})
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
+	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	// The parent an earlier write stored: the list takes another position for it.
+	stored := lane.Pack(2, 101)
+	parent := chainSpending(t, grand)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(stored))
+	require.NoError(t, err)
+
+	child := chainSpending(t, parent)
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{parent, child}, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+
+	read := func() (creating bool, list interface{}) {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		rec, err := client.Get(nil, key)
+		require.NoError(t, err)
+
+		_, creating = rec.Bins[fields.Creating.String()]
+
+		return creating, rec.Bins[fields.ParentLanePositions.String()]
+	}
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	// A pruner-only process has no lane position source, and writes the list all the same.
+	store.SetLanePositionSource(nil)
+
+	sweep := func() {
+		paged := &pagedStore{Store: store, page: []chainhash.Hash{*child.TxIDChainHash()}}
+		s := newSweepServer(t, utxologger.New(ctx, ulogger.NewErrorTestLogger(t), paged))
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+		s.sweepCreatingTxs(ctx, 1000)
+	}
+
+	sweep()
+
+	creating, _ := read()
+	require.True(t, creating, "the list could not be written")
+
+	failing.Store(false)
+	sweep()
+
+	creating, list := read()
+	require.False(t, creating)
+	require.Equal(t, []interface{}{int(lane.ToSigned(stored))}, list)
 }
 
 // A netted list finalizes its records together, so a child can be final while its parent's finalize

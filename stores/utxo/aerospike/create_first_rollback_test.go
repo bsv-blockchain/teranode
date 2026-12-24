@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -943,6 +945,139 @@ func (s *adoptDuringUnspendStore) Unspend(ctx context.Context, spends []*utxo.Sp
 	}
 
 	return s.Store.Unspend(ctx, spends, flagAsLocked...)
+}
+
+// A rolled-back create-first of a long parent list leaves no part. A failed part delete leaves the
+// record rolling back, and the next call finishes it.
+func TestRollbackRemovesTheParentListParts(t *testing.T) {
+	ctx := context.Background()
+	tSettings := laneShadowTestSettings(t)
+	tSettings.UtxoStore.UseCreateFirstOrder = true
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(2))
+
+	for i, deleteFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("part delete fails %v", deleteFails), func(t *testing.T) {
+			seed := uint32(8_000 + 100*i)
+			child, parents, want := wideChild(t, ctx, client, store, seed, 5, 1)
+			txid := child.TxIDChainHash()
+
+			rival := laneChild(t, parents[0], 0)
+			_, _, err := store.SpendAndCreate(ctx, rival, 101, utxo.WithLanePosition(lane.Pack(9, uint64(seed))))
+			require.NoError(t, err)
+
+			parts := map[string]bool{}
+			for k := range 3 {
+				parts[string(lanePartKey(t, store, txid, 0, k).Digest())] = true
+
+				// Parts on the side the create does not write, as a stopped replacement leaves them.
+				require.NoError(t, client.Put(nil, lanePartKey(t, store, txid, 1, k), aerospike.BinMap{fields.TxID.String(): txid.CloneBytes()}))
+			}
+
+			written, failed := 0, false
+
+			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				for _, record := range records {
+					if !parts[string(record.BatchRec().Key.Digest())] {
+						continue
+					}
+
+					switch record.(type) {
+					case *aerospike.BatchWrite:
+						written++
+					case *aerospike.BatchDelete:
+						if deleteFails {
+							failed = true
+
+							return aerospike.ErrTimeout
+						}
+					}
+				}
+
+				return client.BatchOperate(policy, records)
+			})
+			t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+			opts := []utxo.CreateOption{utxo.WithLanePosition(lane.Pack(9, uint64(seed+1))), utxo.WithParentLanePositions(want)}
+
+			_, _, err = store.SpendAndCreate(ctx, child, 101, opts...)
+			require.Error(t, err)
+			require.Equal(t, 3, written, "the parts were written")
+
+			if deleteFails {
+				require.True(t, failed)
+
+				_, rollingBack := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+				require.True(t, rollingBack, "the record is not replaced by a hold while a part remains")
+
+				store.SetBatchOperateFn(nil)
+
+				_, _, err = store.SpendAndCreate(ctx, child, 101, opts...)
+				require.Error(t, err)
+			}
+
+			requireNoLaneParts(t, client, store, txid, 0, 3)
+
+			exists, err := client.Exists(nil, masterRecordKey(t, store, txid))
+			require.NoError(t, err)
+
+			if exists {
+				_, listed := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+				require.False(t, listed, "a hold names no part")
+			}
+		})
+	}
+
+	// Another caller may take the rollback over once the context has ended, and a later create then
+	// write fresh parts.
+	t.Run("no part delete starts after the context ends", func(t *testing.T) {
+		// 17 parents at 2 a part is 9 parts, one more than a batch deletes.
+		child, _, want := wideChild(t, ctx, client, store, 8_500, 17, 1)
+		txid := child.TxIDChainHash()
+
+		md, err := store.Create(ctx, child, 101, utxo.WithCreating(true), utxo.WithLanePosition(lane.Pack(9, 8_500)), utxo.WithParentLanePositions(want))
+		require.NoError(t, err)
+
+		began, err := beginAsCreator(ctx, store, txid, md.Attempt)
+		require.NoError(t, err)
+		require.True(t, began)
+		require.NoError(t, store.ReleaseRollbackHold(ctx, txid, md.Attempt))
+
+		ending, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+
+		deletes := 0
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if _, ok := records[0].(*aerospike.BatchDelete); ok {
+				deletes++
+
+				cancel()
+			}
+
+			return client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		require.Error(t, store.EndCreateFirstRollback(ending, txid, md.Attempt))
+		require.Equal(t, 1, deletes, "no batch starts after the context ended")
+
+		bins := recordBins(t, client, store, txid, 0, fields.RollingBack, fields.Hold)
+		require.Contains(t, bins, fields.RollingBack.String())
+		require.NotContains(t, bins, fields.Hold.String(), "the master stays rolling back")
+
+		exists, err := client.Exists(nil, lanePartKey(t, store, txid, 0, 8))
+		require.NoError(t, err)
+		require.True(t, exists, "the last part is left for the next pass")
+
+		store.SetBatchOperateFn(nil)
+
+		require.NoError(t, store.EndCreateFirstRollback(ctx, txid, md.Attempt))
+		requireNoLaneParts(t, client, store, txid, 0, 9)
+	})
 }
 
 // TestSpendFirstBesideARollback pins the path a node takes after utxostore_useCreateFirstOrder is

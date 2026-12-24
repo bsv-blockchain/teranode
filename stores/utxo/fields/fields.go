@@ -136,20 +136,28 @@ const (
 	// ParentLanePositions is the child's copy of its parents' lane positions: a
 	// list on the master record, one signed 64-bit lane position per distinct
 	// parent in TxInpoints parent order. A create with lane positions on writes
-	// it when the list it is given is not empty, every entry is a valid position
-	// and it holds at most maxParentLanePositions (about 116,500); a longer list
-	// is left off and its parents count as not carried. The store does not check
-	// the list's length against the parent count: the caller builds one position
-	// per distinct parent.
+	// it when the list it is given is not empty and every entry is a valid
+	// position. A list of more than maxParentLanePositions entries (about
+	// 116,500) is stored in part records, and this bin then holds the marker
+	// [0, parts, entries, side] (aerospike/lane_parts.go). The store does not check the
+	// list's length against the parent count: the caller builds one position per
+	// distinct parent.
 	ParentLanePositions FieldName = "parentLanePos"
 	// SlotMovesOwed is the slot moves a transaction's record still owes its parents: a list on
 	// the master record of the input indexes whose parent slot named the transaction at another
 	// validator's lane position when its create was written (utxo.AdoptedLanePosition). Only a
 	// create that adopted or found such a slot writes it, in the same write as the record, so a
 	// record without a race has no such bin. Whoever moves a listed slot to the record's own
-	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter).
+	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter). A
+	// create with more moves than it keeps indexes for writes [SlotMovesOwedEveryInput] instead.
 	SlotMovesOwed FieldName = "slotMovesOwed"
 )
+
+// SlotMovesOwedEveryInput is the one entry of a SlotMovesOwed list that owes every input's move. A
+// validation that saw every input's slot right removes it, as does the conversion; the pruner moves
+// the slot it checked and leaves it. A negative entry is no input index, so a build that does not
+// know it reads no debt.
+const SlotMovesOwedEveryInput = -1
 
 // String returns the string representation of the FieldName.
 // This method implements the Stringer interface, allowing FieldName

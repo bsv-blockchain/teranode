@@ -320,6 +320,14 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	put("owed-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{owedEntry}, slots: slotPositions(laneUnmined)})
 
+	// The same, for a spender whose record owes every input's move.
+	allOwingSpender := spenderRecord("all owing spender", lane.Pack(9, 1002), -1)
+	allOwedEntry := spentUtxo("ao0", allOwingSpender)
+	binary.LittleEndian.PutUint32(allOwedEntry[2*chainhash.HashSize:], 7)
+
+	put("all-owed-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{allOwedEntry}, slots: slotPositions(laneUnmined)})
+
 	slotChecks := func(outcome string) float64 {
 		return laneMetric(t, "teranode_lane_pruner_slot_checks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "outcome": outcome})
 	}
@@ -376,14 +384,24 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	}
 
 	require.Equal(t, checksBefore[lanereader.SlotCheckMismatch]+1, slotChecks(lanereader.SlotCheckMismatch), "the stale slot")
-	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+1, slotChecks(lanereader.SlotCheckOwed), "the owed slot")
+	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+2, slotChecks(lanereader.SlotCheckOwed), "the owed slots")
 
-	// Only the owed slot is handed over, from the slot's position to its spender record's; the stale
+	// Only the owed slots are handed over, from the slot's position to its spender record's; the stale
 	// slot its spender's record does not list stays as it is.
 	movesMu.Lock()
-	require.Equal(t, []OwedSlot{{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: owedEntry,
-		From: laneUnmined, To: lane.Pack(9, 1001)}}, moves)
+	require.ElementsMatch(t, []OwedSlot{
+		{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: owedEntry, From: laneUnmined, To: lane.Pack(9, 1001)},
+		{Parent: chainhash.HashH([]byte("all-owed-slot")), Output: 0, Entry: allOwedEntry, From: laneUnmined, To: lane.Pack(9, 1002)},
+	}, moves)
 	movesMu.Unlock()
+
+	allOwedParent := chainhash.HashH([]byte("all-owed-slot"))
+	allOwedKey, kErr := aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(&allOwedParent, 0))
+	require.NoError(t, kErr)
+
+	exists, kErr := client.Exists(nil, allOwedKey)
+	require.NoError(t, kErr)
+	require.True(t, exists, "a parent whose child owes every move is kept")
 
 	staleTx := chainhash.HashH([]byte("stale-slot"))
 
@@ -1722,6 +1740,7 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 		moved   bool
 	}{
 		{name: "the record lists the input", owed: []interface{}{3, 0}, want: lanereader.SlotCheckOwed, moved: true},
+		{name: "the record owes every input", owed: []interface{}{-1}, want: lanereader.SlotCheckOwed, moved: true},
 		{name: "the record lists another input", owed: []interface{}{1}, want: lanereader.SlotCheckMismatch},
 		{name: "the record lists nothing", want: lanereader.SlotCheckMismatch},
 		{name: "the budget runs out before the move", owed: []interface{}{0}, spend: true, want: lanereader.SlotCheckOwed},
@@ -1749,10 +1768,11 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 				require.Empty(t, read.BinNames, "the record read asks for the position and one input's count, not whole bins")
 				require.Len(t, read.Ops, 2, "the record read asks for the position and one input's count, not whole bins")
 
-				// The server counts the checked input (0, from the entry) in the owed list.
+				// The server counts, in the owed list, the checked input (0, from the entry) and the
+				// mark of every input.
 				bins := aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(own))}
 				if list, isList := tc.owed.([]interface{}); isList {
-					bins[fields.SlotMovesOwed.String()] = slices.Index(list, interface{}(0)) + 1
+					bins[fields.SlotMovesOwed.String()] = len(slices.DeleteFunc(slices.Clone(list), func(v interface{}) bool { return v != 0 && v != -1 }))
 				}
 
 				br.Record = &aerospike.Record{Key: br.Key, Bins: bins}
