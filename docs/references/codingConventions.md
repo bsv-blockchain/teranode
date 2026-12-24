@@ -336,7 +336,7 @@ require.InDelta(t, 3.14, result, 0.01) // for float comparisons
 #### Best Practices
 
 - Name your test methods with consistent, meaningful naming (e.g., `TestFoo_Create_WhenValidInput`).
-- Prefer `require` over `assert` when failure should halt the test.
+- Use `require`, not `assert`. See [Rules for new code only](#rules-for-new-code-only).
 - Avoid using `t.Parallel()` unless concurrency is explicitly tested.
 - Favor subtests (`t.Run`) for grouped behaviors.
 
@@ -386,6 +386,30 @@ The project uses `golangci-lint` for enforcing code quality. Key [configurations
   - `services/legacy` (multiple linters ignored)
   - `errors` package (for `depguard` and `forbidigo`)
   - All files in `vendor/`
+
+###### Rules for new code only
+
+A second configuration file, `.golangci-new-code.yml`, bans four kinds of call.
+
+| Call | Why | Use instead |
+| --- | --- | --- |
+| `QueryRow` and `QueryRowContext` on `usql.DB` | No retry and no circuit breaker. | For a read, `QueryContext`. For a write with `RETURNING`, `QueryRowContext` on the transaction inside `RetryTx`. |
+| `filepath.Walk` and `filepath.WalkDir` | A root that is a symlink is not followed. | Resolve the root with `filepath.EvalSymlinks` first, then add the `//nolint` comment below. |
+| `context.Background` and `context.TODO` | The caller's deadline and cancellation are lost. | The caller's `ctx`. For work that must outlive it, `context.WithoutCancel(ctx)` with a timeout. |
+| testify `assert` | The test carries on after a failure. | `require`. |
+
+What is exempt:
+
+- `services/legacy` and `compat` are exempt from all four rules.
+- Test code is exempt from the first three rules. That is `_test.go`, `test.go`, `test_*.go`, `mock.go` and `Mock.go` files, and directories named `tests`, `testhelpers`, `testutil` or anything ending in `test`.
+- `cmd` is exempt from the `context` rule only.
+- `assert.AnError`, `assert.CollectT`, `assert.ObjectsAreEqual` and `assert.ObjectsAreEqualValues` are allowed, because `require` has no version of them.
+
+The rules apply to lines a change adds or edits. Existing uses are left alone, but if you edit or move an old line that uses one of these calls, it is flagged. The first rule cannot tell a read from a write, so reads are flagged too.
+
+If a use is valid, put `//nolint:forbidigo // <reason>` on that line.
+
+Run the rules with `make lint-new-code`, which `make lint` also does. To compare with a particular commit, run `make lint-new-code LINT_BASE=<commit>`.
 
 #### Pull Requests
 
