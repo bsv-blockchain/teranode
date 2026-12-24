@@ -8772,23 +8772,10 @@ func (stp *SubtreeProcessor) closeHeldDiskTxMaps() {
 // misattributed to whatever operation next checks that map's pending error. It
 // may run on a storage worker.
 func (stp *SubtreeProcessor) logRetiredDiskTxMapClose(retired *DiskTxMap, closeErr error) {
-	takeErr := retired.TakeErr()
-
-	// errors.Join here (not a []error slice) so build the argument list
-	// ourselves, skipping nils: teranode/errors.Join calls Error() on
-	// every argument after the first once the first is a non-nil *Error,
-	// without a nil check, and panics if one of them is a nil error.
-	var errs []error
-	if takeErr != nil {
-		errs = append(errs, takeErr)
-	}
-
-	if closeErr != nil {
-		errs = append(errs, closeErr)
-	}
-
-	if mapErr := errors.Join(errs...); mapErr != nil {
-		stp.logDiskTxMapErr("closeRetiredDiskTxMaps", mapErr)
+	for _, err := range []error{retired.TakeErr(), closeErr} {
+		if err != nil {
+			stp.logDiskTxMapErr("closeRetiredDiskTxMaps", err)
+		}
 	}
 }
 

@@ -351,6 +351,10 @@ func TestCloseRetiredDiskTxMaps_ReportsRetiredMapError(t *testing.T) {
 	require.Empty(t, stp.diskTxMapRetired)
 	require.Empty(t, stp.diskTxMapHeld, "a map nobody reads is closed, not held")
 	require.NoError(t, retired.TakeErr(), "the retired map's own error was drained when it was closed, not left for reuse")
+
+	stp.logRetiredDiskTxMapClose(retired, nil)
+	stp.logRetiredDiskTxMapClose(retired, boom)
+	require.Equal(t, after+1, testutil.ToFloat64(prometheusSubtreeProcessorDiskTxMapErrors.WithLabelValues("closeRetiredDiskTxMaps")), "a failed close is counted, a clean one is not")
 }
 
 // Stop's pending-error drain must go through the same counted path as every
