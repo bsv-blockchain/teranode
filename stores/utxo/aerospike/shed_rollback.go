@@ -848,7 +848,8 @@ func spentBy(v interface{}, offset int, txID *chainhash.Hash) bool {
 
 // unlistLoser takes hash off the conflictingChildren list of the parent of each of spends, one
 // write per parent, sent once before the claim's deadline, and returns the parents the write
-// answers as released at height. A parent that is gone is done. With an error, mayLand reports that
+// answers as released at height. A parent that is gone, or whose list bin is no list and so holds no
+// name, is done. With an error, mayLand reports that
 // the removal that failed may still be applied.
 func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil int64, spends []*utxo.Spend, height uint32) (released []aeropruner.LoserParent, mayLand bool, err error) {
 	done := make(map[chainhash.Hash]struct{})
@@ -894,7 +895,7 @@ func (s *Store) unlistLoser(ctx context.Context, hash *chainhash.Hash, holdUntil
 			return opErr
 		})
 		if writeErr != nil {
-			if errors.Is(writeErr, aerospike.ErrKeyNotFound) {
+			if errors.Is(writeErr, aerospike.ErrKeyNotFound) || hasResultCode(writeErr, types.BIN_TYPE_ERROR) {
 				continue
 			}
 

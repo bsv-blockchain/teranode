@@ -1329,6 +1329,12 @@ func TestPrunerKeepsALoserWhoseListIsFullAtLanes(t *testing.T) {
 	require.NoError(t, f.client.PutBins(nil, keyOf(unlisted), aerospike.NewBin(listBin, "not a list")))
 	f.prune()
 	f.requireKept(unlisted, unlistedPosition, "the loser whose list is no list")
+
+	// A parent whose list is no list holds no name, so it does not stop the removal of its child.
+	unreadable, orphan, _ := f.dueLoser(1)
+	require.NoError(t, f.client.PutBins(nil, keyOf(unreadable), aerospike.NewBin(listBin, "not a list")))
+	f.prune()
+	f.requireRemoved(orphan, "the loser whose parent has no list")
 }
 
 // A loser with outputs on page records carries the flag on every page, loses no page behind when it
