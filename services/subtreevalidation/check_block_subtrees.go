@@ -1003,8 +1003,9 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 }
 
 // holdCachedLosers holds the conflicting transactions of the cached subtrees from the pruner before
-// they are judged, and returns them less those no longer in the store, which are skipped like a
-// record the probe did not find. It does nothing on a store that does not hold losers.
+// they are judged, and returns them less those with no record or one that is being removed, which
+// are skipped like a record the probe did not find. It does nothing on a store that does not hold
+// losers.
 func (u *Server) holdCachedLosers(ctx context.Context, block *model.Block, conflicting []chainhash.Hash) ([]chainhash.Hash, error) {
 	if len(conflicting) == 0 {
 		return conflicting, nil
@@ -1027,7 +1028,7 @@ func (u *Server) holdCachedLosers(ctx context.Context, block *model.Block, confl
 	// as the chain advances and only on old records, so a refusal of the next block would have
 	// nothing to end it. This check only judges; the steps that change records hold for themselves.
 	for _, txHash := range unfinished {
-		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] checking a cached-subtree conflict whose record is unfinished or being removed",
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] checking a cached-subtree conflict whose record is unfinished",
 			block.Hash().String(), txHash.String())
 	}
 
@@ -1036,7 +1037,7 @@ func (u *Server) holdCachedLosers(ctx context.Context, block *model.Block, confl
 	}
 
 	for _, txHash := range gone {
-		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree conflict: it is no longer in the store, skipping",
+		u.logger.Warnf("[CheckBlockSubtrees][%s][%s] cannot check cached-subtree conflict: its record is gone or being removed, skipping",
 			block.Hash().String(), txHash.String())
 	}
 
