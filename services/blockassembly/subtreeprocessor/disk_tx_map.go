@@ -151,6 +151,7 @@ type payloadLog struct {
 type DiskTxMap struct {
 	shards    [numIndexShards]indexShard
 	gen       atomic.Pointer[generation] // nil once closed
+	readers   txMapReaders
 	basePaths []string
 	prefix    string
 
@@ -1208,14 +1209,23 @@ func (m *DiskTxMap) SetBatch(txs []*utxostore.UnminedTransaction) {
 // rather than assume this succeeded - resetSubtreeState does, and fails the
 // block instead of installing a half that is still populated.
 func (m *DiskTxMap) Clear() {
+	m.readers.op.Lock()
+	defer m.readers.op.Unlock()
+
+	m.recordErr(m.rotateLocked())
+}
+
+// rotateLocked is Clear for a caller that holds readers.op. It returns the failure that left the map
+// unchanged instead of recording it.
+func (m *DiskTxMap) rotateLocked() error {
 	old := m.gen.Load()
 
 	g, err := m.openGeneration(old.parity ^ 1)
 	if err != nil {
-		m.recordErr(errors.NewStorageError("disk tx map: rotating to a fresh generation", err))
-		return
+		return errors.NewStorageError("disk tx map: rotating to a fresh generation", err)
 	}
 
+	m.readers.endLocked()
 	m.retire(old, g)
 
 	// Reuse the old generation's buffers: nothing reads or writes old any
@@ -1233,6 +1243,8 @@ func (m *DiskTxMap) Clear() {
 	if err = closeGeneration(old); err != nil {
 		m.recordCloseWarn(errors.NewStorageError("disk tx map: discarding previous generation", err))
 	}
+
+	return nil
 }
 
 // retire empties the index, installs next (nil on Close) in place of old, and
@@ -1358,6 +1370,16 @@ func (m *DiskTxMap) drainSegment(g *generation, logIdx int) {
 // files and directories. The map must not be used afterwards; a read that
 // races Close finds nothing.
 func (m *DiskTxMap) Close() error {
+	m.readers.op.Lock()
+	defer m.readers.op.Unlock()
+
+	return m.closeLocked()
+}
+
+// closeLocked is Close for a caller that holds readers.op.
+func (m *DiskTxMap) closeLocked() error {
+	m.readers.endLocked()
+
 	old := m.gen.Load()
 	if old == nil {
 		return nil

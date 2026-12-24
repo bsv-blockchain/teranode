@@ -105,6 +105,7 @@ type NewSubtreeRequest struct {
 	Release           func()                                                  // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
 
 	superseded *atomic.Bool // set by reset() when the state this request was built from is retired; see Superseded
+	parents    *txMapHold   // the request's claim on ParentTxMap; see ReleaseParentTxMap
 
 	answered func(err error)            // set by a StoreQueue: see Answered
 	settled  func(res StoreResult) bool // set by a StoreQueue: see Settled
@@ -112,11 +113,20 @@ type NewSubtreeRequest struct {
 }
 
 // Done tells the processor the work for this request has ended, so the subtree it held
-// mapped for the store can be closed.
+// mapped for the store can be closed and ParentTxMap emptied.
 func (r NewSubtreeRequest) Done() {
+	r.ReleaseParentTxMap()
+
 	if r.Release != nil {
 		r.Release()
 	}
+}
+
+// ReleaseParentTxMap tells the processor this request will not read ParentTxMap again, so a map
+// the processor has finished with can be emptied before the request's writes end. Calling it again
+// does nothing.
+func (r NewSubtreeRequest) ReleaseParentTxMap() {
+	r.parents.release()
 }
 
 // moveBlockRequest represents a request to move a block in the chain.
@@ -676,9 +686,10 @@ type SubtreeProcessor struct {
 	reorgPendingD1 []chainhash.Hash
 
 	// diskTxMapShadow is the inactive half of the double-buffered disk-backed
-	// currentTxMap, mirroring currentTxMapShadow for the in-memory path. It is
-	// always empty while inactive: resetSubtreeState swaps it in, and the commit
-	// point (clearCurrentTxMapShadow) empties the half that was just retired.
+	// currentTxMap, mirroring currentTxMapShadow for the in-memory path.
+	// resetSubtreeState swaps it in. After the commit point
+	// (clearCurrentTxMapShadow) it holds entries only while store requests have
+	// yet to read them; resetSubtreeState empties it before swapping it in.
 	//
 	// The double buffer is load-bearing, not an optimisation. moveForwardBlock
 	// captures currentTxMap, calls resetSubtreeState, and only afterwards reads
@@ -711,6 +722,12 @@ type SubtreeProcessor struct {
 	// be dropped for the GC — reorgBlocks closes them once the reorg commits or
 	// rolls back and the surviving map is known.
 	diskTxMapRetired []*DiskTxMap
+
+	// diskTxMapHeld holds retired disk maps that store requests have yet to read.
+	// The last of them closes its map; resetSubtreeState, reset, Stop and a
+	// rolled-back reorg close what is left. Only the processing goroutine
+	// touches the list.
+	diskTxMapHeld []*DiskTxMap
 
 	// diskTxMapResetRequested is set by requestReset when a post-commit disk
 	// tx map storage error is observed: the write is already applied (its
@@ -746,7 +763,8 @@ type SubtreeProcessor struct {
 	// currentTxMapShadow is the inactive half of a double-buffered currentTxMap
 	// used to avoid per-block 4096-shard SyncedMap allocations in
 	// resetSubtreeState. nil when diskTxMap is in use — that path double-buffers
-	// with diskTxMapShadow instead.
+	// with diskTxMapShadow instead. After the commit point it holds entries only
+	// while store requests have yet to read them (tx_map_readers.go).
 	currentTxMapShadow *SplitTxInpointsMap
 
 	// splitMapBuckets is the bucket count used for the in-memory
@@ -1192,6 +1210,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						send := NewSubtreeRequest{
 							Subtree:     incompleteSubtree,
 							ParentTxMap: stp.currentTxMap,
+							parents:     stp.holdParentTxMap(stp.currentTxMap),
 							superseded:  stp.supersedeToken(),
 							DeletedTxs:  stp.deletedTxs,
 							ErrChan:     make(chan error),
@@ -1403,6 +1422,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						send := NewSubtreeRequest{
 							Subtree:     incompleteSubtree,
 							ParentTxMap: stp.currentTxMap,
+							parents:     stp.holdParentTxMap(stp.currentTxMap),
 							superseded:  stp.supersedeToken(),
 							DeletedTxs:  stp.deletedTxs,
 							ErrChan:     make(chan error),
@@ -1772,6 +1792,7 @@ func (stp *SubtreeProcessor) storeIncompleteSnapshot(ctx context.Context, incomp
 	send := NewSubtreeRequest{
 		Subtree:     incompleteSubtree,
 		ParentTxMap: parentTxMap,
+		parents:     stp.holdParentTxMap(parentTxMap),
 		superseded:  stp.supersedeToken(),
 		ErrChan:     make(chan error, 1),
 		Class:       StoreClassSnapshot,
@@ -1818,11 +1839,27 @@ func (stp *SubtreeProcessor) snapshotStored(result chan StoreResult) bool {
 type afterBlockSnapshot struct {
 	data        *PrecomputedMiningData
 	parentTxMap TxInpointsMap // captured on the processing goroutine
+	parents     *txMapMark    // what parentTxMap held when it was captured
+	superseded  *atomic.Bool  // the reset token of the state it was captured from
 
 	mu            sync.Mutex // guards pending, pendingResult and stored
 	pending       chan error // ErrChan of the store request in flight, if any
 	pendingResult chan StoreResult
 	stored        bool
+}
+
+// newAfterBlockSnapshot is the snapshot of data over the current tx map. It marks what the map holds
+// now without claiming it, so that a snapshot no caller asks for holds nothing. If the map has been
+// emptied, or the store requests superseded, by the time one does, the request reports it. It runs on
+// the processing goroutine.
+func (stp *SubtreeProcessor) newAfterBlockSnapshot(data *PrecomputedMiningData) *afterBlockSnapshot {
+	snapshot := &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap, superseded: stp.supersedeToken()}
+
+	if counted, ok := stp.currentTxMap.(countedTxMap); ok && stp.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta {
+		snapshot.parents = counted.mark()
+	}
+
+	return snapshot
 }
 
 // storeOnce stores (and announces) the snapshot unless it already is,
@@ -1846,6 +1883,8 @@ func (a *afterBlockSnapshot) storeOnce(ctx context.Context, stp *SubtreeProcesso
 		send := NewSubtreeRequest{
 			Subtree:     a.data.Subtrees[0],
 			ParentTxMap: a.parentTxMap,
+			parents:     a.parents.hold(),
+			superseded:  a.superseded,
 			ErrChan:     make(chan error, 1), // the worker never blocks on a caller that gave up
 			Class:       StoreClassSnapshot,
 		}
@@ -2263,6 +2302,11 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 
 		return errors.NewProcessingError("[SubtreeProcessor][reset] tx map still holds %d entries after clear, refusing to reload on top of stale state", remaining)
 	}
+
+	// The retired half, and any retired disk map, go too: the store requests that
+	// hold them are superseded above.
+	stp.reclaimTxMapShadow("reset_clear")
+	stp.closeHeldDiskTxMaps()
 
 	// A successful rotation commits the reset. It may move back any block and reload from the
 	// UTXO store, so no kept block set is known to still hold mined transactions only.
@@ -3736,12 +3780,15 @@ func (stp *SubtreeProcessor) sendNewSubtreeUntil(ctx context.Context, req NewSub
 		return nil
 	}
 
+	// a request that is not sent will not read its parent map
 	select {
 	case stp.newSubtreeChan <- req:
 		return nil
 	case <-expired:
+		req.ReleaseParentTxMap()
 		return errSendDeadline
 	case <-ctx.Done():
+		req.ReleaseParentTxMap()
 		return ctx.Err()
 	}
 }
@@ -3836,6 +3883,7 @@ func (stp *SubtreeProcessor) processCompleteSubtreeCtx(sendCtx context.Context, 
 	req := NewSubtreeRequest{
 		Subtree:          oldSubtree,
 		ParentTxMap:      stp.currentTxMap,
+		parents:          stp.holdParentTxMap(stp.currentTxMap),
 		superseded:       stp.supersedeToken(),
 		DeletedTxs:       stp.deletedTxs,
 		SkipNotification: skipNotification,
@@ -5108,6 +5156,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 		req := NewSubtreeRequest{
 			Subtree:     subtree,
 			ParentTxMap: stp.currentTxMap,
+			parents:     stp.holdParentTxMap(stp.currentTxMap),
 			superseded:  stp.supersedeToken(),
 			DeletedTxs:  stp.deletedTxs,
 			ErrChan:     errChs[i],
@@ -5949,7 +5998,7 @@ func (stp *SubtreeProcessor) handleMoveForwardRequest(processorCtx context.Conte
 		if drain != nil {
 			var snapshot *afterBlockSnapshot
 			if data := stp.incompleteSubtreeSnapshot(); data != nil {
-				snapshot = &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap}
+				snapshot = stp.newAfterBlockSnapshot(data)
 			}
 
 			stp.afterBlockMiningData.Store(snapshot)
@@ -8597,12 +8646,12 @@ func (stp *SubtreeProcessor) processConflictingTransactions(ctx context.Context,
 // For the in-memory currentTxMap path, we swap the active map with a
 // pre-allocated shadow rather than allocating a fresh one. The newly-active
 // (freshly-current) map is empty because moveForwardBlock's commit path
-// Clear()ed it after the previous block was processed (or it was empty since
-// constructor time). The just-deactivated map (now in currentTxMapShadow)
-// still holds the previous block's contents, which is exactly what callers
-// who captured a pointer before reset need to read from. The shadow is
-// Clear()ed at moveForwardBlock commit, after readers are guaranteed to have
-// finished — see swapCurrentTxMapBack for the rollback inverse.
+// Clear()ed it after the previous block was processed, or it is cleared here
+// (or it was empty since constructor time). The just-deactivated map (now in
+// currentTxMapShadow) still holds the previous block's contents, which is
+// exactly what callers who captured a pointer before reset need to read from.
+// The shadow is Clear()ed at moveForwardBlock commit, or once the store requests
+// that hold it have read it. See swapCurrentTxMapBack for the rollback inverse.
 // newDiskTxMap builds one half of the disk-backed currentTxMap over the
 // configured txMapDirs. Each call creates its own generation of log files per disk,
 // named "<prefix>-disk<N>-<UnixNano>-<pid>", so halves never share storage.
@@ -8615,11 +8664,16 @@ func (stp *SubtreeProcessor) newDiskTxMap(prefix string) (*DiskTxMap, error) {
 
 // finishReorgDiskTxMaps releases the disk maps a reorg allocated. By the time it
 // runs the reorg has either committed or rolled back, so the surviving map is
-// whichever currentTxMap now points at and every other one can go.
+// whichever currentTxMap now points at and every other one can go. At most one
+// of those others stays open for the store requests that have yet to read it,
+// and after a rollback none does.
 func (stp *SubtreeProcessor) finishReorgDiskTxMaps() {
 	if stp.diskTxMap == nil {
 		return
 	}
+
+	// Read before the anchor is forgotten: the anchor is current again when a rollback put it back.
+	rolledBack := stp.currentTxMap == stp.diskTxMapAnchor
 
 	// Both the last iteration's map and the anchor are candidates, and exactly
 	// one of them is what currentTxMap now points at: the anchor if a catch-up
@@ -8639,14 +8693,25 @@ func (stp *SubtreeProcessor) finishReorgDiskTxMaps() {
 		stp.diskTxMap = surviving
 	}
 
-	stp.closeRetiredDiskTxMaps()
+	if rolledBack {
+		// no map the failed reorg filled is kept: its requests are abandoned with it
+		stp.closeRetiredDiskTxMaps(false)
+		stp.closeHeldDiskTxMaps()
+
+		return
+	}
+
+	// diskTxMapHeld holds the last step's input when its stores were still queued at its commit, and
+	// the other retired maps then close now. With none held, a catch-up's anchor, which in a catch-up
+	// of one block is that input, waits for its last reader.
+	stp.closeRetiredDiskTxMaps(len(stp.diskTxMapHeld) > 0)
 }
 
 // diskTxMapStats combines the gauges for the whole double buffer: index memory
 // and bytes written are summed over both halves, since a half that still holds
-// the previous block (until the commit point clears it) holds its RAM too.
-// Entries come from the active half only: the shadow is empty by invariant,
-// and double-counting it would make the entry gauge meaningless.
+// the previous block (until it is emptied) holds its RAM too, as does a retired
+// map store requests still hold. Entries come from the active half only:
+// counting the others would make the entry gauge meaningless.
 func (stp *SubtreeProcessor) diskTxMapStats() DiskMapStats {
 	stats := stp.diskTxMap.Stats()
 
@@ -8656,46 +8721,62 @@ func (stp *SubtreeProcessor) diskTxMapStats() DiskMapStats {
 		stats.DiskBytesWritten += shadow.DiskBytesWritten
 	}
 
+	for _, held := range stp.diskTxMapHeld {
+		stats.IndexMemBytes += held.Stats().IndexMemBytes
+	}
+
 	return stats
 }
 
 // closeRetiredDiskTxMaps closes and forgets every disk map displaced by the
-// fresh-allocation path, releasing their log directories. Safe to call when
-// none are outstanding.
-//
-// A retired map is being discarded either way, so any error it recorded (or
-// hits during Close) cannot be undone by failing this call -
-// there is nothing left to roll back to. Log and count it instead of
-// recordErr-ing it onto the surviving map, which would let it resurface later
-// misattributed to whatever operation next checks the map's pending error.
-func (stp *SubtreeProcessor) closeRetiredDiskTxMaps() {
+// fresh-allocation path, releasing their log directories. With now false, a map
+// that store requests have yet to read moves to diskTxMapHeld instead, and is
+// closed by the last of them; with now true it is closed at once, which
+// supersedes those requests. Safe to call when none are outstanding.
+func (stp *SubtreeProcessor) closeRetiredDiskTxMaps(now bool) {
 	for _, retired := range stp.diskTxMapRetired {
 		if retired == nil || retired == stp.diskTxMap || retired == stp.diskTxMapShadow {
 			continue
 		}
 
-		closeErr := retired.Close()
-		takeErr := retired.TakeErr()
-
-		// errors.Join here (not a []error slice) so build the argument list
-		// ourselves, skipping nils: teranode/errors.Join calls Error() on
-		// every argument after the first once the first is a non-nil *Error,
-		// without a nil check, and panics if one of them is a nil error.
-		var errs []error
-		if takeErr != nil {
-			errs = append(errs, takeErr)
+		if now {
+			stp.logRetiredDiskTxMapClose(retired, retired.Close())
+			continue
 		}
 
-		if closeErr != nil {
-			errs = append(errs, closeErr)
-		}
-
-		if mapErr := errors.Join(errs...); mapErr != nil {
-			stp.logDiskTxMapErr("closeRetiredDiskTxMaps", mapErr)
+		closed := retired.readers.emptyWhenUnused(func(bool) {
+			stp.logRetiredDiskTxMapClose(retired, retired.closeLocked())
+		})
+		if !closed {
+			stp.diskTxMapHeld = append(stp.diskTxMapHeld, retired)
 		}
 	}
 
 	stp.diskTxMapRetired = nil
+}
+
+// closeHeldDiskTxMaps closes the retired maps store requests still hold, which
+// supersedes those requests. A map its last reader has closed is left alone.
+func (stp *SubtreeProcessor) closeHeldDiskTxMaps() {
+	for _, held := range stp.diskTxMapHeld {
+		stp.logRetiredDiskTxMapClose(held, held.Close())
+	}
+
+	stp.diskTxMapHeld = nil
+}
+
+// logRetiredDiskTxMapClose logs and counts the failures of closing a retired
+// map. It is being discarded either way, so an error it recorded (or hit during
+// Close) cannot be undone by failing a call - there is nothing left to roll
+// back to. Recording it on the surviving map would let it resurface later,
+// misattributed to whatever operation next checks that map's pending error. It
+// may run on a storage worker.
+func (stp *SubtreeProcessor) logRetiredDiskTxMapClose(retired *DiskTxMap, closeErr error) {
+	for _, err := range []error{retired.TakeErr(), closeErr} {
+		if err != nil {
+			stp.logDiskTxMapErr("closeRetiredDiskTxMaps", err)
+		}
+	}
 }
 
 func (stp *SubtreeProcessor) resetSubtreeState(createProperlySizedSubtrees bool) (err error) {
@@ -8714,7 +8795,16 @@ func (stp *SubtreeProcessor) resetSubtreeState(createProperlySizedSubtrees bool)
 
 	if stp.diskTxMap != nil {
 		reportDiskMapStats(stp.diskTxMapStats())
+	}
 
+	// the maps a reorg step retired are needed no longer than to the next step
+	stp.closeHeldDiskTxMaps()
+
+	// Nor is the retired half: this reset swaps it in, or allocates a map beside it (a reorg over
+	// several blocks), and a third populated copy is more memory than a block move may take.
+	stp.reclaimTxMapShadow("resetSubtreeState_clear")
+
+	if stp.diskTxMap != nil {
 		if stp.disableCurrentTxMapPool {
 			// Multi-block reorg: the same reasoning as the in-memory branch
 			// below. A failed step puts back the map it read from, and a failed
@@ -8741,19 +8831,14 @@ func (stp *SubtreeProcessor) resetSubtreeState(createProperlySizedSubtrees bool)
 			stp.diskTxMap = freshMap
 			stp.currentTxMap = freshMap
 		} else {
-			// The incoming half is emptied at the previous block's commit point,
-			// but DiskTxMap.Clear is best-effort: when it cannot open a fresh
-			// generation of log files it leaves the map populated rather than
-			// half-rotated. Verify instead of assuming — a populated half
-			// installed as "fresh" answers Get with the previous block's
-			// inpoints, which is silent corruption rather than a visible error.
-			if stp.diskTxMapShadow.Length() != 0 {
-				stp.diskTxMapShadow.Clear()
-				stp.reportDiskTxMapCloseWarn(stp.diskTxMapShadow, "resetSubtreeState_clear")
-
-				if remaining := stp.diskTxMapShadow.Length(); remaining != 0 {
-					return errors.NewProcessingError("[resetSubtreeState] incoming disk tx map half still holds %d entries after clear, refusing to install it as the current map", remaining)
-				}
+			// The incoming half still holds entries when its clear above failed:
+			// DiskTxMap.Clear is best-effort, and when it cannot open a fresh generation of log
+			// files it leaves the map populated rather than half-rotated. Verify
+			// instead of assuming: a populated half installed as "fresh" answers
+			// Get with the previous block's inpoints, which is silent corruption
+			// rather than a visible error.
+			if remaining := stp.diskTxMapShadow.Length(); remaining != 0 {
+				return errors.NewProcessingError("[resetSubtreeState] incoming disk tx map half still holds %d entries after clear, refusing to install it as the current map", remaining)
 			}
 
 			// Swap the halves. The retired half keeps the entries the caller
@@ -9262,11 +9347,12 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("moveForwardBlock_postDequeue")
 
-	// Commit point of moveForwardBlock: any captured pointer to the old
-	// currentTxMap (now in currentTxMapShadow) is guaranteed unused. Empty
-	// the shadow in place so the next resetSubtreeState swap exposes a
-	// clean slate - or, when deferring, hand that and the queue drain to the
-	// caller, which runs them after it has answered (see deferredBlockDrain).
+	// Commit point of moveForwardBlock: the processor is done with the old
+	// currentTxMap (now in currentTxMapShadow). Only queued store requests may
+	// still read it. Empty the shadow, at once or when they have read it, so the
+	// next resetSubtreeState swap exposes a clean slate - or, when deferring,
+	// hand that and the queue drain to the caller, which runs them after it has
+	// answered (see deferredBlockDrain).
 	stepCommitted = true
 	stp.finishCapWalk(block)
 
@@ -9348,19 +9434,27 @@ func (stp *SubtreeProcessor) swapCurrentTxMapBack() {
 		stp.diskTxMap, stp.diskTxMapShadow = stp.diskTxMapShadow, stp.diskTxMap
 		stp.currentTxMap = stp.diskTxMap
 
+		// a map that is current again must not be emptied by a store request's release
+		stp.diskTxMap.readers.cancelEmpty()
+
 		return
 	}
 
 	stp.currentTxMap.(*SplitTxInpointsMap).Clear()
 
 	stp.currentTxMap, stp.currentTxMapShadow = stp.currentTxMapShadow, stp.currentTxMap.(*SplitTxInpointsMap)
+
+	// as above; an empty waits here only if the block had committed
+	stp.currentTxMap.(*SplitTxInpointsMap).readers.cancelEmpty()
 }
 
 // clearCurrentTxMapShadow empties the inactive half of the double-buffered
 // currentTxMap, leaving it ready to become "current" on the next reset. This is
-// the commit point: it must not run until every captured pointer to the retired
-// half is known to be unused, because that half is what processRemainderTxHashes
-// reads. No-op when the pool is disabled (multi-block reorg).
+// the commit point: it must not run until the processor is done with the retired
+// half, because that half is what processRemainderTxHashes reads. Store
+// requests may still hold the half: the last of them empties it then, or the
+// next reset does. With the pool disabled (multi-block reorg) there is no
+// shadow to empty, and the retired disk maps are closed instead.
 // restoreCurrentTxMap puts back the map that was current before
 // resetSubtreeState ran, for the rollback paths that captured it.
 //
@@ -9405,7 +9499,7 @@ func (stp *SubtreeProcessor) clearCurrentTxMapShadow() {
 				stp.diskTxMapAnchor = nil
 			}
 
-			stp.closeRetiredDiskTxMaps()
+			stp.closeRetiredDiskTxMaps(false)
 		}
 
 		return
@@ -9414,17 +9508,13 @@ func (stp *SubtreeProcessor) clearCurrentTxMapShadow() {
 	if stp.diskTxMap != nil {
 		// Rotates the retired half to a fresh generation of log files and closes the
 		// old one, so the volume returns to holding a single populated map.
-		stp.diskTxMapShadow.Clear()
-		stp.reportDiskTxMapCloseWarn(stp.diskTxMapShadow, "clearCurrentTxMapShadow_clear")
-
-		if remaining := stp.diskTxMapShadow.Length(); remaining != 0 {
-			stp.logger.Warnf("[clearCurrentTxMapShadow] retired disk tx map half still holds %d entries after clear, the next block reset will retry and fail the block if it cannot empty it", remaining)
-		}
+		stp.emptyDiskTxMapWhenUnused(stp.diskTxMapShadow)
 
 		return
 	}
 
-	stp.currentTxMapShadow.Clear()
+	shadow := stp.currentTxMapShadow
+	shadow.readers.emptyWhenUnused(func(bool) { shadow.clearLocked() })
 }
 
 func (stp *SubtreeProcessor) waitForBlockBeingMined(ctx context.Context, blockHash *chainhash.Hash) (bool, error) {
@@ -10571,6 +10661,7 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 		req := NewSubtreeRequest{
 			Subtree:           oldSubtree,
 			ParentTxMap:       stp.currentTxMap,
+			parents:           stp.holdParentTxMap(stp.currentTxMap),
 			superseded:        stp.supersedeToken(),
 			DeletedTxs:        stp.deletedTxs,
 			SkipNotification:  skipNotification,
@@ -11799,7 +11890,8 @@ func (stp *SubtreeProcessor) Stop(ctx context.Context) {
 		// Storage errors still pending at shutdown have no operation left to fail.
 		stp.drainAndLogDiskTxMapErr("stop")
 
-		stp.closeRetiredDiskTxMaps()
+		stp.closeRetiredDiskTxMaps(false)
+		stp.closeHeldDiskTxMaps()
 	})
 }
 

@@ -233,6 +233,8 @@ func TestMoveForwardBlock_RemainderKeepsInpointsExactly(t *testing.T) {
 
 			go func() {
 				for req := range newSubtreeChan {
+					req.Done()
+
 					if req.ErrChan != nil {
 						req.ErrChan <- nil
 					}

@@ -401,6 +401,16 @@ func TestReorgScenario_FastPathDispatcherAnswersBeforeTheDrainRuns(t *testing.T)
 			cfg := smallScenarioConfig()
 			cfg.subtreeSize = tt.subtreeSize
 
+			sent := make(chan NewSubtreeRequest, 1024)
+			cfg.storeConsumer = func(req NewSubtreeRequest) {
+				select {
+				case sent <- req:
+				default:
+				}
+
+				answerStored(req)
+			}
+
 			sc, _ := newDeferredDrainScenarioWith(t, cfg)
 
 			held, release := make(chan struct{}), make(chan struct{})
@@ -454,6 +464,27 @@ func TestReorgScenario_FastPathDispatcherAnswersBeforeTheDrainRuns(t *testing.T)
 
 			for _, id := range arrivals {
 				require.Contains(t, hashes, sc.hash(id))
+			}
+
+			if incomplete == nil {
+				return
+			}
+
+			// the store of the copy served above has not ended, so emptying its map supersedes it
+			for {
+				select {
+				case req := <-sent:
+					if req.Subtree != incomplete.Subtrees[0] {
+						continue
+					}
+
+					req.ParentTxMap.Clear()
+					require.True(t, req.Superseded(), "the copy's request does not claim the tx map it carries")
+
+					return
+				default:
+					t.Fatal("the served copy was not sent to the store")
+				}
 			}
 		})
 	}
