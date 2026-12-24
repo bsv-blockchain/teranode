@@ -116,7 +116,7 @@ The key, `ukey`, is the first 12 bytes of the transaction id followed by the out
 
 | Table | What it is for |
 |---|---|
-| `tx_body_carry` | The body of a transaction that still waits to be mined when its `tx_body` partition drops. A waiting transaction can still be mined, and the block persister needs its bytes then |
+| `tx_body_carry` | The body of a transaction that still waits to be mined when its `tx_body` partition drops. A waiting transaction can still be mined, and the block persister needs its bytes then. It also holds the bodies of transactions mined recently, and at `lanes` of those that still have an identity row |
 | `preserved_parent` | A copy of the containment row of a parent that an old unmined child still needs, kept past the `tx_mined` partition that held it |
 | `conflict_children` | "Child C lost a double spend on parent P". Keyed on the parent's id, because a contested parent is often mined and has no identity row |
 | `conflict_intents` | A write-ahead log for conflict resolution: written before the first change, removed after the last, replayed at startup |
@@ -191,6 +191,8 @@ A transaction in none of these is not found. That is the correct answer past the
 
 ## 9. The stamp: giving a UTXO its block
 
+At `utxostore_laneMigration=lanes` the stamp does not run (section 13). The rest of this section is about the other settings.
+
 A UTXO created by the mempool path starts with "no block yet". It gets its block later, and only once, from **the stamp**.
 
 Why so late? Near the tip, the chain can change: a block can lose a reorg, and the same transaction can be in competing blocks. A block written onto a UTXO early would sometimes be the loser, and block validation would then reject a valid block. The stamp waits until the answer cannot change.
@@ -213,12 +215,12 @@ The pruner service calls the store's `Prune` once per block. Each step is a `DRO
 
 1. **Bodies.** Drop `tx_body` partitions more than 288 blocks below the pruner height. With the default trigger, `pruner_block_trigger = OnBlockPersisted`, the pruner height is the block persister's archived height, so a body is never dropped before the persister has used it. With `OnBlockMined`, which is for a node without a block persister, it is the height of the block just mined, and bodies drop 288 blocks below the tip. Before the drop, the body of each transaction that still waits to be mined is copied to `tx_body_carry`. A carried body leaves when its transaction has been mined for 288 blocks.
 2. **Undo copies.** Drop `spend_journal` and `conflict_children` partitions older than `utxostore_spendJournalRetentionBlocks` (default 288). Before the drop, the undo copies of transactions that wait to be mined, or that were mined recently, are **moved** to a newer partition. A shallow reorg can still take such a transaction's block away, and its coins must then come back.
-3. **Containment.** Drop a `tx_mined` partition when all four hold: the stamp completed it; the longest an undo copy can live has passed since the height in its completion record, which is the journal retention plus one partition, 576 blocks at the default retention of 288; no undo partition from before the stamp is still attached; and no identity row still points into it.
+3. **Containment.** Drop a `tx_mined` partition when all four hold: the stamp completed it; the longest an undo copy can live has passed since the height in its completion record, which is the journal retention plus one partition, 576 blocks at the default retention of 288; no undo partition from before the stamp is still attached; and no identity row still points into it. At `lanes` a partition that no stamp completed counts as completed when an on-time stamp would have completed it, and the identity-row condition does not apply.
 4. **Index rebuild.** Rebuild the most bloated UTXO index partition, at most one per block.
 
 The pruner also preserves the parents of old unmined transactions (`preserved_parent`) and expires those copies, through the same two calls the aerospike store uses.
 
-The store refuses to start with `pruner_skipDuringCatchup=true`. On this store the pruner also drives the stamp and every reclaim, and without them the disk fills during catch-up.
+The store refuses to start with `pruner_skipDuringCatchup=true`. On this store the pruner also drives the stamp (below `lanes`) and every reclaim, and without them the disk fills during catch-up.
 
 ## 11. Reorgs, unspends and conflicts
 
@@ -246,15 +248,16 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 | `utxostore_skipTxBodyBelowCheckpoint` | off | Below the highest checkpoint, keep no body. Saves most of the write volume during sync |
 | `utxostore_spendJournalRetentionBlocks` | 0 | How long undo copies stay. 0 follows the UTXO store retention R. At most five retentions (1,440 at 288) |
 | `utxostore_allowRetentionBelowReorgDepth` | off | Start even when the retention puts the journal retention or the stamp depth below the reorg depth the node accepts. For scaling networks only |
-| `utxostore_retainWindowsIndefinitely` | off | Keep every partition, for an archive node. The stamp still runs |
+| `utxostore_retainWindowsIndefinitely` | off | Keep every partition, for an archive node. The stamp still runs below `lanes` |
 
 The store needs a **new database**. A schema check at startup refuses a database from an earlier layout, and there is no migration. Every connection uses `plan_cache_mode = force_custom_plan`, so PostgreSQL plans each statement with its real parameters; several statements depend on that to skip partitions.
 
-**At `utxostore_laneMigration=lanes`.** Each new transaction carries a lane position, the 8-byte place it took in one of the node's lanes, and at `lanes` block validation records a block's transactions as lane rows in the blockchain store instead of writing the block onto each record. utxoset runs there, with three changes:
+**At `utxostore_laneMigration=lanes`.** Each new transaction carries a lane position, the 8-byte place it took in one of the node's lanes, and at `lanes` block validation records a block's transactions as lane rows in the blockchain store instead of writing the block onto each record. utxoset runs there, with four changes:
 
 - **No new containment above the checkpoint.** `SetMinedMulti` refuses, so mining at `lanes` writes no `tx_mined` row. `MarkTransactionsOnLongestChain` leaves the unmined marker as it is.
-- **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each waiting identity row created below the drop bound by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least the lane depth (`settings.LaneDepth`: the larger of the UTXO store retention and the coinbase maturity, 288 blocks by default) below the index's tip. A settled row still stays while it is locked, while it was created less than the retention below the pruner height, or while the journal recorded one of the spends it made less than the retention below it. Every row that stays has its body carried, and the journal's copy-forward carries the spends of the rows that stay. With no ready lane index the pruner keeps every row and logs a warning.
-- **A retired transaction answers with no block while a UTXO or an undo copy of it remains.** `Get` answers it from those, and `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
+- **No stamp.** The pruner service starts no stamp worker and creates no `tx_mined` partition ahead. The prune pass refreshes the planner statistics instead, on its first run and then once every 288 blocks.
+- **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each identity row created below the drop bound, waiting or mined before the move to `lanes`, by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least the lane depth (`settings.LaneDepth`: the larger of the UTXO store retention and the coinbase maturity, 288 blocks by default) below the index's tip. A settled row still stays while it is locked, while it was created less than the retention below the pruner height, or while the journal recorded one of the spends it made less than the retention below it. At `lanes` the identity row, not the unmined marker, keeps a transaction's data. Every row that stays has its body carried, a carried body is kept while its row exists, and the journal's copy-forward carries the spends of every identity row but a coinbase's. That covers a transaction mined at `shadow`, whose marker is clear, if its block later leaves the chain. With no ready lane index the pruner keeps every row, carries every body and logs a warning. The running cap's lock (`LockUnmined`) takes every listed row here too, marked or not.
+- **A retired transaction with no recent containment row answers with no block while a UTXO of it remains.** With only an undo copy left, `Get` can still name its block from `tx_mined` until that partition drops. `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
 
 Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `utxostore_useCreateFirstOrder` on. utxoset refuses to open at `lanes` until `teranode-cli prepare-lane-schema` has installed the lane copy columns (`parent_lane_positions`, and `lane_position` on `utxo` and `spend_journal`). Lane input is strict there: without `lane_position` on those two tables every spend of a stored output would be refused, and without `parent_lane_positions` new records would keep no copy of their parents' positions.
 
@@ -301,7 +304,7 @@ Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `
 - **The stamp**: the pass that writes a UTXO's winning block once the block is 288 deep.
 - **The fence**: the height below which no write may change containment, because the stamp has started there.
 - **Netting**: not writing an output as a UTXO when a later transaction in the same list spends it.
-- **Carry**: keeping the body of a waiting transaction after its body partition drops.
+- **Carry**: keeping the body of a transaction after its body partition drops.
 - **Pruner height**: the height the pruner uses to decide what is old. With the default `pruner_block_trigger = OnBlockPersisted` it is the block persister's archived height; with `OnBlockMined` it is the height of the block just mined.
 - **Highest checkpoint**: the last hard-coded block that the node trusts. Below it a reorg is impossible by rule.
 - **Two-phase commit, locked**: a new transaction's outputs are locked until block assembly acknowledges it.

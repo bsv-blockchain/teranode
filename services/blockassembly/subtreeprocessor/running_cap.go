@@ -1216,7 +1216,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	}
 
 	// At lanes no fork block writes a record, so a fork block's mine never releases the validator's
-	// lock early and forkMined (read from block ids, which lanes no longer writes) stays empty.
+	// lock early. forkMined (read from block ids, which lanes no longer writes) then names only a
+	// transaction a block took before the move to lanes, whose lock that mine released.
 	locked, forkMined, mined, err := stp.capLockUnmined(ctx, pending, func(hash chainhash.Hash) uint64 { return positions[hash] }, false)
 	if err != nil {
 		stp.capLockFailedAt.Store(int64(time.Since(capLockClock)))
