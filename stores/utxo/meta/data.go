@@ -130,9 +130,9 @@ type Data struct {
 	// utxostore_laneMigration lanes (LaneCacheBytesInto) carries it.
 	//
 	// Nil means the read found no copy, not that none exists anywhere. A record
-	// has none when it was created before lanes, on utxoset as mined at or below
-	// the checkpoint, or on Aerospike with more parents than the store keeps a
-	// copy for. A read also answers nil for a stored value it cannot decode, on a
+	// has none when it was created before lanes, or on utxoset as mined at or
+	// below the checkpoint. A read also answers nil for a stored value the SQL or
+	// utxoset store cannot decode (on Aerospike that is the read's error), on a
 	// database without the column, and on utxoset when a coin row or an undo copy
 	// answers, which carry none.
 	ParentLanePositions []uint64 `json:"parentLanePositions,omitempty"`

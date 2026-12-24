@@ -1236,3 +1236,129 @@ func TestPrunerRemovesTheParentListParts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, unminedWant, stored[0].Parents)
 }
+
+// Get and BatchDecorate return a record's whole parent list, or for a bin they cannot read whole an
+// error on that record alone: a caller counts positions against parents, so never nil or a part.
+func TestGetAndBatchDecorateReadTheWholeParentList(t *testing.T) {
+	tSettings := laneShadowTestSettings(t)
+	client, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	const limit = 2
+
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(limit))
+
+	create := func(t *testing.T, seed uint32, parents int) (*chainhash.Hash, []*bt.Tx, []uint64) {
+		t.Helper()
+
+		child, stored, want := wideChild(t, ctx, client, store, seed, parents, 1)
+		_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(9, uint64(seed))),
+			utxo.WithParentLanePositions(want))
+		require.NoError(t, err)
+
+		if parents > limit {
+			requireLaneParts(t, client, store, child, limit, 0, want)
+		}
+
+		return child.TxIDChainHash(), stored, want
+	}
+
+	txid, _, want := create(t, 7_000, 5)
+	wide, _, wideWant := create(t, 7_100, 5)
+	inline, parents, inlineWant := create(t, 7_200, limit)
+	absent := parents[0].TxIDChainHash()
+
+	named := []fields.FieldName{fields.TxInpoints, fields.ParentLanePositions}
+
+	decorate := func(t *testing.T, names []fields.FieldName, hashes ...*chainhash.Hash) []*utxo.UnresolvedMetaData {
+		t.Helper()
+
+		items := make([]*utxo.UnresolvedMetaData, len(hashes))
+		for i, hash := range hashes {
+			items[i] = &utxo.UnresolvedMetaData{Hash: *hash}
+		}
+
+		require.NoError(t, store.BatchDecorate(ctx, items, names...))
+
+		return items
+	}
+
+	t.Run("whole, inline and absent", func(t *testing.T) {
+		hashes := []*chainhash.Hash{txid, inline, absent, txid}
+		wants := [][]uint64{want, inlineWant, nil, want}
+
+		items := decorate(t, named, hashes...)
+
+		for i, hash := range hashes {
+			got, err := store.Get(ctx, hash, named...)
+			require.NoError(t, err, "record %d", i)
+			require.Equal(t, wants[i], got.ParentLanePositions, "Get of record %d", i)
+
+			require.NoError(t, items[i].Err, "record %d", i)
+			require.Equal(t, wants[i], items[i].Data.ParentLanePositions, "BatchDecorate of record %d", i)
+		}
+	})
+
+	master := masterRecordKey(t, store, txid)
+	put := func(key *aerospike.Key, value interface{}) func(t *testing.T) {
+		return func(t *testing.T) {
+			require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.ParentLanePositions.String(): value}))
+		}
+	}
+	part := lanePartKey(t, store, txid, 0, 1)
+
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T)
+	}{
+		{"the bin is not a list", put(master, "positions")},
+		{"an entry is not an integer", put(master, []interface{}{1, "two"})},
+		{"the marker is malformed", put(master, []interface{}{0, 3})},
+		{"a part is missing", func(t *testing.T) {
+			_, err := client.Delete(nil, part)
+			require.NoError(t, err)
+		}},
+		{"a part holds no list", put(part, "positions")},
+		{"the parts hold fewer entries than the marker names", put(master, []interface{}{0, 3, 6, 0})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeLaneParts(t, client, store, txid, limit, want)
+			tc.damage(t)
+
+			requireUnreadable := func(t *testing.T, err error) {
+				t.Helper()
+
+				require.ErrorContains(t, err, "could not read the parent lane positions")
+				require.True(t, errors.Is(err, errors.ErrStorageError), "%v", err)
+				require.False(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
+			}
+
+			_, err := store.Get(ctx, txid, named...)
+			requireUnreadable(t, err)
+
+			items := decorate(t, named, txid, wide, inline, txid)
+
+			for _, bad := range []*utxo.UnresolvedMetaData{items[0], items[3]} {
+				requireUnreadable(t, bad.Err)
+				require.Nil(t, bad.Data.ParentLanePositions)
+			}
+
+			require.NoError(t, items[1].Err)
+			require.Equal(t, wideWant, items[1].Data.ParentLanePositions)
+			require.NoError(t, items[2].Err)
+			require.Equal(t, inlineWant, items[2].Data.ParentLanePositions)
+
+			got, err := store.Get(ctx, txid, fields.TxInpoints)
+			require.NoError(t, err, "a read not naming the list")
+			require.Nil(t, got.ParentLanePositions)
+		})
+	}
+
+	t.Run("an error from a later field is kept", func(t *testing.T) {
+		put(master, "positions")(t)
+		require.NoError(t, client.Put(nil, master, aerospike.BinMap{fields.Fee.String(): nil}))
+
+		items := decorate(t, []fields.FieldName{fields.ParentLanePositions, fields.Fee}, txid)
+		require.ErrorContains(t, items[0].Err, "missing fee")
+	})
+}
