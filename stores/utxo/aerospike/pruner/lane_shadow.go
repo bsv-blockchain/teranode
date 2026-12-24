@@ -814,11 +814,12 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 			continue
 		}
 
-		// Only whether the record owes this input's move, not its whole owed list, which can near
-		// 1 MiB and is read again for each of its parents.
+		// Only whether the record owes this input's move, by its index or the mark of every input, not
+		// its whole owed list, which can near 1 MiB and is read again for each of its parents.
 		ops := []*aerospike.Operation{aerospike.GetBinOp(binLanePos)}
 		if c.entry != nil {
-			ops = append(ops, aerospike.ListGetByValueOp(binSlotMovesOwed, int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])),
+			ops = append(ops, aerospike.ListGetByValueListOp(binSlotMovesOwed,
+				[]interface{}{int(binary.LittleEndian.Uint32(c.entry[2*chainhash.HashSize:])), fields.SlotMovesOwedEveryInput},
 				aerospike.ListReturnTypeCount))
 		}
 

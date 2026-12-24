@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +57,12 @@ type nettedRecorder struct {
 	// onCreate runs after every tentative create, and afterSpend after every spend of inputs.
 	onCreate   func()
 	afterSpend func()
+	// onFinalize runs before every finalize, and dropRepair drops the list's repair of its copies, as
+	// a stop before the list settles does.
+	onFinalize func(tx *bt.Tx)
+	dropRepair bool
+	// repaired is the records the list's settle asked to have repaired.
+	repaired []chainhash.Hash
 
 	mu    sync.Mutex
 	calls []nettedCall
@@ -129,11 +136,401 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 func (r *nettedRecorder) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
 	defer r.record(callFinalize, time.Now())
 
+	if r.onFinalize != nil {
+		r.onFinalize(tx)
+	}
+
 	if r.failFinalize || (r.failFinalizeOf != nil && tx.TxIDChainHash().IsEqual(r.failFinalizeOf)) {
 		return errors.NewStorageError("injected finalize failure")
 	}
 
 	return r.Store.FinalizeTransaction(ctx, tx, attempt, lease)
+}
+
+func (r *nettedRecorder) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
+	r.mu.Lock()
+	r.repaired = append(r.repaired, txids...)
+	r.mu.Unlock()
+
+	if r.dropRepair {
+		return nil
+	}
+
+	return r.Store.RepairParentLanePositions(ctx, txids, own, parents, held)
+}
+
+// listWriteSpy counts, by record, the batch writes of parent lane-position lists a store sends, and
+// fails those of the records set to fail.
+type listWriteSpy struct {
+	mu   sync.Mutex
+	sent map[string]int
+	fail map[string]bool
+}
+
+// watchListWrites sees every batch store sends from here on. store must be the test's own.
+func watchListWrites(client *uaerospike.Client, store *teranode_aerospike.Store) *listWriteSpy {
+	spy := &listWriteSpy{sent: map[string]int{}, fail: map[string]bool{}}
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+		for _, record := range records {
+			write, ok := record.(*aerospike.BatchWrite)
+			if ok && len(write.Ops) == 1 && strings.Contains(fmt.Sprintf("%+v", *write.Ops[0]), fields.ParentLanePositions.String()) &&
+				spy.sees(write.Key) {
+				write.Err = aerospike.ErrTimeout
+
+				continue
+			}
+
+			send = append(send, record)
+		}
+
+		if len(send) == 0 {
+			return nil
+		}
+
+		return client.BatchOperate(policy, send)
+	})
+
+	return spy
+}
+
+// sees counts a write of the record of key and reports whether it is to fail.
+func (s *listWriteSpy) sees(key *aerospike.Key) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sent[string(key.Digest())]++
+
+	return s.fail[string(key.Digest())]
+}
+
+func (s *listWriteSpy) failFor(t *testing.T, store *teranode_aerospike.Store, tx *bt.Tx, fail bool) {
+	t.Helper()
+
+	key := masterRecordKey(t, store, tx.TxIDChainHash())
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.fail[string(key.Digest())] = fail
+}
+
+func (s *listWriteSpy) count(t *testing.T, store *teranode_aerospike.Store, tx *bt.Tx) int {
+	t.Helper()
+
+	key := masterRecordKey(t, store, tx.TxIDChainHash())
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.sent[string(key.Digest())]
+}
+
+// spendingTx returns a transaction of outputs outputs that spends output vouts[i] of parents[i].
+func childSpending(t *testing.T, outputs int, parents []*bt.Tx, vouts []uint32) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+
+	var total uint64
+
+	for i, parent := range parents {
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+			TxIDHash:      parent.TxIDChainHash(),
+			Vout:          vouts[i],
+			LockingScript: parent.Outputs[vouts[i]].LockingScript,
+			Satoshis:      parent.Outputs[vouts[i]].Satoshis,
+		}))
+
+		total += parent.Outputs[vouts[i]].Satoshis
+	}
+
+	// The outputs share what the inputs hold: a create refuses a negative fee.
+	for range outputs {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", total/uint64(outputs))) //nolint:gosec // a small test count
+	}
+
+	return uniqueTx(tx)
+}
+
+// storedParent stores a transaction of outputs outputs at position, as an earlier write left it: a
+// list that repeats it takes another position for it, which no record holds. With more outputs than
+// one record holds, its page records hold no copy of the position.
+func storedParent(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, seed uint32, position uint64, outputs int) *bt.Tx {
+	t.Helper()
+
+	ctx := context.Background()
+	grand := laneParent(t, seed, 1)
+	grand.Outputs[0].Satoshis = 900_000 // enough for many outputs two generations down
+	_, err := store.Create(ctx, grand, 100, utxostore.WithLanePosition(lane.Pack(2, uint64(seed))))
+	require.NoError(t, err)
+
+	parent := childSpending(t, outputs, []*bt.Tx{grand}, []uint32{0})
+	_, err = store.Create(ctx, parent, 100, utxostore.WithLanePosition(position))
+	require.NoError(t, err)
+
+	for page := 1; page*128 < outputs; page++ {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parent.TxIDChainHash(), uint32(page)))
+		require.NoError(t, err)
+		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.LanePosition.String(), nil)))
+	}
+
+	return parent
+}
+
+// listCopy is the record's list of its parents' positions, nil without one.
+func listCopy(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx) interface{} {
+	t.Helper()
+
+	v, _ := recordBin(t, client, store, tx, 0, fields.ParentLanePositions)
+
+	return v
+}
+
+func isCreating(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx) bool {
+	t.Helper()
+
+	_, creating := recordBin(t, client, store, tx, 0, fields.Creating)
+
+	return creating
+}
+
+// At lanes a record's list of its parents' positions is right before the record is finished: a
+// netted list writes it before the finalize, and leaves a record it cannot write it on creating.
+func TestNettedListWritesParentListsBeforeTheFinalize(t *testing.T) {
+	const height = 1500
+
+	ctx := context.Background()
+	widths := utxostore.UniformSpendAndCreateMultiWidths(8)
+	stored := lane.Pack(2, 101)
+
+	lanes := func(t *testing.T, configure ...func(*settings.Settings)) (*uaerospike.Client, *teranode_aerospike.Store) {
+		t.Helper()
+
+		store := newMultiStore(t, true, settings.LaneMigrationLanes, configure...)
+
+		return store.GetClient(), store
+	}
+
+	t.Run("a stored parent at another position than the list took, stopped before the finalize", func(t *testing.T) {
+		client, store := lanes(t)
+		parent := storedParent(t, client, store, 0x7a00, stored, 1)
+		child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{0})
+
+		rec := newNettedRecorder(store)
+		rec.failFinalize, rec.dropRepair = true, true
+
+		_, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, widths, []*bt.Tx{parent, child}, height)
+		require.NoError(t, err)
+
+		require.True(t, isCreating(t, client, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+	})
+
+	t.Run("the same, finished and stopped before the list settles", func(t *testing.T) {
+		client, store := lanes(t)
+		parent := storedParent(t, client, store, 0x7a10, stored, 1)
+		child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{0})
+
+		var atFinalize interface{}
+
+		rec := newNettedRecorder(store)
+		rec.dropRepair = true
+		rec.onFinalize = func(tx *bt.Tx) {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+			if err != nil {
+				return
+			}
+
+			if got, getErr := client.Get(nil, key); getErr == nil {
+				atFinalize = got.Bins[fields.ParentLanePositions.String()]
+			}
+		}
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, widths, []*bt.Tx{parent, child}, height)
+		require.NoError(t, err)
+		require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+
+		require.Equal(t, signedPositions([]uint64{stored}), atFinalize, "the list is right when the finalize is sent")
+		require.False(t, isCreating(t, client, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+	})
+
+	t.Run("a list that needs a correction is sent one", func(t *testing.T) {
+		client, store := lanes(t)
+		parent := storedParent(t, client, store, 0x7a20, stored, 1)
+		child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{0})
+		spy := watchListWrites(client, store)
+
+		_, err := utxostore.DefaultSpendAndCreateMulti(ctx, newNettedRecorder(store), widths, []*bt.Tx{parent, child}, height)
+		require.NoError(t, err)
+
+		require.Equal(t, 1, spy.count(t, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+	})
+
+	for _, tc := range []struct {
+		name    string
+		seed    uint32
+		outside bool
+	}{
+		{name: "a parent on a page record that answers no position", seed: 0x7a30},
+		{name: "a page parent and a parent outside the list, so the create carried no list", seed: 0x7a40, outside: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := lanes(t)
+			parent := storedParent(t, client, store, tc.seed, stored, 130)
+			parents, vouts, want := []*bt.Tx{parent}, []uint32{129}, []uint64{stored}
+
+			if tc.outside {
+				other := storedParent(t, client, store, tc.seed+4, lane.Pack(2, 102), 1)
+				parents, vouts, want = append(parents, other), append(vouts, 0), append(want, lane.Pack(2, 102))
+			}
+
+			child := childSpending(t, 1, parents, vouts)
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, newNettedRecorder(store), widths, []*bt.Tx{parent, child}, height)
+			require.NoError(t, err)
+			require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+
+			require.False(t, isCreating(t, client, store, child))
+			require.Equal(t, signedPositions(want), listCopy(t, client, store, child))
+		})
+	}
+
+	t.Run("a child written level by level under create-first, spending a page parent", func(t *testing.T) {
+		client, store := lanes(t, func(s *settings.Settings) { s.UtxoStore.UseCreateFirstOrder = true })
+		parent := storedParent(t, client, store, 0x7a50, stored, 130)
+		// Too many outputs for one record, so the netted write leaves it to the levels.
+		child := childSpending(t, 130, []*bt.Tx{parent}, []uint32{129})
+		spy := watchListWrites(client, store)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, newNettedRecorder(store), widths, []*bt.Tx{parent, child}, height)
+		require.NoError(t, err)
+		require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+
+		require.False(t, isCreating(t, client, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+		require.Equal(t, 1, spy.count(t, store, child))
+	})
+
+	for _, tc := range []struct {
+		name    string
+		seed    uint32
+		outputs int // of the parent, whose last one the child spends
+	}{
+		{name: "a page parent that answers no position", seed: 0x7a58, outputs: 130},
+		{name: "a parent that answers", seed: 0x7a5c, outputs: 1},
+	} {
+		t.Run("a child left to the tail under spend-first, spending "+tc.name, func(t *testing.T) {
+			client, store := lanes(t)
+			parent := storedParent(t, client, store, tc.seed, stored, tc.outputs)
+			// Too many outputs for one record, so the netted write leaves it to the tail.
+			child := childSpending(t, 130, []*bt.Tx{parent}, []uint32{uint32(tc.outputs - 1)}) //nolint:gosec // a small test count
+
+			rec := newNettedRecorder(store)
+			rec.dropRepair = true
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, widths, []*bt.Tx{parent, child}, height)
+			require.NoError(t, err)
+			require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+
+			require.False(t, isCreating(t, client, store, child))
+			require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+			require.NotContains(t, rec.repaired, *child.TxIDChainHash(), "no second write of its list")
+		})
+	}
+
+	t.Run("a child written level by level under spend-first, beside a stored chained child", func(t *testing.T) {
+		client, store := lanes(t)
+		parent := storedParent(t, client, store, 0x7a5e, stored, 2)
+		older := childSpending(t, 1, []*bt.Tx{parent}, []uint32{0})
+		_, _, err := store.SpendAndCreate(ctx, older, height)
+		require.NoError(t, err)
+
+		child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{1})
+		rec := newNettedRecorder(store)
+		rec.dropRepair = true
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, widths, []*bt.Tx{parent, older, child}, height)
+		require.NoError(t, err)
+		require.Equal(t, utxostore.MultiTxExisted, results[1].Status, "%v", results[1].Err)
+		require.Equal(t, utxostore.MultiTxCreated, results[2].Status, "%v", results[2].Err)
+		require.Zero(t, rec.count(callFinalize), "the levels wrote the chained part")
+
+		require.False(t, isCreating(t, client, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+		require.NotContains(t, rec.repaired, *child.TxIDChainHash(), "no second write of its list")
+	})
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationLanes, settings.LaneMigrationShadow} {
+		t.Run("the write of a list fails at "+string(step), func(t *testing.T) {
+			store := newMultiStore(t, true, step)
+			client := store.GetClient()
+			parent := storedParent(t, client, store, 0x7a60, stored, 1)
+			child := childSpending(t, 2, []*bt.Tx{parent}, []uint32{0})
+			grandchild := childSpending(t, 1, []*bt.Tx{child}, []uint32{0})
+			list := []*bt.Tx{parent, child, grandchild}
+
+			spy := watchListWrites(client, store)
+			spy.failFor(t, store, child, true)
+
+			run := func() []utxostore.SpendAndCreateMultiResult {
+				results, err := utxostore.DefaultSpendAndCreateMulti(ctx, newNettedRecorder(store), widths, list, height)
+				require.NoError(t, err)
+
+				return results
+			}
+
+			results := run()
+
+			if step == settings.LaneMigrationShadow {
+				require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+				require.Equal(t, utxostore.MultiTxCreated, results[2].Status, "%v", results[2].Err)
+				require.False(t, isCreating(t, client, store, child))
+				require.False(t, isCreating(t, client, store, grandchild))
+
+				return
+			}
+
+			require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+			require.NotNil(t, results[1].Meta)
+			require.Len(t, results[1].Spends, 1)
+			require.Equal(t, utxostore.MultiTxParentFailed, results[2].Status, "%v", results[2].Err)
+			require.True(t, isCreating(t, client, store, child))
+			require.True(t, isCreating(t, client, store, grandchild))
+
+			md := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), md))
+			live, err := store.SpendLeasesLive(ctx, child.TxIDChainHash(), md.Attempt)
+			require.NoError(t, err)
+			require.True(t, live, "a write that may still land keeps the lease")
+
+			_, spends, err := store.SpendAndCreate(ctx, childSpending(t, 1, []*bt.Tx{child}, []uint32{1}), height,
+				utxostore.WithSpendOnly(), utxostore.WithLanePosition(lane.Pack(3, 1)))
+			require.Error(t, err)
+			require.ErrorIs(t, spends[0].Err, errors.ErrTxCreating)
+
+			results = run()
+			require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+			require.True(t, isCreating(t, client, store, child), "still failing, so still creating")
+			require.True(t, isCreating(t, client, store, grandchild))
+
+			spy.failFor(t, store, child, false)
+
+			run()
+
+			require.False(t, isCreating(t, client, store, child))
+			require.False(t, isCreating(t, client, store, grandchild))
+			require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+
+			position, ok := recordBin(t, client, store, child, 0, fields.LanePosition)
+			require.True(t, ok)
+			require.Equal(t, []interface{}{position}, listCopy(t, client, store, grandchild))
+		})
+	}
 }
 
 // newNettedStore is a store with the netted list write on, each configure applied to its settings.
@@ -304,6 +701,11 @@ func TestNettedListWrite(t *testing.T) {
 			noOutputs.Outputs = nil
 			require.True(t, store.ClaimableRecord(w.Txs[len(w.Txs)-1]))
 			require.False(t, store.ClaimableRecord(noOutputs), "a transaction with no outputs takes claims")
+
+			// Over the limit of inputs it takes the ordinary create, which alone writes a list in parts.
+			restore := teranode_aerospike.SetMaxParentLanePositions(0)
+			require.False(t, store.ClaimableRecord(w.Txs[len(w.Txs)-1]))
+			restore()
 
 			requireWavesInOrder(t, rec.calls)
 

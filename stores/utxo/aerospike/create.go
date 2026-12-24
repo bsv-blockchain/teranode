@@ -378,7 +378,7 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 type batchStoreLanes struct {
 	position uint64
 	parents  []uint64
-	owed     []uint32
+	owed     utxo.OwedSlotMoves
 }
 
 // newBatchStoreLanes is the lanes a create carries, nil when it has neither its own position nor
@@ -416,29 +416,38 @@ func (b *BatchStoreItem) parentLanes() []uint64 {
 	return b.lanes.parents
 }
 
-// slotMovesOwed is the input indexes whose slot moves the item's create records as owed, nil for
-// none.
-func (b *BatchStoreItem) slotMovesOwed() []uint32 {
+// longParentLanes is the item's parents' lane positions when there are more than one record holds
+// (maxParentLanePositions), so they are stored in parts, and nil otherwise.
+func (b *BatchStoreItem) longParentLanes() []uint64 {
+	if positions := b.parentLanes(); len(positions) > maxParentLanePositions {
+		return positions
+	}
+
+	return nil
+}
+
+// slotMovesOwed is the slot moves the item's create records as owed.
+func (b *BatchStoreItem) slotMovesOwed() utxo.OwedSlotMoves {
 	if b.lanes == nil {
-		return nil
+		return utxo.OwedSlotMoves{}
 	}
 
 	return b.lanes.owed
 }
 
-// maxSlotMovesOwed is the most owed slot moves a create records: the bin limit over the largest
-// input index, a 5-byte msgpack integer. A longer list is left off; the create's own moves still
-// run, and a slot they miss is repaired only by a later validation of the transaction. A variable
-// only so a test can lower it.
+// maxSlotMovesOwed is the most owed slot moves a create records as input indexes: the bin limit
+// over the largest input index, a 5-byte msgpack integer. A longer list is recorded as owing every
+// input. A variable only so a test can lower it.
 var maxSlotMovesOwed = parentLanePositionsBinLimit / 5
 
-// validSlotMovesOwed is owed when it fits under maxSlotMovesOwed, nil otherwise or when empty.
-func validSlotMovesOwed(owed []uint32) []uint32 {
-	if len(owed) == 0 || len(owed) > maxSlotMovesOwed {
-		return nil
+// validSlotMovesOwed is owed as a create records it: the indexes, or every input when there are
+// more than maxSlotMovesOwed.
+func validSlotMovesOwed(owed []uint32) utxo.OwedSlotMoves {
+	if len(owed) > maxSlotMovesOwed {
+		return utxo.OwedSlotMoves{All: true}
 	}
 
-	return owed
+	return utxo.OwedSlotMoves{Inputs: owed}
 }
 
 // parentLanePositionsBinLimit bounds the parentLanePos bin, in bytes, well under the server's write
@@ -447,16 +456,16 @@ func validSlotMovesOwed(owed []uint32) []uint32 {
 // million distinct parents would fail its create at shadow and stall the block it is in.
 const parentLanePositionsBinLimit = 1 << 20
 
-// maxParentLanePositions is the most parent positions a create writes: the bin limit over the
-// largest packed position, a 9-byte msgpack integer. A variable only so a test can lower it.
+// maxParentLanePositions is the most parent positions one record's bin holds: the bin limit over the
+// largest packed position, a 9-byte msgpack integer. A longer list is stored in part records
+// (lane_parts.go). A variable only so a test can lower it.
 var maxParentLanePositions = parentLanePositionsBinLimit / 9
 
 // validParentLanes is positions when every one is a valid lane position, and nil otherwise, so a
 // parent read that found no position leaves the record without a parentLanePos bin rather than
-// with a zero in it. A list longer than maxParentLanePositions is nil too: the create stores the
-// transaction without it and counts its parents as not carried, rather than failing.
+// with a zero in it.
 func validParentLanes(positions []uint64) []uint64 {
-	if len(positions) == 0 || len(positions) > maxParentLanePositions {
+	if len(positions) == 0 {
 		return nil
 	}
 
@@ -470,13 +479,14 @@ func validParentLanes(positions []uint64) []uint64 {
 }
 
 // withParentLanes adds to the master record's bins the parentLanePos bin when the item carries its
-// parents' positions, and the slotMovesOwed bin when it records owed slot moves.
+// parents' positions, and the slotMovesOwed bin when it records owed slot moves. A list stored in
+// parts is left to storeExternallyWithLock, which writes the parts and then the marker.
 func withParentLanes(bins [][]*aerospike.Bin, item *BatchStoreItem) ([][]*aerospike.Bin, error) {
 	if len(bins) == 0 {
 		return bins, nil
 	}
 
-	if positions := item.parentLanes(); positions != nil {
+	if positions := item.parentLanes(); positions != nil && item.longParentLanes() == nil {
 		bin, err := parentLanePositionsBin(positions)
 		if err != nil {
 			return nil, err
@@ -485,7 +495,7 @@ func withParentLanes(bins [][]*aerospike.Bin, item *BatchStoreItem) ([][]*aerosp
 		bins[0] = append(bins[0], bin)
 	}
 
-	if owed := item.slotMovesOwed(); owed != nil {
+	if owed := item.slotMovesOwed(); !owed.None() {
 		bins[0] = append(bins[0], slotMovesOwedBin(owed))
 	}
 
@@ -622,6 +632,13 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 			external = true
 		}
 
+		// A parent list over the limit is written in parts before the master record, which only the
+		// route under the creation lock does, so the transaction is external whatever its size.
+		longList := bItem.longParentLanes() != nil
+		if longList {
+			external = true
+		}
+
 		binsToStore, err = s.getBinsToStore(bItem.tx, bItem.blockHeight, bItem.blockIDs, bItem.blockHeights, bItem.subtreeIdxs, external, bItem.txHash, bItem.isCoinbase, bItem.conflicting, bItem.locked, bItem.creating, bItem.proven, bItem.skipExtended, bItem.lanePosition(), bItem.createdAfter, arena) // false is to say this is a normal record, not external.
 		if err == nil {
 			binsToStore, err = withParentLanes(binsToStore, bItem)
@@ -638,8 +655,8 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 
 		start = stat.NewStat("GetBinsToStore").AddTime(start)
 
-		if len(binsToStore) > 1 {
-			// This tx splits into multiple records and is persisted by a goroutine
+		if len(binsToStore) > 1 || longList {
+			// This tx splits into multiple records, or stores its parent list in parts, and is persisted by a goroutine
 			// that outlives sendStoreBatch (and the per-batch arena). Rebuild its
 			// bins with heap-owned backing (nil arena) so the deferred arena reset
 			// cannot corrupt the bytes the goroutine still references.
@@ -1224,8 +1241,8 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
 	// The lane position goes on the master record here. A page record gets it later, in the write
-	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
-	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// that clears its creating bin (clearCreatingFlag, clearStuckRecord), and always the master's,
+	// so a page never holds another position. lane.None writes no bin,
 	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
@@ -1345,6 +1362,11 @@ func isFilteredOut(err error) bool {
 
 // attemptTokenLength is the length in bytes of a create-first attempt token.
 const attemptTokenLength = 16
+
+// afterParentLanePartsWritten and afterParentLaneMasterWritten, when set, run after a create that
+// stores its parent list in parts has written them, and after it has written the master record. An
+// error stops the create there. Nil outside tests.
+var afterParentLanePartsWritten, afterParentLaneMasterWritten func() error
 
 // afterChildAdoptionFailure, when set, runs after adoptSurvivingChildren fails and before the create
 // returns. It is nil outside tests, which use it to act as a concurrent roll-forward of the master
@@ -1567,8 +1589,10 @@ func (s *Store) storeExternallyWithLock(
 		defer func() { <-s.externalStoreSem }()
 	}
 
-	// Acquire lock FIRST to prevent duplicate work
-	lockKey, lockToken, err := s.acquireLock(bItem.txHash, len(binsToStore))
+	longList := bItem.longParentLanes()
+
+	// Acquire lock FIRST to prevent duplicate work. Its life covers the parts beside the records.
+	lockKey, lockToken, err := s.acquireLock(bItem.txHash, len(binsToStore)+parentLanePartCount(len(longList)))
 	if err != nil {
 		// A held lock means another attempt is writing the records, or an earlier
 		// attempt's release failed and the lock waits out its TTL. Either way this
@@ -1624,7 +1648,23 @@ func (s *Store) storeExternallyWithLock(
 		return
 	}
 
-	if s.masterRollingBack(bItem.txHash) {
+	// writeParts is whether this call stores the parent list in parts: it is over the limit and there
+	// is no master record, which keeps whatever list it was written with.
+	var rollingBack, writeParts bool
+
+	if longList == nil {
+		rollingBack = s.masterRollingBack(bItem.txHash)
+	} else {
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if readErr != nil {
+			bItem.complete(errors.NewStorageError("[%s] reading the master record of %s", funcName, bItem.txHash.String(), readErr))
+			return
+		}
+
+		rollingBack, writeParts = master.rollingBack, master.absent
+	}
+
+	if rollingBack {
 		bItem.complete(errors.NewTxExistsError("transaction already exists: %s", bItem.txHash))
 		return
 	}
@@ -1640,6 +1680,24 @@ func (s *Store) storeExternallyWithLock(
 	}
 
 	prometheusTxMetaAerospikeMapSetExternal.Observe(float64(time.Since(timeStart).Microseconds()) / 1_000_000)
+
+	// The parts go before the master, so a master that holds the marker has every part it names. A
+	// stop here leaves parts with no master, which the next create of the transaction replaces.
+	if writeParts {
+		if err := s.writeParentLaneParts(ctx, bItem.txHash, 0, longList); err != nil {
+			bItem.complete(errors.NewStorageError("[%s] writing the parent lane positions of %s", funcName, bItem.txHash.String(), err))
+			return
+		}
+
+		if afterParentLanePartsWritten != nil {
+			if err := afterParentLanePartsWritten(); err != nil {
+				bItem.complete(err)
+				return
+			}
+		}
+
+		binsToStore[0] = append(binsToStore[0], parentLaneMarkerBin(len(longList), 0))
+	}
 
 	// Create Aerospike records
 	batchRecords := make([]aerospike.BatchRecordIfc, len(binsToStore))
@@ -1674,7 +1732,10 @@ func (s *Store) storeExternallyWithLock(
 
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
-	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
+	// A batch of one record answers with that record's own error. For a one-page transaction that is
+	// external for its parent list, an existing master is the recovery path below, not a failed batch.
+	err = s.batchOperate(batchPolicy, batchRecords)
+	if err != nil && !(longList != nil && len(batchRecords) == 1 && isKeyExists(batchRecords[0].BatchRec().Err)) {
 		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
 		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
@@ -1687,6 +1748,13 @@ func (s *Store) storeExternallyWithLock(
 
 	// Check results - KEY_EXISTS_ERROR means recovery (completing previous attempt)
 	masterCreated, alreadyPresent, failed := classifyCreateBatchResults(batchRecords)
+
+	if masterCreated && writeParts && afterParentLaneMasterWritten != nil {
+		if err := afterParentLaneMasterWritten(); err != nil {
+			bItem.complete(createMayHaveCommittedError(err))
+			return
+		}
+	}
 
 	for _, idx := range alreadyPresent {
 		s.logger.Debugf("[%s] Record %d already exists for tx %s (completing previous attempt)", funcName, idx, bItem.txHash)
@@ -1756,10 +1824,19 @@ func (s *Store) storeExternallyWithLock(
 			s.logger.Warnf("[%s] Transaction %s exists but its child records could not be given the token of its master: %v", funcName, bItem.txHash, alignErr)
 		}
 
-		if masterToken := s.masterAttempt(bItem.txHash); len(masterToken) == 0 {
-			// The master is another attempt's, so this one does not know its lane position: the
-			// pages it clears get none.
-			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), lane.None, masterToken, nil))
+		// This call did not write the master, so the pages it clears take the position the master
+		// holds, from the same read as its token.
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if len(master.attempt) == 0 {
+			var clearErr error
+
+			if readErr != nil && s.laneShadow() && len(binsToStore) > 1 {
+				// A page cleared without a position gets none later, so nothing is cleared.
+				clearErr = errors.NewStorageError("[%s] the lane position of the master of %s could not be read", funcName, bItem.txHash, readErr)
+			} else {
+				clearErr = unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), master.lanePosition, master.attempt, nil))
+			}
+
 			if clearErr != nil {
 				// A mined create's caller may read ErrTxExists as done: the seeder and
 				// block assembly's coinbase store do. See creatingNotClearedError.
@@ -2072,7 +2149,7 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 //
 // A pageLanePosition other than lane.None is written onto each page record in the same write, so
 // a page holds the master's position before it can be spent. A create that wrote the master passes
-// its own position, and a finalize reads the position from the master.
+// its own position; the recovery of a duplicate create and a finalize read it from the master.
 func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, pageLanePosition uint64, attempt, lease []byte) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
@@ -2401,21 +2478,21 @@ func (s *Store) masterRollingBack(txHash *chainhash.Hash) bool {
 	return getErr == nil && state.rollingBack
 }
 
-// masterAttempt returns the token of the attempt that wrote the master record of txHash, nil
-// when the record is absent, unreadable or carries none. The recovery of a duplicate create
-// completes whatever attempt wrote the records it finds, so it clears under that token.
-func (s *Store) masterAttempt(txHash *chainhash.Hash) []byte {
+// recoveryMasterState reads the master record of txHash for the recovery of a duplicate create,
+// which completes whatever attempt wrote the records it finds: it clears under that attempt's
+// token, nil when the record is absent or carries none. The state is zero when the read fails.
+func (s *Store) recoveryMasterState(txHash *chainhash.Hash) (creatingState, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if err != nil {
-		return nil
+		return creatingState{}, err
 	}
 
-	state, getErr := s.readCreatingState(key)
-	if getErr != nil {
-		return nil
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
 	}
 
-	return state.attempt
+	return s.readCreatingStateWith(get, key)
 }
 
 // refuseForeignMaster returns ErrTxNotFound when the master record of txHash is rolling back or

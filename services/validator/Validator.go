@@ -1587,9 +1587,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithSkipExtendedInputs(true))
 				}
 
-				// A create alone spends nothing, so the store has no answers to take the parents'
-				// lane positions from: at lanes the record gets the ones read above.
-				if parentLanes != nil && v.laneParents() {
+				// The parents' lane positions from the reads above, as the primary create takes them
+				// (spendAndCreateInUtxoStore). An outpoint-only spend read none.
+				if parentLanes != nil {
 					conflictingCreateOpts = append(conflictingCreateOpts, utxo.WithParentLanePositions(parentLanes))
 				}
 

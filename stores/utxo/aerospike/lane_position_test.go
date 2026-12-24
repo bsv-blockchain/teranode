@@ -1,15 +1,18 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -26,6 +29,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/prometheus/client_golang/prometheus"
@@ -40,11 +44,19 @@ func TestLanePositionContract(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
 
 	tests.LanePositionContract(t, store)
 	t.Run("parent positions", func(t *testing.T) { tests.ParentLanePositionsRead(t, store, nil) })
+	t.Run("a reversed conflict", func(t *testing.T) {
+		tests.LaneReverseConflictRecordsSpenderPosition(t, store, func(t *testing.T, parent *bt.Tx, vout uint32) uint64 {
+			v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+			require.True(t, ok)
+
+			return slotLanes(t, v)[vout]
+		})
+	})
 	t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, store) })
 	t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, store, "aerospike") })
 	t.Run("returned by the mined write", func(t *testing.T) {
@@ -179,7 +191,7 @@ func TestLanePositionBin(t *testing.T) {
 
 	retryPosition := lane.Pack(200, 54321)
 
-	t.Run("a retry that finds the master stored leaves the page it writes without a position", func(t *testing.T) {
+	t.Run("a retry that finds the master stored gives the page it writes the master's position", func(t *testing.T) {
 		tx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
 
 		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(position))
@@ -195,8 +207,9 @@ func TestLanePositionBin(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, int(lane.ToSigned(position)), v, "the master keeps the first attempt's position")
 
-		_, ok = rawBin(t, tx, 1)
-		require.False(t, ok, "the retry does not know the master's position, so its page holds none")
+		v, ok = rawBin(t, tx, 1)
+		require.True(t, ok)
+		require.Equal(t, int(lane.ToSigned(position)), v, "the page takes the position the master holds, not the retry's")
 	})
 
 	t.Run("a retry that writes the master gives a page an earlier attempt left its position", func(t *testing.T) {
@@ -754,10 +767,9 @@ func laneParentRecordsCounted(t *testing.T, carried string) float64 {
 	return 0
 }
 
-// A parent list too long for the master record is left off it: the create stores the transaction
-// with its own position and counts its parents as not carried, rather than failing at shadow on a
-// wide transaction whose list would pass the server's write block.
-func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
+// A parent list too long for the master record is stored in part records beside it, and counts as
+// carried. A repair leaves it whole.
+func TestCreateStoresAParentListTooLongForTheRecordInParts(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -790,22 +802,32 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	require.NoError(t, err, "the create stores the transaction")
 	require.Equal(t, own, md.LanePosition)
 
-	_, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-	require.False(t, ok, "the list is left off the record")
+	requireLaneParts(t, client, store, child, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 
 	v, ok := recordBin(t, client, store, child, 0, fields.LanePosition)
 	require.True(t, ok)
 	require.Equal(t, int(lane.ToSigned(own)), v, "the record keeps its own position")
 
-	require.Equal(t, notCarried+1, laneParentRecordsCounted(t, "no"), "the parents count as not carried")
-	require.Equal(t, carried, laneParentRecordsCounted(t, "yes"))
+	require.Equal(t, notCarried, laneParentRecordsCounted(t, "no"))
+	require.Equal(t, carried+1, laneParentRecordsCounted(t, "yes"), "the parents count as carried")
 
-	// A repair of the same list is left off too.
+	// A repair replaces the whole list in parts.
 	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
-		[][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}, nil))
+		[][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
+	requireLaneParts(t, client, store, child, 1, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
 
+	// One whose held list is not the record's writes nothing.
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
+		[][]uint64{{lane.Pack(9, 8), lane.Pack(9, 9)}}, [][]uint64{{lane.Pack(9, 1), lane.Pack(9, 2)}}))
+	requireLaneParts(t, client, store, child, 1, 1, []uint64{lane.Pack(9, 6), lane.Pack(9, 7)})
+
+	// A repair to no list removes the parts, one an earlier replacement left on the other side too.
+	require.NoError(t, client.Put(nil, lanePartKey(t, store, child.TxIDChainHash(), 0, 0), aerospike.BinMap{fields.TxID.String(): child.TxIDChainHash().CloneBytes()}))
+	require.NoError(t, store.RepairParentLanePositions(ctx, []chainhash.Hash{*child.TxIDChainHash()}, []uint64{own},
+		[][]uint64{nil}, [][]uint64{{lane.Pack(9, 6), lane.Pack(9, 7)}}))
 	_, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
-	require.False(t, ok, "the repair wrote no list")
+	require.False(t, ok)
+	requireNoLaneParts(t, client, store, child.TxIDChainHash(), 0, 3)
 
 	// A list exactly at the bound is written whole.
 	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(2))
@@ -839,6 +861,18 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
 	require.True(t, ok)
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(9, 5))), int(lane.ToSigned(lane.Pack(9, 6)))}, v, "a repair at the bound is written")
+
+	// Strict lane input refuses a bad list, not a good one that is only too long to keep.
+	tSettings.UtxoStore.SetLaneConversionFinished(true)
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
+
+	overStrict := child.Clone()
+	overStrict.LockTime = 1
+	_, _, err = store.SpendAndCreate(ctx, overStrict, 101, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(9, 52)),
+		utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}))
+	require.NoError(t, err)
+
+	requireLaneParts(t, client, store, overStrict, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
 }
 
 // Through SpendAndCreate, the route the validator takes, a store with a position source spends with
@@ -1517,6 +1551,406 @@ func BenchmarkSpendAndCreateLanePosition(b *testing.B) {
 	})
 }
 
+// Past maxSlotMovesOwed a create records that every input's move is owed, so a crash before the
+// moves leaves the debt, and only a repairer that has seen every slot right removes it.
+func TestOwedSlotMovesPastTheCapAreAllOwed(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := laneShadowTestSettings(t)
+
+	client, store, _, _ := initAerospikeOnOwnSet(t, tSettings)
+	t.Cleanup(teranodeaerospike.SetMaxSlotMovesOwed(1))
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	pod3, pod9, third := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
+	elsewhere, another := lane.Pack(22, 5), lane.Pack(23, 6)
+	allOwed := []interface{}{-1}
+
+	// Pod 9 spends P2 and P3 first, so pod 3 creates T at its own position with inputs 1 and 2 owed.
+	newRace := func(t *testing.T, seed uint32) laneRace {
+		t.Helper()
+
+		r := newLaneRace(t, ctx, store, seed, batch)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+
+		return r
+	}
+
+	slots := func(t *testing.T, r laneRace) [3]uint64 {
+		t.Helper()
+
+		return r.slots(t, client, store)
+	}
+
+	owed := func(t *testing.T, r laneRace) interface{} {
+		t.Helper()
+
+		v, _ := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
+
+		return v
+	}
+
+	// kill is pod 3 dying right after its create.
+	kill := func(t *testing.T, r laneRace) {
+		t.Helper()
+
+		_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false,
+			utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+	}
+
+	// repeat validates the transaction again, through s.
+	repeat := func(t *testing.T, s utxo.SequentialStore, r laneRace) {
+		t.Helper()
+
+		_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, s, r.child, 101, false, utxo.WithProposedLanePosition(third))
+		require.ErrorIs(t, err, errors.ErrTxExists)
+	}
+
+	// setSlot puts position in the slot of input i's parent record, which holds one slot.
+	setSlot := func(t *testing.T, r laneRace, i int, position uint64) {
+		t.Helper()
+
+		require.NoError(t, client.Put(nil, recordKey(t, store, r.parents[i], 0),
+			aerospike.BinMap{fields.SpendingLanePositions.String(): slotBytes(position)}))
+	}
+
+	allRight := [3]uint64{pod3, pod3, pod3}
+
+	t.Run("a stop after the create leaves the debt, and a repeat corrects every parent", func(t *testing.T) {
+		r := newRace(t, 800)
+		kill(t, r)
+		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r))
+		require.Equal(t, allOwed, owed(t, r))
+
+		// The same kill at each point of the repeat keeps the mark.
+		for _, k := range []*killedStore{{Store: store}, {Store: store, moves: 1}, {Store: store, moves: -1}} {
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, k, r.child, 101, false, utxo.WithProposedLanePosition(third))
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			require.Equal(t, allOwed, owed(t, r))
+		}
+
+		repeat(t, store, r)
+		require.Equal(t, allRight, slots(t, r))
+		require.Nil(t, owed(t, r))
+	})
+
+	t.Run("a partial settle and a partial answer keep it", func(t *testing.T) {
+		r := newRace(t, 810)
+		kill(t, r)
+
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, utxo.OwedSlotMoves{Inputs: []uint32{0, 1, 2}}))
+		require.Equal(t, allOwed, owed(t, r), "naming inputs never removes the mark of all")
+
+		// Input 0 is spent afresh by the repeat, so its slot is not answered.
+		spends, err := utxo.GetSpends(r.child)
+		require.NoError(t, err)
+		require.NoError(t, store.Unspend(ctx, spends[:1]))
+
+		repeat(t, store, r)
+		require.Equal(t, allRight, slots(t, r))
+		require.Equal(t, allOwed, owed(t, r))
+
+		repeat(t, store, r)
+		require.Nil(t, owed(t, r), "every input answered")
+	})
+
+	// A move the filter refuses is no error, and the slot it left is still wrong.
+	t.Run("a refused move keeps it", func(t *testing.T) {
+		r := newRace(t, 820)
+
+		change := func(position uint64) *gatedStore {
+			return &gatedStore{Store: store, beforeRewrite: func() { setSlot(t, r, 2, position) }}
+		}
+
+		_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, change(elsewhere), r.child, 101, false, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+		require.Equal(t, [3]uint64{pod3, pod3, elsewhere}, slots(t, r))
+		require.Equal(t, allOwed, owed(t, r), "after the create's own moves")
+
+		repeat(t, change(another), r)
+		require.Equal(t, [3]uint64{pod3, pod3, another}, slots(t, r))
+		require.Equal(t, allOwed, owed(t, r), "after a repeat's moves")
+
+		repeat(t, store, r)
+		require.Equal(t, allRight, slots(t, r))
+		require.Nil(t, owed(t, r))
+	})
+
+	t.Run("a debt at exactly the cap is stored as indexes", func(t *testing.T) {
+		t.Cleanup(teranodeaerospike.SetMaxSlotMovesOwed(2))
+
+		r := newRace(t, 830)
+		kill(t, r)
+		require.Equal(t, []interface{}{1, 2}, owed(t, r))
+
+		// More indexes than a record lists are not sent.
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, utxo.OwedSlotMoves{Inputs: []uint32{0, 1, 2}}))
+		require.Equal(t, []interface{}{1, 2}, owed(t, r))
+	})
+
+	t.Run("a list stored in parts records it on the master", func(t *testing.T) {
+		t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
+
+		first, second := laneParent(t, 836, 1), laneParent(t, 837, 1)
+		child := childSpending(t, 1, []*bt.Tx{first, second}, []uint32{0, 0})
+
+		_, err := store.Create(ctx, child, 101, utxo.WithLanePosition(pod3),
+			utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}), utxo.WithSlotMovesOwed([]uint32{0, 1}))
+		require.NoError(t, err)
+
+		requireLaneParts(t, client, store, child, 1, 0, []uint64{lane.Pack(9, 1), lane.Pack(9, 2)})
+
+		v, _ := recordBin(t, client, store, child, 0, fields.SlotMovesOwed)
+		require.Equal(t, allOwed, v)
+	})
+
+	t.Run("a below-checkpoint list's repeat clears it", func(t *testing.T) {
+		r := newRace(t, 850)
+		kill(t, r)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(third))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{r.child}, 101, utxo.WithBelowCheckpoint())
+		require.NoError(t, err)
+		require.Contains(t, []utxo.SpendAndCreateMultiStatus{utxo.MultiTxCreated, utxo.MultiTxExisted}, results[0].Status, results[0].Err)
+		require.Equal(t, allRight, slots(t, r))
+		require.Nil(t, owed(t, r))
+	})
+
+	t.Run("two later validations at once clear it", func(t *testing.T) {
+		r := newRace(t, 860)
+		kill(t, r)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(third, another))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		var wg sync.WaitGroup
+
+		errs := make([]error, 2)
+
+		for i := range errs {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				_, _, errs[i] = store.SpendAndCreate(ctx, r.child, 101)
+			}()
+		}
+
+		wg.Wait()
+
+		for _, err := range errs {
+			require.ErrorIs(t, err, errors.ErrTxExists)
+		}
+
+		require.Equal(t, allRight, slots(t, r))
+		require.Nil(t, owed(t, r))
+	})
+
+	t.Run("the conversion clears it", func(t *testing.T) {
+		r := newRace(t, 870)
+		kill(t, r)
+
+		fill := func() map[teranodeaerospike.LaneFillCount]int64 {
+			rec, aErr := client.Get(nil, recordKey(t, store, r.child, 0), teranodeaerospike.LaneAuditBins...)
+			require.NoError(t, aErr)
+
+			counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+			require.NoError(t, err)
+
+			return counts
+		}
+
+		// A slot holding the checkpoint marker is not moved, so the mark stays.
+		setSlot(t, r, 2, lane.CheckpointSpender)
+
+		counts := fill()
+		require.Equal(t, int64(1), counts[teranodeaerospike.FillOwedNotMoved])
+		require.Equal(t, int64(1), counts[teranodeaerospike.FillOwedMoved])
+		require.Equal(t, int64(1), counts[teranodeaerospike.FillOwedSettled])
+		require.Equal(t, allOwed, owed(t, r))
+
+		setSlot(t, r, 2, pod9)
+
+		counts = fill()
+		require.Equal(t, int64(1), counts[teranodeaerospike.FillOwedMoved])
+		require.Equal(t, int64(2), counts[teranodeaerospike.FillOwedSettled])
+		require.Equal(t, allRight, slots(t, r))
+		require.Nil(t, owed(t, r))
+	})
+
+	// Aerospike refuses a batch over its batch-max-requests, so the moves go a chunk at a time,
+	// every chunk is tried, and a chunk that fails leaves the debt.
+	for _, tc := range []struct {
+		name string
+		cap  int
+		seed uint32
+		owed []interface{}
+	}{
+		{name: "as indexes", cap: 2, seed: 880, owed: []interface{}{1, 2}},
+		{name: "as all", cap: 1, seed: 890, owed: allOwed},
+	} {
+		t.Run("a set larger than one chunk, owed "+tc.name, func(t *testing.T) {
+			t.Cleanup(teranodeaerospike.SetMaxSlotMovesOwed(tc.cap))
+			t.Cleanup(teranodeaerospike.SetMaxBatchKeys(1))
+
+			r := newRace(t, tc.seed)
+
+			restore := failSlotWrites(client, store, recordKey(t, store, r.parents[1], 1))
+			t.Cleanup(restore)
+
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, store, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
+			require.NoError(t, err)
+			require.Equal(t, [3]uint64{pod3, pod9, pod3}, slots(t, r), "the chunk after the failed one is still sent")
+			require.Equal(t, tc.owed, owed(t, r))
+
+			repeat(t, store, r)
+			require.Equal(t, tc.owed, owed(t, r), "the fault is still there")
+
+			restore()
+
+			var widest atomic.Int64
+
+			t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+				if isSlotWrite(records[0]) && int64(len(records)) > widest.Load() {
+					widest.Store(int64(len(records)))
+				}
+			}))
+
+			repeat(t, store, r)
+			require.Equal(t, allRight, slots(t, r))
+			require.Nil(t, owed(t, r))
+			require.Equal(t, int64(1), widest.Load(), "no batch past the limit")
+		})
+	}
+}
+
+// A real pruner pass over a parent whose child owes every input keeps it and moves only the slot it
+// judged, leaving the mark. A later validation that sees every slot right removes the mark.
+func TestPrunerKeepsTheMarkOfAChildThatOwesEveryInput(t *testing.T) {
+	tSettings := laneShadowTestSettings(t)
+	logger := ulogger.NewErrorTestLogger(t)
+
+	client, store, ctx, deferFn := initAerospikeOwnServer(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	t.Cleanup(teranodeaerospike.SetMaxSlotMovesOwed(1))
+	teranodeaerospike.UsePrunerServiceForTest(t)
+
+	pod3, pod9 := lane.Pack(7, 41_000), lane.Pack(13, 600)
+	r := newLaneRace(t, ctx, store, 900, tSettings.UtxoStore.UtxoBatchSize)
+
+	_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+	require.NoError(t, err)
+
+	_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
+	require.NoError(t, err)
+
+	// A chain of 300 blocks whose block 150 took P3's position. It holds positions of both
+	// validators' lanes either side of theirs, so theirs are unmined rather than older than the index.
+	installChain(t, map[uint32][]uint64{150: {lane.Pack(2, 902), lane.Pack(7, 1), lane.Pack(13, 1)}, 260: {lane.Pack(7, 50_000), lane.Pack(13, 1000)}})
+
+	// Only P3 is due, so only its slot is judged.
+	p3 := masterRecordKey(t, store, r.parents[2].TxIDChainHash())
+	require.NoError(t, client.Put(nil, p3, aerospike.BinMap{fields.DeleteAtHeight.String(): 5}))
+
+	require.NoError(t, store.CreateIndexIfNotExists(ctx, aeropruner.IndexName, fields.DeleteAtHeight.String(), aerospike.NUMERIC))
+	require.NoError(t, store.WaitForIndexReady(ctx, aeropruner.IndexName))
+
+	svc, err := store.GetPrunerService()
+	require.NoError(t, err)
+
+	_, err = svc.(*aeropruner.Service).PruneWithPartitions(ctx, 5, "owed-all", 1)
+	require.NoError(t, err)
+
+	exists, err := client.Exists(nil, p3)
+	require.NoError(t, err)
+	require.True(t, exists, "the parent is kept")
+	require.Equal(t, [3]uint64{pod3, pod9, pod3}, r.slots(t, client, store), "only the judged slot moves")
+
+	owed, _ := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
+	require.Equal(t, []interface{}{-1}, owed)
+
+	_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, r.child, 101, false, utxo.WithProposedLanePosition(lane.Pack(21, 77)))
+	require.ErrorIs(t, err, errors.ErrTxExists)
+	require.Equal(t, [3]uint64{pod3, pod3, pod3}, r.slots(t, client, store))
+
+	_, owes := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
+	require.False(t, owes, "every input answered")
+}
+
+// installChain gives the process a lane reader over a main chain of heights 1 to 300 that took each
+// height's positions, until the test ends.
+func installChain(t *testing.T, took map[uint32][]uint64) {
+	t.Helper()
+
+	hash := func(id uint32) chainhash.Hash {
+		var h chainhash.Hash
+		binary.LittleEndian.PutUint32(h[:], id)
+		h[31] = 5
+
+		return h
+	}
+
+	idx := lane.NewIndex(100)
+
+	for h := uint32(1); h <= 300; h++ {
+		byLane := map[uint8]*roaring64.Bitmap{250: roaring64.BitmapOf(uint64(h))}
+
+		for _, position := range took[h] {
+			laneID, at := lane.Unpack(position)
+			byLane[laneID] = roaring64.BitmapOf(at)
+		}
+
+		rows := make([]lane.MapRow, 0, len(byLane))
+
+		for laneID, taken := range byLane {
+			built, err := lane.BuildMapRows(laneID, taken)
+			require.NoError(t, err)
+
+			rows = append(rows, built...)
+		}
+
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: hash(h), Parent: hash(h - 1)}, rows))
+	}
+
+	require.NoError(t, idx.SetTip(hash(300)))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+}
+
+// isSlotWrite reports whether record is a slot rewrite: one write of the slot bin alone.
+func isSlotWrite(record aerospike.BatchRecordIfc) bool {
+	write, ok := record.(*aerospike.BatchWrite)
+
+	return ok && len(write.Ops) == 1 && strings.Contains(fmt.Sprintf("%+v", *write.Ops[0]), fields.SpendingLanePositions.String())
+}
+
+// failSlotWrites fails, unsent, every batch of store's that rewrites a slot of the record of key, and
+// returns the restore. store must be the test's own.
+func failSlotWrites(client *uaerospike.Client, store *teranodeaerospike.Store, key *aerospike.Key) (restore func()) {
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			if isSlotWrite(record) && bytes.Equal(record.BatchRec().Key.Digest(), key.Digest()) {
+				return aerospike.ErrTimeout
+			}
+		}
+
+		return client.BatchOperate(policy, records)
+	})
+
+	return func() { store.SetBatchOperateFn(nil) }
+}
+
+// rewriteErr is a slot rewrite's error alone.
+func rewriteErr(_ bool, err error) error { return err }
+
 // laneRaceParents creates the two parents of a race test: P1 spent at output 0 on its master, P2 at
 // an output on its first page, so every case covers a paged slot.
 func laneRaceParents(t *testing.T, ctx context.Context, store *teranodeaerospike.Store, seed uint32, batch int) (p1, p2 *bt.Tx, child *bt.Tx) {
@@ -1740,7 +2174,7 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		spends, err := utxo.GetSpends(child)
 		require.NoError(t, err)
 
-		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{{Spend: spends[1], From: otherPosition, To: pod3}}),
+		require.NoError(t, rewriteErr(store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{{Spend: spends[1], From: otherPosition, To: pod3}})),
 			"a filtered rewrite is skipped, not failed")
 
 		v, _ = recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
@@ -1761,10 +2195,10 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		require.NoError(t, err)
 
 		first, second := lane.Pack(50, 5), lane.Pack(51, 6)
-		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+		require.NoError(t, rewriteErr(store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
 			{Spend: spends[0], From: pod9, To: first},
 			{Spend: spends[1], From: pod9, To: second},
-		}))
+		})))
 		require.Equal(t, [2]uint64{first, second}, slots(t, p1, p2))
 
 		// A spend addressed by outpoint alone carries no output hash, so its rewrite is matched by
@@ -1777,10 +2211,10 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 
 		strangers[0].TxID, strangers[0].Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
 
-		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+		require.NoError(t, rewriteErr(store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
 			{Spend: byOutpoint[1], From: second, To: first},
 			{Spend: strangers[0], From: first, To: pod9},
-		}))
+		})))
 		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
 
 		// An output nobody spent holds a shorter entry, and another input of the same spender is
@@ -1791,10 +2225,10 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		otherInput := *byOutpoint[1]
 		otherInput.TxID, otherInput.Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
 
-		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+		require.NoError(t, rewriteErr(store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
 			{Spend: unspent[0], From: second, To: first},
 			{Spend: &otherInput, From: first, To: pod9},
-		}))
+		})))
 		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
 	})
 
@@ -1957,6 +2391,48 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 	})
 }
 
+// laneRace is a transaction T that spends P1, P2 (a page) and P3, for the tests of its owed slot
+// moves.
+type laneRace struct {
+	parents [3]*bt.Tx
+	child   *bt.Tx
+}
+
+// laneRaceWhere is each input's parent record and its output's offset in it: P2's output is on its
+// first page.
+var laneRaceWhere = [3]struct{ record, offset uint32 }{{0, 0}, {1, 1}, {0, 0}}
+
+func newLaneRace(t *testing.T, ctx context.Context, store *teranodeaerospike.Store, seed uint32, batch int) laneRace {
+	t.Helper()
+
+	p1, p2, child := laneRaceParents(t, ctx, store, seed, batch)
+
+	p3 := laneParent(t, seed+2, 1)
+	_, err := store.Create(ctx, p3, 100, utxo.WithLanePosition(lane.Pack(2, uint64(seed+2))))
+	require.NoError(t, err)
+
+	require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: p3.TxIDChainHash(), Vout: 0, LockingScript: p3.Outputs[0].LockingScript,
+		Satoshis: p3.Outputs[0].Satoshis}))
+
+	return laneRace{parents: [3]*bt.Tx{p1, p2, p3}, child: child}
+}
+
+// slots is the position each parent's slot for T's input holds.
+func (r laneRace) slots(t *testing.T, client *uaerospike.Client, store *teranodeaerospike.Store) [3]uint64 {
+	t.Helper()
+
+	var out [3]uint64
+
+	for i, p := range r.parents {
+		v, ok := recordBin(t, client, store, p, laneRaceWhere[i].record, fields.SpendingLanePositions)
+		require.True(t, ok)
+
+		out[i] = slotLanes(t, v)[laneRaceWhere[i].offset]
+	}
+
+	return out
+}
+
 // killedPodRepairs kills pod 3 at each point between its create and its last slot move, then lets
 // each repairer find what it left. T spends P1, P2 (a page) and P3; pod 9 spent P2 and P3 first, so
 // pod 3 creates T at its own 41,000 with inputs 1 and 2 owed. Every repairer leaves every slot at
@@ -1965,42 +2441,17 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 	batch int) {
 	pod3, pod9, third := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
 
-	type race struct {
-		parents [3]*bt.Tx
-		child   *bt.Tx
+	newRace := func(t *testing.T, seed uint32) laneRace {
+		return newLaneRace(t, ctx, store, seed, batch)
 	}
 
-	newRace := func(t *testing.T, seed uint32) race {
-		p1, p2, child := laneRaceParents(t, ctx, store, seed, batch)
-
-		p3 := laneParent(t, seed+2, 1)
-		_, err := store.Create(ctx, p3, 100, utxo.WithLanePosition(lane.Pack(2, uint64(seed+2))))
-		require.NoError(t, err)
-
-		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: p3.TxIDChainHash(), Vout: 0, LockingScript: p3.Outputs[0].LockingScript,
-			Satoshis: p3.Outputs[0].Satoshis}))
-
-		return race{parents: [3]*bt.Tx{p1, p2, p3}, child: child}
-	}
-
-	// Each input's parent record and the output's offset in it: P2's output is on its first page.
-	where := [3]struct{ record, offset uint32 }{{0, 0}, {1, 1}, {0, 0}}
-
-	slots := func(t *testing.T, r race) [3]uint64 {
+	slots := func(t *testing.T, r laneRace) [3]uint64 {
 		t.Helper()
 
-		var out [3]uint64
-
-		for i, p := range r.parents {
-			v, ok := recordBin(t, client, store, p, where[i].record, fields.SpendingLanePositions)
-			require.True(t, ok)
-			out[i] = slotLanes(t, v)[where[i].offset]
-		}
-
-		return out
+		return r.slots(t, client, store)
 	}
 
-	owed := func(t *testing.T, r race) []uint32 {
+	owed := func(t *testing.T, r laneRace) []uint32 {
 		t.Helper()
 
 		v, ok := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
@@ -2022,17 +2473,17 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 	// pruner moves each listed slot that names another position, as checkUnminedSlots finds it: from
 	// the parent's utxos entry, the slot it judged and the record's own position. A slot already moved
 	// is never revisited, so its index stays listed.
-	pruner := func(t *testing.T, r race) {
+	pruner := func(t *testing.T, r laneRace) {
 		t.Helper()
 
 		var slotsOwed []aeropruner.OwedSlot
 
 		for _, in := range owed(t, r) {
 			if got := slots(t, r)[in]; got != pod3 {
-				v, ok := recordBin(t, client, store, r.parents[in], where[in].record, fields.Utxos)
+				v, ok := recordBin(t, client, store, r.parents[in], laneRaceWhere[in].record, fields.Utxos)
 				require.True(t, ok)
 
-				entry, isEntry := v.([]interface{})[where[in].offset].([]byte)
+				entry, isEntry := v.([]interface{})[laneRaceWhere[in].offset].([]byte)
 				require.True(t, isEntry)
 
 				slotsOwed = append(slotsOwed, aeropruner.OwedSlot{Parent: *r.parents[in].TxIDChainHash(),
@@ -2050,11 +2501,11 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 
 	repairers := []struct {
 		name   string
-		repair func(t *testing.T, r race)
+		repair func(t *testing.T, r laneRace)
 		// lingers is whether a listed index whose slot was already moved stays listed.
 		lingers bool
 	}{
-		{name: "a later validation", repair: func(t *testing.T, r race) {
+		{name: "a later validation", repair: func(t *testing.T, r laneRace) {
 			scripted(t, third)
 
 			_, _, err := store.SpendAndCreate(ctx, r.child, 101)
@@ -2062,14 +2513,14 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 				require.ErrorIs(t, err, errors.ErrTxExists)
 			}
 		}},
-		{name: "a below-checkpoint list's repeat", repair: func(t *testing.T, r race) {
+		{name: "a below-checkpoint list's repeat", repair: func(t *testing.T, r laneRace) {
 			scripted(t, third)
 
 			results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{r.child}, 101, utxo.WithBelowCheckpoint())
 			require.NoError(t, err)
 			require.Contains(t, []utxo.SpendAndCreateMultiStatus{utxo.MultiTxCreated, utxo.MultiTxExisted}, results[0].Status, results[0].Err)
 		}},
-		{name: "two later validations at once", repair: func(t *testing.T, r race) {
+		{name: "two later validations at once", repair: func(t *testing.T, r laneRace) {
 			scripted(t, third, lane.Pack(22, 78))
 
 			var wg sync.WaitGroup
@@ -2201,10 +2652,10 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
 		require.NoError(t, err)
 
-		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod9, []uint32{1, 2}))
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod9, utxo.OwedSlotMoves{Inputs: []uint32{1, 2}}))
 		require.Equal(t, []uint32{1, 2}, owed(t, r))
 
-		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, []uint32{2, 5}))
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, utxo.OwedSlotMoves{Inputs: []uint32{2, 5}}))
 		require.Equal(t, []uint32{1}, owed(t, r), "an index it does not hold is ignored")
 	})
 
@@ -2269,25 +2720,25 @@ type killedStore struct {
 	moves, settles int
 }
 
-func (k *killedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
+func (k *killedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) (bool, error) {
 	if k.moves < 0 {
 		return k.Store.RewriteSlotLanePositions(ctx, rewrites)
 	}
 
 	if k.moves > 0 {
-		_ = k.Store.RewriteSlotLanePositions(ctx, rewrites[:min(k.moves, len(rewrites))])
+		_, _ = k.Store.RewriteSlotLanePositions(ctx, rewrites[:min(k.moves, len(rewrites))])
 	}
 
-	return errKilled
+	return false, errKilled
 }
 
-func (k *killedStore) SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, inputs []uint32) error {
+func (k *killedStore) SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, moved utxo.OwedSlotMoves) error {
 	if k.settles < 0 {
-		return k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs)
+		return k.Store.SettleSlotLaneMoves(ctx, txid, position, moved)
 	}
 
 	if k.settles > 0 {
-		_ = k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs[:min(k.settles, len(inputs))])
+		_ = k.Store.SettleSlotLaneMoves(ctx, txid, position, utxo.OwedSlotMoves{Inputs: moved.Inputs[:min(k.settles, len(moved.Inputs))]})
 	}
 
 	return errKilled
@@ -2628,7 +3079,7 @@ func (g *gatedStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, 
 	return g.Store.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
+func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) (bool, error) {
 	if g.beforeRewrite != nil {
 		g.beforeRewrite()
 	}
@@ -2647,4 +3098,161 @@ func gate() (pause func(), reached, release chan struct{}) {
 			<-release
 		})
 	}, reached, release
+}
+
+// A page takes its master's lane position from the clear that makes it spendable, and no later
+// clear writes one, so a clear that cannot read the position clears nothing and a repeat finishes it.
+func TestPagesTakeTheMastersLanePosition(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	position := lane.Pack(203, 11)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(position))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	requireCreating := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.True(t, creating, "record %d stays creating", idx)
+		}
+	}
+
+	requireCleared := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.False(t, creating, "record %d", idx)
+
+			v, ok := recordBin(t, client, store, tx, idx, fields.LanePosition)
+			require.True(t, ok, "record %d holds a position", idx)
+			require.Equal(t, int(lane.ToSigned(position)), v, "record %d", idx)
+		}
+	}
+
+	t.Run("a finalize whose master read fails", func(t *testing.T) {
+		tx := laneParent(t, 41, 10)
+		md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		for range 2 {
+			require.ErrorIs(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt), errors.ErrStorageError)
+			requireCreating(t, tx)
+		}
+
+		store.RestoreMasterRead()
+
+		require.NoError(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt))
+		requireCleared(t, tx)
+	})
+
+	// half stores a transaction of three records whose clear failed, so all keep creating: the
+	// state a duplicate create finishes. It takes position from the source.
+	half := func(t *testing.T, seed uint32) *bt.Tx {
+		t.Helper()
+
+		parent := laneParent(t, seed, 1)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(203, 10)))
+		require.NoError(t, err)
+
+		child := laneChild(t, parent, 0)
+		for range 9 {
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+		}
+
+		// The repeats take positions of their own, which no record ends up holding.
+		positions := make([]uint64, 0, 11)
+		positions = append(positions, position)
+		for place := range uint64(10) {
+			positions = append(positions, lane.Pack(203, 20+place))
+		}
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+
+		store.FailChildAdoption(true)
+		_, _, err = store.SpendAndCreate(ctx, child, 101)
+		store.RestoreBatchOperate()
+		require.NoError(t, err)
+		requireCreating(t, child)
+
+		return child
+	}
+
+	requireSpendAnswersPosition := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		spends, err := store.SpendWithLanePosition(ctx, laneChild(t, tx, 5), 101, lane.Pack(9, 3), utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		require.Len(t, spends, 1)
+		require.Equal(t, position, spends[0].ParentLanePosition)
+	}
+
+	t.Run("a duplicate create finishes the pages", func(t *testing.T) {
+		tx := half(t, 42)
+
+		_, _, err := store.SpendAndCreate(ctx, tx, 101)
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		requireCleared(t, tx)
+		requireSpendAnswersPosition(t, tx)
+	})
+
+	t.Run("a duplicate create whose master read fails", func(t *testing.T) {
+		tx := half(t, 43)
+
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		for range 2 {
+			_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			requireCreating(t, tx)
+		}
+
+		// A create that carries mined block info is not told the transaction is there to be used.
+		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 101}))
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.NotErrorIs(t, err, errors.ErrTxExists)
+		requireCreating(t, tx)
+
+		// A create that spends goes on to finalize the record, which cannot read the position either.
+		_, _, err = store.SpendAndCreate(ctx, tx, 101)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		requireCreating(t, tx)
+
+		store.RestoreMasterRead()
+
+		_, _, err = store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		requireCleared(t, tx)
+		requireSpendAnswersPosition(t, tx)
+	})
+
+	t.Run("at off a duplicate create whose master read fails still clears", func(t *testing.T) {
+		tx := half(t, 44)
+
+		atLaneStep(t, tSettings, settings.LaneMigrationOff)
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.False(t, creating, "record %d", idx)
+		}
+	})
 }

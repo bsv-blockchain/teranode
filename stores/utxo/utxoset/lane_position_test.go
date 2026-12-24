@@ -228,6 +228,7 @@ func TestLanePositionContractUtxoset(t *testing.T) {
 			require.NoError(t, err)
 			require.Nil(t, got.ParentLanePositions)
 		})
+		t.Run("a reversed conflict", func(t *testing.T) { tests.LaneReverseConflictRecordsSpenderPosition(t, s, nil) })
 		t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, s) })
 		t.Run("returned by the mined write", func(t *testing.T) { tests.LanePositionReturnedByMinedWrite(t, s, utxo.MinedLaneRouteUtxoset) })
 		t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, s, "utxoset") })

@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -37,7 +38,6 @@ const (
 const (
 	FillCopyWritten          LaneFillCount = "parent copy: written"
 	FillCopySentinel         LaneFillCount = "parent copy: written, with lane 255 position 1 for each parent whose record is gone"
-	FillCopyTooMany          LaneFillCount = "parent copy: not filled, more distinct parents than the bin holds"
 	FillCopyParentNoPosition LaneFillCount = "parent copy: not filled, a parent's record holds no position"
 	FillCopyNoInputs         LaneFillCount = "parent copy: not filled, the record's inputs are not stored"
 	FillCopyExternalMissing  LaneFillCount = "parent copy: not filled, the record's external transaction is missing from the external store"
@@ -146,9 +146,10 @@ type LaneFillOptions struct {
 //   - on a master record that is not a coinbase and has no copy of its parents' positions, the copy,
 //     from the record's inputs and each parent's own position. A parent with no record gets lane 255
 //     position 1, as a spent slot does: legacy pruning deleted it, so it was mined long before. A
-//     copy is whole or absent: a parent without a position, too many parents for the bin, or no
-//     stored inputs leave it absent. A record stored without its inputs was mined below the
-//     checkpoint, and the audit counts it as needing none;
+//     copy is whole or absent: a parent without a position, or no stored inputs, leave it absent.
+//     A record stored without its inputs was mined below the checkpoint, and the audit counts it as
+//     needing none. A copy too long for the record is written in part records, before the marker
+//     that names them goes into the record (lane_parts.go);
 //   - each slot move a master record lists as owed: the parent's slot is moved to the record's own
 //     position, as the pruner moves it, and the move is settled. A move with nothing left to do (the
 //     parent gone, its output spent by another spender, or its slot already holding the record's
@@ -280,7 +281,7 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 			}
 		}
 
-		if owed := decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()]); len(owed) > 0 {
+		if owed := decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()]); !owed.None() {
 			if err = f.planOwedMoves(ctx, rec.Key, txid, binLanePosition(bins[fields.LanePosition.String()]), owed, &inputs, &plan, counts); err != nil {
 				return nil, nil, false, err
 			}
@@ -303,6 +304,14 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 	if plan.sentinel {
 		if err = f.writeSentinelRow(ctx); err != nil {
 			return nil, nil, false, err
+		}
+	}
+
+	// The parts go before the record's write, so a marker never names a part that is not there. A run
+	// stopped between them leaves no bin, and a run again writes both.
+	if len(plan.copy) > maxParentLanePositions {
+		if err = f.s.writeParentLaneParts(ctx, &txid, 0, plan.copy); err != nil {
+			return nil, nil, false, errors.NewStorageError("[lane fill] writing the parent copy of %s in parts", txid, err)
 		}
 	}
 
@@ -341,7 +350,11 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SpendingLanePositions.String(), p.slots)))
 	}
 
-	if p.copy != nil {
+	switch {
+	case len(p.copy) > maxParentLanePositions:
+		// The list itself is in the parts fillOnce wrote.
+		ops = append(ops, aerospike.PutOp(parentLaneMarkerBin(len(p.copy), 0)))
+	case p.copy != nil:
 		bin, err := parentLanePositionsBin(p.copy)
 		if err != nil {
 			return nil, err
@@ -354,7 +367,7 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 		if len(p.stillOwed) == 0 {
 			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SlotMovesOwed.String(), nil)))
 		} else {
-			ops = append(ops, aerospike.PutOp(slotMovesOwedBin(p.stillOwed)))
+			ops = append(ops, aerospike.PutOp(slotMovesOwedBin(utxo.OwedSlotMoves{Inputs: p.stillOwed})))
 		}
 	}
 
@@ -362,6 +375,8 @@ func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 }
 
 // apply returns bins as the record holds them after the plan's write, in the types a read returns.
+// A copy stored in parts stands here as the whole list, which is what the audit's tally judges, on
+// a dry run too, when there are no parts to read.
 func (p *fillPlan) apply(bins aerospike.BinMap) aerospike.BinMap {
 	out := maps.Clone(bins)
 
@@ -692,11 +707,6 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 		}
 	}
 
-	if len(parents) > maxParentLanePositions {
-		counts[FillCopyTooMany]++
-		return nil
-	}
-
 	positions, err := f.ownPositions(ctx, parents, aerospike.ReadModeAPOne)
 	if err != nil {
 		return err
@@ -753,11 +763,18 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 }
 
 // planOwedMoves makes, or on a dry run counts, each slot move the record lists as owed, and
-// settles each one that is done or has nothing left to do.
-func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid chainhash.Hash, own uint64, owed []uint32,
+// settles each one that is done or has nothing left to do. A record that owes every input has each
+// input's move made and counted, and is settled only when none is left to do.
+func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid chainhash.Hash, own uint64, owed utxo.OwedSlotMoves,
 	fi *fillInputs, plan *fillPlan, counts map[LaneFillCount]int64) error {
+	// A record that cannot be worked on counts the mark of every input once.
+	listed := int64(len(owed.Inputs))
+	if owed.All {
+		listed = 1
+	}
+
 	if !lane.Valid(own) {
-		counts[FillOwedNoPosition] += int64(len(owed))
+		counts[FillOwedNoPosition] += listed
 		return nil
 	}
 
@@ -768,11 +785,20 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 
 	switch {
 	case fi.externalMissing:
-		counts[FillOwedNoExternal] += int64(len(owed))
+		counts[FillOwedNoExternal] += listed
 		return nil
 	case len(inputs) == 0:
-		counts[FillOwedNoInputs] += int64(len(owed))
+		counts[FillOwedNoInputs] += listed
 		return nil
+	}
+
+	indexes := owed.Inputs
+
+	if owed.All {
+		indexes = make([]uint32, len(inputs))
+		for i := range indexes {
+			indexes[i] = uint32(i) //nolint:gosec // an input index fits
+		}
 	}
 
 	type owedRead struct {
@@ -788,11 +814,11 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 	)
 
 	// Every replica is read: a parent a migrating replica answers as not found would settle the
-	// move for good. Owed moves are few, so the wider read costs little.
+	// move for good. Only a record left by a race owes moves, so the wider read costs little overall.
 	readPolicy := aerospike.NewBatchReadPolicy()
 	readPolicy.ReadModeAP = aerospike.ReadModeAPAll
 
-	for _, in := range owed {
+	for _, in := range indexes {
 		if int(in) >= len(inputs) {
 			counts[FillOwedBadInput]++
 			kept = append(kept, in)
@@ -880,15 +906,10 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 				landed[i] = true
 			}
 		} else {
-			for start := 0; start < len(moves); start += maxBatchKeys {
-				end := min(start+maxBatchKeys, len(moves))
+			var mErr error
 
-				chunk, mErr := f.s.moveSlots(ctx, moves[start:end])
-				if mErr != nil {
-					return mErr
-				}
-
-				copy(landed[start:end], chunk)
+			if landed, mErr = f.s.moveSlots(ctx, moves); mErr != nil {
+				return mErr
 			}
 		}
 
@@ -903,7 +924,8 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		}
 	}
 
-	if settled > 0 {
+	// The mark of every input goes only with every move done, and is never narrowed to indexes.
+	if settled > 0 && (!owed.All || len(kept) == 0) {
 		plan.settle = true
 		plan.stillOwed = kept
 	}

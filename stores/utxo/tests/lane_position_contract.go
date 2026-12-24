@@ -1297,6 +1297,42 @@ func LanePositionInUnminedIterator(t *testing.T, db utxostore.Store, shadow bool
 	}
 }
 
+// LaneReverseConflictRecordsSpenderPosition: a reorg that gives an output back to its first spender
+// records that spender's own position with the spend. slotPosition reads what the parent's output
+// records; it is nil for a store that records no position there.
+func LaneReverseConflictRecordsSpenderPosition(t *testing.T, db utxostore.Store, slotPosition func(t *testing.T, parent *bt.Tx, vout uint32) uint64) {
+	ctx := context.Background()
+
+	root := BuildMultiWorkload(t, 0xfa, 1, 1).Roots[0]
+	_, _, err := db.SpendAndCreate(ctx, root, 900, utxostore.WithCreateOnly(), utxostore.WithLanePosition(lane.Pack(5, 62_000)))
+	require.NoError(t, err)
+
+	first, rival := crashSpendTx(t, root, 80_000), crashSpendTx(t, root, 70_000)
+	firstPosition := lane.Pack(5, 62_001)
+
+	_, _, err = db.SpendAndCreate(ctx, first, 901, utxostore.WithLanePosition(firstPosition))
+	require.NoError(t, err)
+	_, _, err = db.SpendAndCreate(ctx, rival, 901, utxostore.WithCreateOnly(), utxostore.WithConflicting(true), utxostore.WithLanePosition(lane.Pack(5, 62_002)))
+	require.NoError(t, err)
+
+	offChain := utxostore.NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return false, nil })
+
+	_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*rival.TxIDChainHash()}, nil, utxostore.NoAncestryGuard,
+		utxostore.WithRecoveryChainGuard(offChain))
+	require.NoError(t, err)
+	require.Equal(t, rival.TxIDChainHash(), crashSpender(t, ctx, db, root), "precondition: the rival took the output")
+
+	_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*rival.TxIDChainHash()}, offChain)
+	require.NoError(t, err)
+
+	require.Equal(t, first.TxIDChainHash(), crashSpender(t, ctx, db, root))
+	requireLanePosition(t, db, first, firstPosition, "the restored spender keeps its position")
+
+	if slotPosition != nil {
+		require.Equal(t, firstPosition, slotPosition(t, root, 0), "the output records the restored spender's position")
+	}
+}
+
 // LaneStrictRefusesAParentWithoutAPosition: under strict lane input (setStrict) a spend of a parent
 // without a lane position is refused on every call shape, writes nothing, and is refused again on a
 // repeat. A child stored before lane input was strict keeps its spends.
@@ -1503,6 +1539,38 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		// A caller that brings the parent's valid position is let through too.
 		withCopy := multiSpend(t, 10, []*bt.Tx{root1}, []uint32{0}, 1)
 		_, _, err = db.SpendAndCreate(ctx, withCopy, 901, utxostore.WithLanePosition(lane.Pack(5, 61_005)), utxostore.WithParentLanePositions([]uint64{positioned}))
+		require.NoError(t, err)
+	})
+
+	t.Run("a bad list of parents' positions", func(t *testing.T) {
+		// Both parents hold a position, so only the list the caller brings is at fault.
+		parents := BuildMultiWorkload(t, 0xf9, 1, 2).Roots
+		first, second := lane.Pack(5, 61_030), lane.Pack(5, 61_031)
+
+		for i, position := range []uint64{first, second} {
+			_, _, err := db.SpendAndCreate(ctx, parents[i], 900, utxostore.WithCreateOnly(), utxostore.WithLanePosition(position))
+			require.NoError(t, err)
+		}
+
+		child := multiSpend(t, 17, parents, []uint32{0, 0}, 1)
+		position := utxostore.WithLanePosition(lane.Pack(5, 61_032))
+
+		for name, list := range map[string][]uint64{"an entry that is none": {first, lane.None}, "too short": {first}, "too long": {first, second, first}} {
+			t.Run(name, func(t *testing.T) {
+				copied := utxostore.WithParentLanePositions(list)
+				requireRefused(t, child, position, copied)
+				requireRefused(t, child, position, copied, utxostore.WithCreateOnly(), utxostore.WithConflicting(true))
+				requireNotStored(t, db, child)
+				requireUnspent(t, db, parents[0], 0)
+				requireUnspent(t, db, parents[1], 0)
+			})
+		}
+
+		// Lenient input takes the same list, which the store drops.
+		setStrict(false)
+		defer setStrict(true)
+
+		_, _, err := db.SpendAndCreate(ctx, child, 901, position, utxostore.WithParentLanePositions([]uint64{first, lane.None}))
 		require.NoError(t, err)
 	})
 

@@ -1533,12 +1533,12 @@ func (t *TxMetaCache) SpendWaitTimeout() time.Duration {
 
 // ReadRecordLanes returns what the wrapped store reads of a record's lane position, so a
 // roll-forward through the cache carries it; lane.None when that store reads none.
-func (t *TxMetaCache) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, []uint32, error) {
+func (t *TxMetaCache) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, utxo.OwedSlotMoves, error) {
 	if reader, ok := utxo.As[utxo.RecordLaneReader](t.utxoStore); ok {
 		return reader.ReadRecordLanes(ctx, txid)
 	}
 
-	return lane.None, nil, nil
+	return lane.None, utxo.OwedSlotMoves{}, nil
 }
 
 // TakeSpendLease delegates to the wrapped store.

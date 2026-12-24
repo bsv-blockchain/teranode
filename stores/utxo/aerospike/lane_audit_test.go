@@ -225,6 +225,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.IsCoinbase.String():   true,
 		fields.BlockIDs.String():     []interface{}{11},
 		fields.LanePosition.String(): signed(lane.CoinbasePosition(11)),
+		// The mark of every input counts as one owed move.
+		fields.SlotMovesOwed.String(): []interface{}{-1},
 	})
 	put(txD[:], aerospike.BinMap{
 		fields.TxID.String():                  txD[:],
@@ -344,7 +346,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.SlotFrozen:               1,
 		audit.SlotEmpty:                1, // B
 		audit.SlotUnreadable:           3, // D, its page and E
-		audit.OwedMoves:                2,
+		audit.OwedMoves:                3,
 		audit.PageWithOwn:              4, // A's, the 130-output child's, E's and F's
 		audit.PageOwnWrong:             1, // E's
 		audit.PageNoMaster:             1, // F's

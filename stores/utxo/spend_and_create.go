@@ -391,6 +391,12 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		return nil, nil, errors.NewInvalidArgumentError("SpendAndCreate: WithCreating is managed by the create-first path and must not be passed by callers")
 	}
 
+	// A caller's bad list of the parents' positions is refused first, for every call shape.
+	strict, ok := findIn[LaneStrictStore](s)
+	if err = CheckParentLanePositionList(ok && strict.LaneStrict(), tx, options.ParentLanePositions); err != nil {
+		return nil, nil, err
+	}
+
 	// Under strict lane input a parent without a lane position is a fault. The parents are read
 	// before anything is taken or spent, so a refusal writes nothing and a repeat meets it again.
 	var parentLanes map[chainhash.Hash]uint64
@@ -451,13 +457,21 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		spender = options.LanePosition
 	}
 
+	// A netted list's copy holds the positions the list proposed, not what its parents hold.
+	proposedList := options.proposedParentLanes && len(options.ParentLanePositions) > 0
+
 	// Create-first ordering (create tentative → spend → finalize) applies only to the
 	// combined path. Single-phase callers (CreateOnly / SpendOnly, e.g. coinbase, seeding,
 	// reorg/conflict helpers) keep the direct behaviour — there is nothing to sequence.
 	if createFirst && !options.CreateOnly && !options.SpendOnly {
 		blockContext := options.IgnoreFlags.IgnoreLocked || len(options.MinedBlockInfos) > 0
 
-		md, spends, err := sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, opts...)
+		// The strict read answered every parent (checkParentLanes), so the create carries the list.
+		if list := parentListFrom(tx, parentLanes); list != nil {
+			opts = append(opts[:len(opts):len(opts)], WithParentLanePositions(list))
+		}
+
+		md, spends, err := sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, proposedList, opts...)
 
 		fillSpendLanes(spends, parentLanes)
 
@@ -503,6 +517,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			// moves are the slots that name the transaction at a position other than the one this
 			// round's create carries, which the create records as owed; nil with no race.
 			moves []SlotLaneRewrite
+			// listErr is why this round's create must not run: its list of its parents' positions
+			// could not be built.
+			listErr error
 		)
 
 		createOpts := opts
@@ -580,13 +597,17 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				moves = AppendSlotLaneRewrites(nil, spends, proposed, spender)
 			}
 
-			// The child's copy of its parents' lane positions, from what its spends answered, when the
-			// caller brought none: the bulk paths spend parents they never read. A spend that carried no
-			// spender position asked for none, so lane positions off changes nothing here.
-			if spender != lane.None && options.ParentLanePositions == nil {
-				if parents := SpendLanePositions(tx, spends); parents != nil {
-					opts = append(opts[:len(opts):len(opts)], WithParentLanePositions(parents))
-				}
+			// The child's copy of its parents' lane positions, from what this round's spends answered,
+			// when the caller brought none, as the bulk paths spend parents they never read, or brought
+			// a list's proposals. A spend that carried no spender position asked for none, so lane
+			// positions off changes nothing here.
+			var parents []uint64
+
+			switch {
+			case proposedList:
+				parents, listErr = listInPlaceOfProposals(ctx, logger, s, tx, spends)
+			case spender != lane.None && options.ParentLanePositions == nil:
+				parents = SpendLanePositions(tx, spends)
 			}
 
 			// The create records the slots it leaves to move on its own record, so a pod that dies
@@ -597,12 +618,23 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				createOpts = append(opts[:len(opts):len(opts)], WithSlotMovesOwed(SlotMoveInputs(moves)))
 			}
 
+			if parents != nil {
+				createOpts = append(createOpts[:len(createOpts):len(createOpts)], WithParentLanePositions(parents))
+			}
+
 			// crash-consistency seam: parents spent, child record not yet created.
 			// Inside the spend branch so create-only calls never fire it.
 			failpoint.Inject(failpoint.UTXOSpendBeforeCreate)
 		}
 
-		md, err := s.Create(ctx, tx, blockHeight, createOpts...)
+		var md *meta.Data
+
+		// A list that could not be built ends the call as a Create of unknown outcome does.
+		err := listErr
+		if err == nil {
+			md, err = s.Create(ctx, tx, blockHeight, createOpts...)
+		}
+
 		if err == nil {
 			if adoptedAway {
 				taker.BurnLanePosition(options.Caller, LaneBurnAdopted)
@@ -1688,6 +1720,8 @@ func releaseRollbackHold(ctx context.Context, logger ulogger.Logger, s rollbackH
 //     #1214 shape), and every rejected double-spend would leave a durable record. The per-input
 //     spends and the error are returned, with nil meta, so the caller can classify them. If the
 //     rollback fails, the returned error wraps both failures.
+//   - At lanes the record's list of its parents' positions cannot be made right after successful
+//     spends (correctCreatedParentList): as a failed finalize, without one being sent.
 //   - FinalizeTransaction fails after successful spends: it is retried up to 3 times with
 //     exponential backoff under a detached context. It clears only the record this call created,
 //     identified by the token Create returned. If every attempt fails, return an
@@ -1701,7 +1735,7 @@ func releaseRollbackHold(ctx context.Context, logger ulogger.Logger, s rollbackH
 //     finalizing before it cleared the first of them, so no rollback can claim it and delete
 //     those pages: it can only be completed (meta.Data.Finalizing).
 func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s SequentialStore,
-	tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext bool, spender uint64, taken takenPosition, opts ...CreateOption) (*meta.Data, []*Spend, error) {
+	tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext bool, spender uint64, taken takenPosition, proposedList bool, opts ...CreateOption) (*meta.Data, []*Spend, error) {
 	// Force WithCreating(true) last so it cannot be overridden by a caller option (belt and
 	// suspenders alongside the caller-supplied WithCreating rejection in SequentialSpendAndCreate).
 	createOpts := append(append([]CreateOption{}, opts...), WithCreating(true))
@@ -1912,6 +1946,18 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 		return nil, spends, err
 	}
 
+	// At lanes the record's list of its parents' positions is right before the record is finished.
+	if listErr := correctCreatedParentList(ctx, s, tx, md.Attempt, spends, proposedList, createOpts); listErr != nil {
+		releaseSpendLease(ctx, logger, s, hash, md.Attempt, md.Attempt)
+
+		followRecord(false)
+
+		logger.Errorf("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery: %v", hash.String(), listErr)
+		prometheusCreateFirstFinalizeFailed.Inc()
+
+		return md, spends, errors.NewProcessingError("SpendAndCreate create-first: the parent lane positions of %s could not be written, tx left creating for recovery", hash.String(), parentListWriteError(hash, listErr))
+	}
+
 	// The lease of the call that creates a record is its attempt token.
 	if finErr := finalizeDetached(ctx, logger, s, tx, md.Attempt, md.Attempt); finErr != nil {
 		if IsAlreadyFinal(finErr) {
@@ -1940,6 +1986,123 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 	followRecord(true)
 
 	return md, spends, nil
+}
+
+// correctCreatedParentList writes, at lanes and before a create-first call finishes its record, the
+// record's list of its parents' positions when the create, with createOpts, carried another list or
+// none. proposedList says that a list it carried holds proposals, which answer for no parent. The
+// positions it resolves are also set on spends.
+func correctCreatedParentList(ctx context.Context, s any, tx *bt.Tx, attempt []byte, spends []*Spend, proposedList bool, createOpts []CreateOption) error {
+	w, ok := parentListsWriter(s)
+	if !ok || !laneStrictNow(s) {
+		return nil
+	}
+
+	options := &CreateOptions{}
+	for _, opt := range createOpts {
+		opt(options)
+	}
+
+	known := options.ParentLanePositions
+	if proposedList {
+		known = nil
+	}
+
+	writeCtx, cancel := rollbackContext(WithLeaseBound(ctx), s)
+	defer cancel()
+
+	lists, errs := wantedParentLanes(writeCtx, s, []parentListWant{{tx: tx, spends: spends, list: known}}, false)
+	if errs[0] != nil {
+		w.CountParentLaneListFailures(1)
+
+		return errs[0]
+	}
+
+	if lists[0] == nil || slices.Equal(lists[0], options.ParentLanePositions) {
+		return nil
+	}
+
+	return w.WriteCreatingParentLanePositions(writeCtx, []chainhash.Hash{*tx.TxIDChainHash()}, [][]byte{attempt}, lists)[0]
+}
+
+// parentListWriteError is what a caller is told of err, which stopped the list of txid from being
+// made right under a context of its own. A context error there is not the caller's, and the retry
+// predicate refuses it, so a storage error without its text replaces it. Any other error is returned
+// as it is.
+func parentListWriteError(txid *chainhash.Hash, err error) error {
+	if !errors.IsContextError(err) {
+		return err
+	}
+
+	return errors.NewStorageError("the parent lane positions of %s could not be written in time", txid.String())
+}
+
+// writeRecoveredParentList writes, before a recovery finishes a record, the record's list of its
+// parents' positions: the re-spend's answers, else the parents' own positions, else, for a parent
+// that is gone, its entry in the list the record holds. At lanes a list that cannot be made right
+// is an error, and the record is left creating; at shadow it is logged.
+func writeRecoveredParentList(ctx context.Context, logger ulogger.Logger, s any, tx *bt.Tx, attempt []byte, spends []*Spend) error {
+	w, ok := parentListsWriter(s)
+	if !ok {
+		return nil
+	}
+
+	writeCtx, cancel := rollbackContext(WithLeaseBound(ctx), s)
+	defer cancel()
+
+	hash := tx.TxIDChainHash()
+
+	lists, errs := wantedParentLanes(writeCtx, s, []parentListWant{{tx: tx, spends: spends}}, true)
+
+	err := errs[0]
+
+	switch {
+	case err != nil:
+		w.CountParentLaneListFailures(1)
+	case lists[0] != nil:
+		err = w.WriteCreatingParentLanePositions(writeCtx, []chainhash.Hash{*hash}, [][]byte{attempt}, lists)[0]
+	}
+
+	if err == nil {
+		return nil
+	}
+
+	logger.Errorf("RollForwardCreating: the parent lane positions of %s could not be written: %v", hash.String(), err)
+
+	if !laneStrictNow(s) {
+		return nil
+	}
+
+	// The cause is not passed on: it may be a context error, which the retry predicate refuses.
+	return errors.NewStorageError("RollForwardCreating: the parent lane positions of %s could not be written, it is left creating for a later pass", hash.String())
+}
+
+// listInPlaceOfProposals is the list of its parents' positions a spend-first create carries in
+// place of a netted list's proposals: what its spends answered, and, at lanes, the parents' own
+// positions read for those they did not. Nil leaves the proposals. At lanes a list that cannot be
+// built is an error, and the record must not be created. The error is marked as a create of unknown
+// outcome, so the call keeps its spends: with no create, nothing says whether the transaction is
+// already stored, and reversing would free the inputs of a finished record. A repeat completes it.
+func listInPlaceOfProposals(ctx context.Context, logger ulogger.Logger, s any, tx *bt.Tx, spends []*Spend) ([]uint64, error) {
+	writer, ok := parentListsWriter(s)
+	if !ok {
+		return nil, nil
+	}
+
+	if !laneStrictNow(s) {
+		return SpendLanePositions(tx, spends), nil
+	}
+
+	lists, errs := wantedParentLanes(ctx, s, []parentListWant{{tx: tx, spends: spends}}, false)
+	if errs[0] != nil {
+		writer.CountParentLaneListFailures(1)
+
+		logger.Errorf("[SpendAndCreate][%s] the parent lane positions could not be built: %v", tx.TxIDChainHash(), errs[0])
+
+		return nil, MarkCreateOutcomeUnknown(errors.NewStorageError("[SpendAndCreate] the parent lane positions of %s could not be built, it is not created", tx.TxIDChainHash().String()))
+	}
+
+	return lists[0], nil
 }
 
 // takenPosition is the lane position a SequentialSpendAndCreate call took from the source, which the
@@ -2138,6 +2301,9 @@ type CreatingRollForwarder interface {
 //     conflicting: the record is still completed, as conflicting, and the error is one for which
 //     IsEndedConflicting is true. The caller owns no hand-off and has nothing to roll back. See
 //     endConflicting.
+//   - At lanes the record's list of its parents' positions cannot be made right before the
+//     finalize (writeRecoveredParentList): the lease is released, a storage error is returned and
+//     the record is still creating.
 //   - FinalizeTransaction fails with ErrTxNotFound: the record is gone, rolling back or owned by
 //     another attempt. The lease is released and the error is returned. The owner of the
 //     rollback, which was waiting for the lease, reverses every input of the transaction.
@@ -2356,6 +2522,12 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 		spends, _ = inputSpends(tx)
 	}
 
+	if err = writeRecoveredParentList(ctx, logger, s, tx, attempt, spends); err != nil {
+		releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+		return spends, false, err
+	}
+
 	// The spends are done, so the finalize runs to its end whatever happens to the caller's
 	// context: it ends with the rollback bound, as the creator's does. A finalize that stopped
 	// with its caller would leave the answer of a write that may still land with nobody to read it.
@@ -2455,6 +2627,12 @@ func endConflicting(ctx context.Context, logger ulogger.Logger, s creatingFinish
 		logger.Errorf("RollForwardCreating: tx %s can no longer be mined (%v) and could not be marked conflicting: %v", hash.String(), cause, err)
 
 		return errors.NewStorageError("RollForwardCreating: tx %s can no longer be mined and it, or a transaction that spends its outputs, could not be marked conflicting, it is left creating for a later pass", hash.String())
+	}
+
+	if err := writeRecoveredParentList(ctx, logger, s, tx, attempt, nil); err != nil {
+		releaseSpendLease(ctx, logger, s, hash, attempt, lease)
+
+		return err
 	}
 
 	if err := finalizeDetached(ctx, logger, s, tx, attempt, lease); err != nil {
