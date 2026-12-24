@@ -104,7 +104,7 @@ var (
 
 type modelOutput struct {
 	spender *chainhash.Hash
-	spentAt uint32 // latest height the spend was made or repeated at
+	spentAt uint32 // height the spend was made at; a repeat keeps it, as the store does
 	frozen  bool
 	isData  bool
 }
@@ -410,14 +410,12 @@ func (m *modelMachine) recordSpend(x *modelTx, inputs []modelInput, height uint3
 
 	for _, in := range inputs {
 		o := in.p.outputs[in.vout]
-		spentAt := height
-
 		if o.spender != nil && *o.spender == h {
-			spentAt = max(height, o.spentAt)
+			continue
 		}
 
 		o.spender = &h
-		o.spentAt = spentAt
+		o.spentAt = height
 	}
 }
 
@@ -1835,8 +1833,11 @@ func runOnce(rt *rapid.T, b ModelBackend, stats *modelStats, seed uint64, action
 	params.GenesisActivationHeight = 100
 	set.ChainCfgParams = &params
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	m := &modelMachine{
-		t: rt, r: recorder, ctx: context.Background(), b: b, set: &set, stats: stats, run: run,
+		t: rt, r: recorder, ctx: ctx, b: b, set: &set, stats: stats, run: run,
 		live: map[chainhash.Hash]*modelTx{}, names: map[chainhash.Hash]string{}, height: modelStartHeight,
 	}
 	run.ops = append(run.ops, fmt.Sprintf("settings: retention %d, get batch %d, start height %d", set.GlobalBlockHeightRetention, set.UtxoStore.GetBatcherSize, m.height))
@@ -1845,6 +1846,8 @@ func runOnce(rt *rapid.T, b ModelBackend, stats *modelStats, seed uint64, action
 
 	// Close on the way out of a failed run; its own failure must not replace the run's.
 	defer func() {
+		cancel() // a hung call would keep its locks into the next run
+
 		if m.store != nil {
 			store := m.store
 			m.store = nil

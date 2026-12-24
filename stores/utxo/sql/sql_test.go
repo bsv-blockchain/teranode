@@ -5154,12 +5154,16 @@ func sqlModelBackend(t *testing.T, engine string) tests.ModelBackend {
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
 
 		b.Reset = func() error {
+			// A call that hung in the last run may still hold its locks.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
 			var created bool
-			if err := db.QueryRow(`SELECT to_regclass('transactions') IS NOT NULL`).Scan(&created); err != nil || !created {
+			if err := db.QueryRowContext(ctx, `SELECT to_regclass('transactions') IS NOT NULL`).Scan(&created); err != nil || !created {
 				return err
 			}
 
-			_, err := db.Exec(`TRUNCATE transactions, conflict_intents CASCADE`)
+			_, err := db.ExecContext(ctx, `TRUNCATE transactions, conflict_intents CASCADE`)
 
 			return err
 		}
