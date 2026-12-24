@@ -990,10 +990,10 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 	return store
 }
 
-// Rows and lanes start only once the newest conversion segment is complete; shadow starts either
-// way and is strict only after it; off starts only before it, retrying until a read succeeds, or
-// when the service predates the conversion.
-func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
+// Lanes is strict without reading the conversion record, so a node with none starts; shadow is
+// strict only once the newest segment is complete; off starts only before that, retrying until a
+// read succeeds, or when the service predates the conversion.
+func TestDecideLaneStrictByStep(t *testing.T) {
 	orig, origRetry := laneConversionFinished, laneConversionReadRetry
 	t.Cleanup(func() { laneConversionFinished, laneConversionReadRetry = orig, origRetry })
 
@@ -1010,12 +1010,10 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 		wantErr    error
 		wantStrict bool
 		wantAsked  int // 1 when zero
+		notAsked   bool
 	}{
-		{name: "rows, conversion complete", step: settings.LaneMigrationRows, finished: true, wantStrict: true},
-		{name: "rows, conversion not complete", step: settings.LaneMigrationRows, wantErr: errors.ErrConfiguration},
-		{name: "lanes, conversion not complete", step: settings.LaneMigrationLanes, wantErr: errors.ErrConfiguration},
-		{name: "rows, record unreadable", step: settings.LaneMigrationRows, readErr: errors.NewServiceError("no blockchain"), wantErr: errors.ErrServiceUnavailable},
-		{name: "rows, empty segment complete in the store", step: settings.LaneMigrationRows, emptyStore: true, wantStrict: true},
+		{name: "lanes, conversion not complete", step: settings.LaneMigrationLanes, wantStrict: true, notAsked: true},
+		{name: "lanes, record unreadable", step: settings.LaneMigrationLanes, readErr: errors.NewServiceError("no blockchain"), wantStrict: true, notAsked: true},
 		{name: "shadow, empty segment complete in the store", step: settings.LaneMigrationShadow, emptyStore: true, wantStrict: true},
 		{name: "shadow, conversion not complete", step: settings.LaneMigrationShadow},
 		{name: "off, conversion complete", step: settings.LaneMigrationOff, finished: true, wantErr: errors.ErrConfiguration},
@@ -1060,7 +1058,11 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 			err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings)
 			if !tt.emptyStore {
 				wantAsked := max(tt.wantAsked, 1)
-				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers")
+				if tt.notAsked {
+					wantAsked = 0
+				}
+
+				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers, and not at all at lanes")
 			}
 
 			if tt.wantErr != nil {

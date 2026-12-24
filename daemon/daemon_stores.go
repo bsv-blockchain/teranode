@@ -271,18 +271,17 @@ func closeLaneStrictClient(logger ulogger.Logger, client blockchain.ClientI) {
 
 // decideLaneStrict records on appSettings, before any service reads it, whether this process's lane
 // input is strict (settings.UtxoStoreSettings.LaneStrict). At shadow that follows the conversion
-// record; rows and lanes are strict whatever it says, and refuse to start until the newest
-// conversion segment is complete, since their readers judge mined state from lane positions that
-// only a completed conversion vouches for. A process that cannot read the record does not start,
-// because guessing lenient would let input without positions through after conversion.
+// record, and a process that cannot read it does not start, because guessing lenient would let input
+// without positions through after conversion.
+//
+// Rows and lanes are strict whatever the record says, so it is not read there. Converting a store
+// that holds records before it moves to lanes is the operator's step (convert-lane-history).
 //
 // At off a process refuses to start while the newest segment is complete: it would create records
 // without lane positions, and a later start at shadow would trust the completion over them. It waits
 // for the record rather than start without it (readLaneConversionAtOff).
 func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
-	step := appSettings.UtxoStore.LaneMigration
-
-	switch step {
+	switch appSettings.UtxoStore.LaneMigration {
 	case settings.LaneMigrationOff:
 		finished, err := d.readLaneConversionAtOff(ctx, logger, appSettings)
 		if err != nil {
@@ -295,14 +294,10 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 
 		return nil
 
-	case settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes:
+	case settings.LaneMigrationShadow:
 		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
 		if err != nil {
 			return errors.NewServiceUnavailableError("[lane] cannot read whether the historical lane conversion has finished", err)
-		}
-
-		if step != settings.LaneMigrationShadow && !finished {
-			return errors.NewConfigurationError("[lane] utxostore_laneMigration=%s needs the historical lane conversion complete, and its newest segment is not, or none is recorded; stop every process and run teranode-cli convert-lane-history", step)
 		}
 
 		appSettings.UtxoStore.SetLaneConversionFinished(finished)

@@ -31,7 +31,11 @@ const laneConversionCommand = "convert-lane-history"
 
 const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without recording a
 segment. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
-every process, and lets a node start at rows once a build allows that step.
+every process. Run it to completion before moving a store that holds records to lanes: no process
+checks that at start, and records without lane positions then stall block validation and block
+assembly. On Aerospike a store that holds records completes only if it was synced from genesis at
+shadow, so reset a node whose store was seeded or holds records written at off. A node starting from nothing needs no
+conversion; on utxoset, run prepare-lane-schema before its first start at lanes.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,
@@ -165,8 +169,9 @@ as complete, since they would create records without lane positions. A teranode 
 whatever the error, until a read succeeds, and counts a service too old to have the call as not
 converted; a seeder import and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run,
-and refuses --count-only. Every process then reads the conversion as not finished: off may start, and shadow is not strict
-until a run without --reopen completes a segment again. Do not run an older build on a store whose
+and refuses --count-only. A process at off or shadow then reads the conversion as not finished: off may start, and shadow is
+not strict until a run without --reopen completes a segment again. A process at lanes does not read
+it and stays strict. Do not run an older build on a store whose
 conversion is complete: at off it does not read the conversion record, and at shadow it rejects
 the empty segment and fails to start.
 
@@ -1259,9 +1264,9 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 }
 
 // runLaneReopen records an empty segment above a complete newest one and leaves it unfinished, so
-// every process reads the conversion as not finished: a process may start at off, and shadow is
-// lenient until a later run of the command audits the store and completes a segment. It reads no
-// UTXO store record.
+// a process at off or shadow reads the conversion as not finished: a process may start at off, and
+// shadow is lenient until a later run of the command audits the store and completes a segment. It
+// reads no UTXO store record.
 func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConversionOptions, out io.Writer) error {
 	header, meta, err := src.GetBestBlockHeaderUncached(ctx)
 	if err != nil {
