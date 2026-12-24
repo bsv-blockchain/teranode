@@ -1762,13 +1762,34 @@ func (h *blockMoveHarness) requireStoredMeta(t *testing.T, store blob.Store, sub
 // A store still queued when the next block commits reads the parents it was made with, so its
 // subtree keeps its meta file.
 func TestSubtreeStoreQueued_ReadAfterTheNextBlockCommits_WritesTheMeta(t *testing.T) {
-	for _, mode := range blockMoveModes {
-		t.Run(mode.name, func(t *testing.T) {
+	nextBlock := func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest {
+		return h.heldStores(t)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		disk  bool
+		queue func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest
+	}{
+		{name: "next block, memory map", queue: nextBlock},
+		{name: "next block, disk map", disk: true, queue: nextBlock},
+		// a catch-up of one block keeps the map from before it, which is that block's input
+		{name: "one-block catch-up, disk map", disk: true, queue: func(t *testing.T, h *blockMoveHarness) []subtreeprocessor.NewSubtreeRequest {
+			queued := h.fill(t)
+			require.NoError(t, h.stp.Reorg([]*model.Block{}, []*model.Block{h.block(t)}))
+			done(h.taken(t))
+			require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
+
+			return queued
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			server, store, _, _ := setup(t)
-			h := newBlockMoveHarness(t, mode.disk)
+			h := newBlockMoveHarness(t, tc.disk)
 			p := startStorePipeline(t, server)
 
-			queued := h.heldStores(t)
+			queued := tc.queue(t, h)
+			require.NotEmpty(t, queued)
 
 			for i, result := range p.feed(queued) {
 				got := awaitResult(t, result)
@@ -2019,24 +2040,4 @@ func TestSubtreeStoreQueued_DiskCatchUpRolledBack_ClosesTheAbandonedMaps(t *test
 
 	done(abandoned)
 	done(preCatchUp)
-}
-
-// A catch-up of one block keeps the map from before it for its queued stores: it is that block's input.
-func TestSubtreeStoreQueued_OneBlockDiskCatchUp_WritesTheMeta(t *testing.T) {
-	server, store, _, _ := setup(t)
-	h := newBlockMoveHarness(t, true)
-	p := startStorePipeline(t, server)
-
-	queued := h.fill(t)
-	require.NoError(t, h.stp.Reorg([]*model.Block{}, []*model.Block{h.block(t)}))
-	done(h.taken(t))
-	require.Equal(t, 2, h.populatedMaps(), "the old map is kept for the queued stores")
-
-	for i, result := range p.feed(queued) {
-		got := awaitResult(t, result)
-		require.True(t, got.OK(), "%+v", got)
-		h.requireStoredMeta(t, store, queued[i].Subtree)
-	}
-
-	require.Equal(t, 1, h.populatedMaps(), "the last build closes the old map")
 }

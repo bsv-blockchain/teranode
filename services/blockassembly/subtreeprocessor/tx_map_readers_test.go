@@ -376,6 +376,9 @@ func TestTxMapReaders_DeferredDiskClearFailureIsLoggedNotLeftPending(t *testing.
 			require.Equal(t, 1, held.Length(), "a failed rotation leaves the entries")
 			require.False(t, NewSubtreeRequest{parents: hold}.Superseded())
 
+			held.hold().release()
+			require.Equal(t, before+float64(failures), testutil.ToFloat64(counter), "a later release does not run the failed clear again")
+
 			held.recordCloseWarn(errors.NewStorageError("an earlier close failed"))
 			require.Error(t, stp.resetSubtreeState(true), "the populated half is not installed")
 			require.Error(t, held.TakeErr(), "the processor's own clear leaves its failure for the processor")
