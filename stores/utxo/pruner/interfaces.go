@@ -3,7 +3,11 @@
 // blocks reach a certain age, coordinating with block persistence to ensure data safety.
 package pruner
 
-import "context"
+import (
+	"context"
+
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
 
 // Service defines the interface for a pruner service that manages background cleanup jobs.
 type Service interface {
@@ -36,4 +40,15 @@ type Observer interface {
 	// height is the block height that was pruned up to.
 	// recordsProcessed is the number of records that were pruned.
 	OnPruneComplete(height uint32, recordsProcessed int64)
+}
+
+// LaneFloorSource reads the newest stored floor of each lane. blockchain.ClientI satisfies it.
+type LaneFloorSource interface {
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+}
+
+// LaneFloorConsumer is a UTXO store whose prune pass drops by the lane floors.
+type LaneFloorConsumer interface {
+	// SetLaneFloorSource gives the store the floors. Call it before the pruner runs.
+	SetLaneFloorSource(source LaneFloorSource)
 }

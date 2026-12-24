@@ -202,6 +202,11 @@ func (s *Store) nettedBelowGate(o *utxo.CreateOptions) (bool, error) {
 		return true, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] a list below the checkpoint is netted, and the netted write does not model frozen, conflicting, create-only or spend-only creates")
 	}
 
+	// At lanes the write needs to know whether an earlier attempt at the block may have written it.
+	if s.stopsMinedWrites() && o.BlockAttempt == nil {
+		return true, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] a list below the checkpoint at utxostore_laneMigration lanes needs utxo.WithBlockAttempt")
+	}
+
 	return true, nil
 }
 
@@ -260,9 +265,9 @@ type netBelowTx struct {
 	txid  chainhash.Hash
 	ident bool
 	// burn says why the transaction's lane position burned once its chunk failed: outcome_unknown,
-	// set before the chunk sends its COMMIT, since a failure from then on may have landed, or
-	// rolled_back for one that failed before. A byte in ident's padding,
-	// so the struct does not grow. Each chunk writes only its own transactions', and they are read
+	// set before the chunk sends its COMMIT, since a failure from then on may have landed; refused
+	// when a closed or dropped tx_below partition rejected the chunk; rolled_back for any other
+	// failure before the COMMIT. A byte in ident's padding, so the struct does not grow. Each chunk writes only its own transactions', and they are read
 	// after every chunk ends.
 	burn listBurn
 	// netted[vin] is true when input vin spends an output of an earlier transaction of the
@@ -272,6 +277,11 @@ type netBelowTx struct {
 	listSpent []uint32
 	result    utxo.SpendAndCreateMultiResult
 }
+
+// writtenBefore reports, from the chunk's probe to its commit, that an earlier attempt at the block
+// wrote the transaction's tx_below row. The probe then holds that row's lane position in the
+// result's Meta, which the result keeps, so the struct does not grow for it.
+func (it *netBelowTx) writtenBefore() bool { return it.result.Meta != nil }
 
 func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndCreateMultiList,
 	blockHeight uint32, positions []uint64) ([]utxo.SpendAndCreateMultiResult, error) {
@@ -304,7 +314,29 @@ func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndC
 		}
 	}
 
-	ident, err := s.identityHeld(ctx, s.pool, list.TxIDs)
+	// At lanes the identity probe also records the block attempt, in the same round trip, and says
+	// whether the chunks have to look for what an earlier attempt wrote.
+	lanes := s.stopsMinedWrites()
+
+	var (
+		ident map[chainhash.Hash]bool
+		look  bool
+		err   error
+	)
+
+	if lanes {
+		if len(positions) != len(txs) {
+			return nil, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] a list below the checkpoint at utxostore_laneMigration lanes needs a lane position for every transaction")
+		}
+
+		ident, look, err = s.markBelowAttempt(ctx, list, mi.BlockHeight)
+		// A block half written before the switch to lanes has no mark, so while a tx_mined
+		// partition is left every chunk looks.
+		look = look || s.oldMined.Load()
+	} else {
+		ident, err = s.identityHeld(ctx, s.pool, list.TxIDs)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +378,15 @@ func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndC
 		items[i] = it
 	}
 
-	if err := s.ensureTxMinedPartition(ctx, mi.BlockHeight); err != nil {
+	// The records go to tx_below at lanes and to tx_mined below it. A partition refused here
+	// burns the list's positions rather than handing them out again.
+	if lanes {
+		err = s.ensureBelowPartitions(ctx, positions)
+	} else {
+		err = s.ensureTxMinedPartition(ctx, mi.BlockHeight)
+	}
+
+	if err != nil {
 		return nil, err
 	}
 
@@ -370,11 +410,18 @@ func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndC
 
 			// A transaction with no reason yet failed before its chunk sent the COMMIT (see
 			// netBelowChunk), so nothing of it was written.
-			err := s.netBelowChunk(gCtx, chunk, list, blockHeight, spender, positions)
+			err := s.netBelowChunk(gCtx, chunk, list, blockHeight, spender, positions, look)
 			if err != nil {
+				burn := listBurnRolledBack
+				if lanes && isCheckViolation(err) {
+					// A closed or a dropped tx_below partition refused the chunk, and its positions
+					// are not offered again.
+					burn = listBurnRefused
+				}
+
 				for _, it := range chunk {
 					if it.burn == listBurnNone {
-						it.burn = listBurnRolledBack
+						it.burn = burn
 					}
 				}
 			}
@@ -385,13 +432,22 @@ func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndC
 
 	err = g.Wait()
 
+	refused := lanes && isCheckViolation(err)
+
 	// A transaction its chunk rolled back whole before sending the COMMIT wrote nothing, so its
 	// position also goes back once every chunk has ended. The deferred burnList counts it as burned.
+	// None goes back from a list a tx_below partition refused: a chunk the failure cancelled may hold
+	// positions of that partition.
 	s.returnRolledBackList(positions, func(i int) bool {
-		return items[i].burn == listBurnRolledBack && items[i].result.Status == utxo.MultiTxNotAttempted
+		return !refused && items[i].burn == listBurnRolledBack && items[i].result.Status == utxo.MultiTxNotAttempted
 	})
 
 	if err != nil {
+		if refused {
+			// A tx_below partition was closed or dropped under this process's cache.
+			s.forgetBelowPartitions(positions)
+		}
+
 		return nil, err
 	}
 
@@ -533,7 +589,7 @@ INSERT INTO tx_body (created_height, txid, raw_tx)
 SELECT * FROM unnest($1::int[], $2::bytea[], $3::bytea[])`
 
 func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *utxo.SpendAndCreateMultiList,
-	blockHeight uint32, spender map[nettedKey]nettedSpender, positions []uint64) error {
+	blockHeight uint32, spender map[nettedKey]nettedSpender, positions []uint64, look bool) error {
 	createItems := make([]*createItem, len(chunk))
 	for k, it := range chunk {
 		createItems[k] = &createItem{tx: it.tx, blockHeight: blockHeight, options: listItemOptions(list, positions, it.pos)}
@@ -573,7 +629,7 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	// other create. The reverse order deadlocks: this chunk holds the fence shared and waits on a
 	// transaction lock, while the writer that holds that lock waits for the fence behind the
 	// stamp's exclusive request.
-	if err = s.netBelowLockAndProbe(ctx, dbTx, chunk); err != nil {
+	if err = s.netBelowLockAndProbe(ctx, dbTx, chunk, look); err != nil {
 		return err
 	}
 
@@ -585,9 +641,12 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	var identRows, newRows []int
 
 	for i, owner := range plan.owner {
-		if chunk[owner].ident {
+		switch {
+		case chunk[owner].ident:
 			identRows = append(identRows, i)
-		} else {
+		case chunk[owner].writtenBefore():
+			// An earlier attempt wrote the transaction: nothing of it is written again.
+		default:
 			newRows = append(newRows, i)
 		}
 	}
@@ -599,8 +658,8 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	// A transaction stored unmined before its block takes today's block-path create, which
 	// records its containment from the identity row and writes nothing else. The statement still
 	// carries each transaction's body and scripts, so it goes out in batches bounded like the
-	// bodies, in this database transaction.
-	if len(identRows) > 0 {
+	// bodies, in this database transaction. At lanes there is no containment to record.
+	if len(identRows) > 0 && !s.stopsMinedWrites() {
 		for _, rows := range planBatches(plan, identRows, nettedBodiesBatchRows, nettedBodiesBatchBytes) {
 			if err = s.runMinedPlan(ctx, dbTx, plan.subset(rows)); err != nil {
 				return err
@@ -648,7 +707,9 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 			continue
 		}
 
-		it.result = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxExisted}
+		// Meta stays nil, except the first position of a record an earlier attempt wrote; the
+		// position offered now burns.
+		it.result.Status = utxo.MultiTxExisted
 	}
 
 	return nil
@@ -680,7 +741,7 @@ func (s *Store) netBelowFault(chunk []*netBelowTx) error {
 // no coin to delete. A writer that comes after the commit finds that record and its claim does
 // not take. Without the record, such a transaction could be stored a second time as unmined, with
 // every output a coin, while the chunk of its parent still runs.
-func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx) error {
+func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, look bool) error {
 	ids := make([][]byte, len(chunk))
 
 	var unknown []chainhash.Hash
@@ -701,6 +762,11 @@ func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*
 		return nil
 	}
 
+	// An earlier attempt at the block may have written some of them.
+	if look {
+		return s.belowHeld(ctx, dbTx, chunk, unknown)
+	}
+
 	held, err := s.identityHeld(ctx, dbTx, unknown)
 	if err != nil {
 		return err
@@ -715,7 +781,8 @@ func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*
 	return nil
 }
 
-// netBelowClaim inserts the mined records and returns the txids whose record is new.
+// netBelowClaim inserts the mined records, tx_below rows at lanes, and returns the txids whose
+// record is new.
 func (s *Store) netBelowClaim(ctx context.Context, dbTx pgx.Tx, p *createPlan) (map[string]bool, error) {
 	claimed := make(map[string]bool, len(p.owner))
 	if len(p.owner) == 0 {
@@ -724,15 +791,21 @@ func (s *Store) netBelowClaim(ctx context.Context, dbTx pgx.Tx, p *createPlan) (
 
 	s.countCreatesAheadOfTip(p)
 
-	stmt, argCount := nettedMinedSQL, 9
-	if s.laneColumn {
-		stmt, argCount = nettedMinedLaneSQL, 10
-	}
+	var (
+		stmt string
+		args []any
+	)
 
-	args := append(make([]any, 0, argCount),
-		p.txids, p.minedHeight, p.blockID, p.subtreeIdx, p.heights, p.sizes, p.fees, p.createdAt, p.txFlags)
-	if s.laneColumn {
-		args = append(args, p.lanes)
+	switch {
+	case s.stopsMinedWrites():
+		stmt = belowClaimSQL
+		args = []any{p.lanes, p.createdAt, p.fees, p.sizes, p.heights, p.txFlags, p.txids}
+	case s.laneColumn:
+		stmt = nettedMinedLaneSQL
+		args = []any{p.txids, p.minedHeight, p.blockID, p.subtreeIdx, p.heights, p.sizes, p.fees, p.createdAt, p.txFlags, p.lanes}
+	default:
+		stmt = nettedMinedSQL
+		args = []any{p.txids, p.minedHeight, p.blockID, p.subtreeIdx, p.heights, p.sizes, p.fees, p.createdAt, p.txFlags}
 	}
 
 	rows, err := dbTx.Query(ctx, stmt, args...)
@@ -1011,11 +1084,17 @@ func (s *Store) netBelowCoins(ctx context.Context, dbTx pgx.Tx, p *createPlan, c
 			}
 		}
 
+		// At lanes a coin records no block, as tx_below records none.
+		minedHeights, blockIDs := p.utxoMined, p.utxoBlockIDs
+		if s.stopsMinedWrites() {
+			minedHeights, blockIDs = make([]int32, len(p.utxoTxids)), make([]int32, len(p.utxoTxids))
+		}
+
 		for _, batch := range rowBatches(rows, p.utxoScripts, nettedCoinsBatchRows, nettedCoinsBatchBytes) {
 			stmt := nettedCoinsSQL
 			args := []any{
 				permute(p.utxoSats, batch), permute(p.utxoHeights, batch), permute(p.utxoSpendable, batch),
-				permute(p.utxoMined, batch), permute(p.utxoBlockIDs, batch), permute(p.utxoLeaves, batch),
+				permute(minedHeights, batch), permute(blockIDs, batch), permute(p.utxoLeaves, batch),
 				permute(p.utxoFlags, batch), permute(p.utxoUkeys, batch), permute(p.utxoTxids, batch),
 				permute(p.utxoScripts, batch),
 			}

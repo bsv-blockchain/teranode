@@ -399,6 +399,11 @@ type CreateOptions struct {
 	// Aerospike writes it; a list ignores it.
 	SlotMovesOwed *[]uint32
 
+	// BlockAttempt names the block a SpendAndCreateMulti list belongs to and this attempt at
+	// writing it; see WithBlockAttempt. Only utxoset reads it. A pointer, so this struct stays in
+	// its size class (TestCreateOptionsSize).
+	BlockAttempt *BlockAttempt
+
 	// CreatedAfter is the latest createdAt, in Unix milliseconds, of the record's parents, which the
 	// validator reads with them. Aerospike and utxoset stamp the record's createdAt after it, so a
 	// child sorts after its parents on the unmined reload even when the parent was stamped by a host
@@ -466,6 +471,25 @@ func WithCheckpointProven() CreateOption {
 	}
 }
 
+// BlockAttempt is one attempt at writing one block's transactions.
+type BlockAttempt struct {
+	BlockHash chainhash.Hash
+	// Token is random per attempt, and the same on every list of the attempt.
+	Token [16]byte
+}
+
+// WithBlockAttempt names the block a SpendAndCreateMulti list belongs to and this attempt at
+// writing it. A caller takes a new random token for each attempt at a block and passes it on every
+// list of that attempt. utxoset needs it for a list below the checkpoint at
+// utxostore_laneMigration lanes: a list whose token is not the one on record for the block looks
+// for each transaction before writing it, and a list with the token on record does not, unless
+// tx_mined partitions from before the switch to lanes remain.
+func WithBlockAttempt(blockHash chainhash.Hash, token [16]byte) CreateOption {
+	return func(o *CreateOptions) {
+		o.BlockAttempt = &BlockAttempt{BlockHash: blockHash, Token: token}
+	}
+}
+
 // ItemOptions returns the options transaction i of a SpendAndCreateMulti list is written with: a
 // copy carrying its own subtree index on the mined-block info, with the list-only fields, which
 // describe the whole list, cleared.
@@ -476,6 +500,7 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 	c.BelowCheckpoint = false
 	c.ParentLanePositions = nil
 	c.SlotMovesOwed = nil
+	c.BlockAttempt = nil
 	if o.SubtreeIdxs != nil && i < len(o.SubtreeIdxs) && len(o.MinedBlockInfos) > 0 {
 		c.MinedBlockInfos = make([]MinedBlockInfo, len(o.MinedBlockInfos))
 		copy(c.MinedBlockInfos, o.MinedBlockInfos)
@@ -1252,7 +1277,9 @@ type Store interface {
 	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
 	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
 	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped, and on
-	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. A
+	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. At
+	// utxostore_laneMigration lanes utxoset locks every listed transaction with an identity row, so
+	// the caller must have judged them unmined by their lane positions. A
 	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
 	// those of locked that a block off the longest chain contains: that block's mine released any
 	// lock the transaction had, so a child may have spent it before this call.

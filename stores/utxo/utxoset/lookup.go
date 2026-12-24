@@ -163,6 +163,27 @@ SELECT k.txid, m.mined_height, m.block_id, m.subtree_idx, m.size_in_bytes, m.fee
  ) AS b ON true
  ORDER BY k.txid, m.mined_height, m.block_id`
 
+// belowByTxidSQL reads the tx_below rows of a set of transactions, at utxostore_laneMigration lanes:
+// a fenced primary-key probe per transaction in every partition, joining the body as
+// minedByTxidSQL does. A row carries no block.
+const belowByTxidSQL = `
+SELECT k.txid, m.size_in_bytes, m.fee, m.created_at, m.flags, b.raw_tx
+  FROM unnest($1::bytea[]) AS k(txid)
+ CROSS JOIN LATERAL (
+   SELECT m.created_height, m.size_in_bytes, m.fee, m.created_at, m.flags
+     FROM tx_below m
+    WHERE m.txid = k.txid
+    LIMIT 1 OFFSET 0
+ ) AS m
+  LEFT JOIN LATERAL (
+   SELECT b.raw_tx
+     FROM tx_body b
+    WHERE $2::boolean
+      AND b.created_height = m.created_height
+      AND b.txid = k.txid
+   OFFSET 0
+ ) AS b ON true`
+
 // preservedByTxidSQL reads the preserved copies of a set of transactions' membership rows,
 // joining each body only if it is still inside its partition.
 //
@@ -349,10 +370,14 @@ var (
      WHERE hit.mined_height = 0
        AND i.leaf = (get_byte(k.txid, 0) & ` + strconv.Itoa(NumLeaves-1) + `)::smallint AND i.txid = k.txid
     OFFSET 0 ) AS ih ON true`
+	// Only the statements of utxostore_laneMigration lanes carry it, where a containment record is
+	// a tx_below row or a tx_mined one from before the switch.
 	minedProbe = `
   LEFT JOIN LATERAL (
-    SELECT 1 AS found FROM tx_mined m
-     WHERE hit.mined_height = 0 AND m.txid = k.txid
+    SELECT 1 AS found FROM (
+      SELECT 1 FROM tx_mined m WHERE hit.mined_height = 0 AND m.txid = k.txid
+       UNION ALL
+      SELECT 1 FROM tx_below d WHERE hit.mined_height = 0 AND d.txid = k.txid) AS x
      LIMIT 1 OFFSET 0 ) AS mh ON true`
 )
 
@@ -390,6 +415,23 @@ type lookupResult struct {
 	// batch's COMMIT reported failure, outside any get batch.
 	wantLane bool
 	lanes    map[chainhash.Hash]uint64
+
+	// identRows holds, at utxostore_laneMigration lanes, the transactions an identity row answered:
+	// the reclaim keeps their carried bodies, so they are looked for (readCarriedBodies).
+	identRows map[chainhash.Hash]struct{}
+}
+
+// noteIdentRow records that an identity row answered h. A read that leaves bodies out records nothing.
+func (r *lookupResult) noteIdentRow(h chainhash.Hash) {
+	if r.noBody {
+		return
+	}
+
+	if r.identRows == nil {
+		r.identRows = map[chainhash.Hash]struct{}{}
+	}
+
+	r.identRows[h] = struct{}{}
 }
 
 func newLookupResult(n int) lookupResult {
@@ -488,8 +530,24 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 		return lookupResult{}, err
 	}
 
-	if err := s.readMinedInto(ctx, uniq, &res, s.lookupFloor()); err != nil {
-		return lookupResult{}, err
+	// At lanes the netted write's records are tx_below rows, and tx_mined has rows only while a
+	// partition from before the switch is attached.
+	var below map[chainhash.Hash]bool
+
+	lanes := s.stopsMinedWrites()
+	containment := !lanes || s.oldMined.Load()
+
+	if lanes {
+		var err error
+		if below, err = s.readBelowInto(ctx, txids, &res); err != nil {
+			return lookupResult{}, err
+		}
+	}
+
+	if containment {
+		if err := s.readMinedInto(ctx, uniq, &res, s.lookupFloor()); err != nil {
+			return lookupResult{}, err
+		}
 	}
 
 	if s.lookupStepHook != nil {
@@ -497,12 +555,14 @@ func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	}
 
 	// Trigger 2 of the second tier: an identity row with the marker clear and no containment
-	// in the first tier. The store believes the transaction is mined and cannot see where.
+	// in the first tier. The store believes the transaction is mined and cannot see where. A
+	// tx_below record has no containment to see, and with no tx_mined partition at lanes nor has
+	// any record.
 	var tier2 []chainhash.Hash
 
 	for _, h := range uniq {
 		d, ok := res.found[h]
-		if !ok || len(d.BlockIDs) > 0 || d.UnminedSince != 0 {
+		if !ok || len(d.BlockIDs) > 0 || d.UnminedSince != 0 || below[h] || !containment {
 			continue
 		}
 
@@ -681,6 +741,10 @@ func laneStatement(stmt string, oldNew ...string) string {
 
 // The reads with lane_position added. Only a caller naming fields.LanePosition runs one.
 var (
+	belowByTxidLaneSQL = laneStatement(belowByTxidSQL,
+		"m.flags, b.raw_tx\n  FROM unnest", "m.flags, b.raw_tx, m.lane_position\n  FROM unnest",
+		"m.created_at, m.flags\n     FROM tx_below m", "m.created_at, m.flags, m.lane_position\n     FROM tx_below m")
+
 	identByTxidLaneSQL = laneStatement(identByTxidSQL,
 		"i.flags, b.raw_tx\n  FROM tx_ident i", "i.flags, b.raw_tx, i.lane_position\n  FROM tx_ident i")
 
@@ -846,7 +910,9 @@ SELECT k.txid, c.raw_tx
 // mayHaveCarriedBody reports whether a record with no body could have one in tx_body_carry. It
 // is the reclaim rule's keep condition, read against the floor the reclaim itself recorded
 // (carryFloor): a waiting transaction keeps its carried body, and a mined one keeps it while one
-// of its blocks is above the floor. So a body the table still holds is always looked for, and
+// of its blocks is above the floor. At utxostore_laneMigration lanes the reclaim also keeps the
+// body of any identity row, which readCarriedBodies asks beside this (lookupResult.identRows). So a
+// body the table still holds is looked for, and
 // the probe stays off the common read: an old parent whose partition aged out in the ordinary way
 // is mined below the floor, and below the checkpoint, where bodies may never have been written
 // at all, nothing was ever carried.
@@ -909,7 +975,7 @@ func (s *Store) readCarriedBodies(ctx context.Context, hashes []chainhash.Hash, 
 			floor, haveFloor = f, true
 		}
 
-		if !s.mayHaveCarriedBody(d, floor) {
+		if _, kept := res.identRows[hashes[i]]; !kept && !s.mayHaveCarriedBody(d, floor) {
 			continue
 		}
 
@@ -1015,6 +1081,10 @@ func (s *Store) readIdentGroup(ctx context.Context, g leafBatch, res *lookupResu
 		}
 
 		res.found[h] = data
+
+		if s.laneRuleDecides() {
+			res.noteIdentRow(h)
+		}
 	}
 
 	if err := rows.Err(); err != nil {
@@ -1103,6 +1173,67 @@ func (s *Store) readMinedInto(ctx context.Context, hashes []chainhash.Hash,
 	return nil
 }
 
+// readBelowInto fills in every transaction with a tx_below row, with no block, and returns the ones
+// it answered or refused. A record an earlier step built gains only its body.
+func (s *Store) readBelowInto(ctx context.Context, txids [][]byte, res *lookupResult) (map[chainhash.Hash]bool, error) {
+	rows, err := s.pool.Query(ctx, inline(res.statement(belowByTxidSQL, belowByTxidLaneSQL), litBool(2, !res.noBody)), txids)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][lookup] tx_below rows", err)
+	}
+
+	defer rows.Close()
+
+	found := make(map[chainhash.Hash]bool)
+
+	for rows.Next() {
+		var txid []byte
+
+		r := minedRow{noBlock: true}
+
+		dest, lanePosition := res.withLaneDest([]any{&txid, &r.sizeInBytes, &r.fee, &r.createdAt, &r.flags, &r.rawTx})
+
+		if err := rows.Scan(dest...); err != nil {
+			return nil, errors.NewStorageError("[utxoset][lookup] tx_below scan", err)
+		}
+
+		res.noteLane(txid, lanePosition)
+
+		var h chainhash.Hash
+
+		copy(h[:], txid)
+
+		found[h] = true
+
+		if _, bad := res.failed[h]; bad {
+			continue
+		}
+
+		if data := res.found[h]; data != nil {
+			if derr := r.mergeInto(data, &h); derr != nil {
+				delete(res.found, h)
+				res.fail(h, derr)
+			}
+
+			continue
+		}
+
+		built, derr := r.toMeta(&h)
+		if derr != nil {
+			res.fail(h, derr)
+
+			continue
+		}
+
+		res.found[h] = built
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][lookup] tx_below rows", err)
+	}
+
+	return found, nil
+}
+
 // minedRow is one membership row, or the preserved copy of one, as the read returns it.
 //
 // It exists so the containment read and the preservation read share one conversion, because
@@ -1124,10 +1255,12 @@ type minedRow struct {
 	createdAt   *int64
 	flags       int16
 	rawTx       []byte
+	// noBlock is a tx_below row, which names no block.
+	noBlock bool
 }
 
 // toMeta builds the record for a transaction from one row: the scalars that describe the
-// transaction, then the single block this row names.
+// transaction, then the single block this row names, if it names one.
 func (r *minedRow) toMeta(hash *chainhash.Hash) (*meta.Data, error) {
 	data := &meta.Data{
 		IsCoinbase:  r.flags&FlagCoinbase != 0,
@@ -1177,9 +1310,11 @@ func (r *minedRow) toMeta(hash *chainhash.Hash) (*meta.Data, error) {
 // arrive grouped and in (mined_height, block_id) order, which is the order a caller reads them
 // back in.
 func (r *minedRow) mergeInto(data *meta.Data, hash *chainhash.Hash) error {
-	data.BlockIDs = append(data.BlockIDs, uint32(r.blockID))             //nolint:gosec // a block id is never negative
-	data.BlockHeights = append(data.BlockHeights, uint32(r.minedHeight)) //nolint:gosec // a height is never negative
-	data.SubtreeIdxs = append(data.SubtreeIdxs, int(r.subtreeIdx))
+	if !r.noBlock {
+		data.BlockIDs = append(data.BlockIDs, uint32(r.blockID))             //nolint:gosec // a block id is never negative
+		data.BlockHeights = append(data.BlockHeights, uint32(r.minedHeight)) //nolint:gosec // a height is never negative
+		data.SubtreeIdxs = append(data.SubtreeIdxs, int(r.subtreeIdx))
+	}
 
 	// A body-less row is expected once its partition has aged out, so this is a nil transaction
 	// rather than an error, exactly as it is on the identity read.
@@ -1578,6 +1713,22 @@ SELECT k.txid,
     OFFSET 0 ) AS m ON TRUE
  ORDER BY k.txid, m.mined_height, m.block_id`
 
+// The second tier at utxostore_laneMigration lanes, where a tx_below row answers beside the
+// containment rows, with NULL for the block it does not have. SetLocked updates every tx_below row,
+// so its lock bit is never masked.
+var (
+	tier2BelowSQL     = withBelowArm(tier2SQL, "d.flags")
+	tier2BelowLaneSQL = withBelowArm(tier2LaneSQL, "d.flags, d.lane_position")
+)
+
+func withBelowArm(stmt, last string) string {
+	return laneStatement(stmt,
+		"m.flags & ~$6::smallint AS flags", "CASE WHEN m.mined_height IS NULL THEN m.flags ELSE m.flags & ~$6::smallint END AS flags",
+		"     ORDER BY m.mined_height, m.block_id\n    OFFSET 0 ) AS m ON TRUE",
+		"     UNION ALL\n    SELECT NULL, NULL, NULL, d.created_height, d.size_in_bytes, d.fee, NULL, NULL, d.created_at, "+last+
+			"\n      FROM tx_below d\n     WHERE d.txid = k.txid\n     ORDER BY 1, 2\n    OFFSET 0 ) AS m ON TRUE")
+}
+
 // readTier2 answers the transactions the three triggers sent here, one snapshot per leaf group.
 //
 // Containment rows answer, with the identity row's payload when there is one and the first
@@ -1623,7 +1774,12 @@ type tier2Row struct {
 func (s *Store) readTier2Group(ctx context.Context, g leafBatch, droppedFloor int32, res *lookupResult) error {
 	_, ids, los, his := liveUTXOArgs(g.txids)
 
-	rows, err := s.pool.Query(ctx, inline(res.statement(tier2SQL, tier2LaneSQL), lit{1, int64(g.leaf)}, lit{5, int64(droppedFloor)}, litBool(7, !res.noBody)), ids, los, his, FlagLocked)
+	stmt := res.statement(tier2SQL, tier2LaneSQL)
+	if s.stopsMinedWrites() {
+		stmt = res.statement(tier2BelowSQL, tier2BelowLaneSQL)
+	}
+
+	rows, err := s.pool.Query(ctx, inline(stmt, lit{1, int64(g.leaf)}, lit{5, int64(droppedFloor)}, litBool(7, !res.noBody)), ids, los, his, FlagLocked)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] second tier", err)
 	}
@@ -1674,9 +1830,14 @@ func (s *Store) readTier2Group(ctx context.Context, g leafBatch, droppedFloor in
 			r.ident.flags = *identFlags
 		}
 
-		if minedHeight != nil && blockID != nil {
-			m := &minedRow{minedHeight: *minedHeight, blockID: *blockID, sizeInBytes: sizeInBytes,
+		// A row with a created height and no block is a tx_below row.
+		if createdHeight != nil {
+			m := &minedRow{noBlock: minedHeight == nil, sizeInBytes: sizeInBytes,
 				fee: fee, txInpoints: txInpoints, locktime: locktime, createdAt: createdAt}
+
+			if minedHeight != nil && blockID != nil {
+				m.minedHeight, m.blockID = *minedHeight, *blockID
+			}
 
 			if subtreeIdx != nil {
 				m.subtreeIdx = *subtreeIdx
@@ -1744,6 +1905,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 				}
 
 				res.found[h] = data
+
+				if s.laneRuleDecides() {
+					res.noteIdentRow(h)
+				}
 			}
 
 			return
@@ -1767,9 +1932,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 
 	lookupTier2Answered.Inc()
 
-	if !hasIdent && first.utxoZero {
+	if !hasIdent && first.utxoZero && !s.stopsMinedWrites() {
 		// Containment exists, so the transaction answers, and the UTXO at (0,0) with no
-		// identity row is a real break of invariant I1, counted.
+		// identity row is a real break of invariant I1, counted. At utxostore_laneMigration lanes
+		// it is how a retired transaction looks until its partition drops, so nothing is counted.
 		lookupI1Violations.Inc()
 	}
 
@@ -1797,6 +1963,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 		}
 
 		res.found[h] = data
+
+		if hasIdent && s.laneRuleDecides() {
+			res.noteIdentRow(h)
+		}
 	}
 
 	for _, m := range mined {

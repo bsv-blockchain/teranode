@@ -200,7 +200,8 @@ type floorCalc struct {
 // chain. Only for a lane whose newest floor is off the chain (a fork's) does it list that lane's
 // anchors and read the one it picks. A picked floor gone by the time it is read (its anchor block
 // deleted) leaves the lane with no valid floor: it starts from position 1 and the walk goes to
-// genesis.
+// genesis. NewestLaneFloors returns no floor that settles nothing; choosePrevOffChain, which picks
+// from every stored anchor, passes one over.
 func (c *floorCalc) choosePrev(ctx context.Context) error {
 	newest, err := c.src.NewestLaneFloors(ctx, c.anchorHeight)
 	if err != nil {
@@ -346,6 +347,10 @@ func (c *floorCalc) choosePrevOffChain(ctx context.Context, lanes map[uint8]bool
 			continue
 		}
 
+		if f.SettlesNothing() {
+			continue
+		}
+
 		if err = c.startFrom(f); err != nil {
 			return false, err
 		}
@@ -370,7 +375,8 @@ func (c *floorCalc) startFrom(f *lane.StoredFloor) error {
 // newestFloors picks each lane's valid floor for a chain: its newest stored floor anchored below
 // height below whose anchor isAncestor says is on the chain. It lists the anchors first and reads only
 // the floors it picks. A picked floor gone by the time it is read (its anchor block deleted) leaves
-// its lane in gone, with no valid floor. The reader's start uses it. The floor calculator picks by the
+// its lane in gone, with no valid floor; a picked floor that settles nothing leaves its lane out of
+// both. The reader's start uses it. The floor calculator picks by the
 // same rule in choosePrev, which first reads each lane's newest floor in one call; each proves the
 // anchors are on its chain by walking to them.
 func newestFloors(ctx context.Context, src FloorSource, below uint32, isAncestor func(context.Context, uint32) (bool, error)) (map[uint8]*lane.StoredFloor, []uint8, error) {
@@ -410,6 +416,10 @@ func newestFloors(ctx context.Context, src FloorSource, below uint32, isAncestor
 		if f == nil {
 			gone = append(gone, l)
 
+			continue
+		}
+
+		if f.SettlesNothing() {
 			continue
 		}
 

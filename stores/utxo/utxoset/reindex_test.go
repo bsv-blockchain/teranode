@@ -64,7 +64,9 @@ func TestStatisticsRefreshIsSkippedWhileARebuildRuns(t *testing.T) {
 	s.indexMaintenance.Lock()
 	defer s.indexMaintenance.Unlock()
 
-	require.False(t, s.refreshStatistics(context.Background(), 7), "a refresh must not run while a rebuild holds the lock")
+	ran, err := s.refreshStatistics(context.Background(), 7)
+	require.NoError(t, err)
+	require.False(t, ran, "a refresh must not run while a rebuild holds the lock")
 }
 
 // TestRebuildWaitsForAStatisticsRefresh pins the other half: a rebuild that finds a refresh

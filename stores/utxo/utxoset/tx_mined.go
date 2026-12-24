@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -73,11 +74,17 @@ const TxMinedPartitionBlocks = 288
 // It MUST be called before the caller opens its transaction, for the reason
 // ensureTxBodyPartition must: the DDL needs its own pool connection.
 //
+// At utxostore_laneMigration lanes it creates nothing: no create writes a tx_mined row there.
+//
 // It REFUSES a partition at or below the floor. The floor is the highest partition ever dropped
 // plus one, and a create below it can only be a block re-offered after its partition retired.
 // Recreating the partition would claim every transaction in that block afresh and double every
 // UTXO that is still live. Failing loudly here is the guard.
 func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error {
+	if s.stopsMinedWrites() {
+		return nil
+	}
+
 	window := height / s.widths.TxMined
 
 	if s.minedWindow.Load() == window+1 {
@@ -130,8 +137,8 @@ func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFlo
 		parent: "tx_mined",
 		child:  child,
 		key:    "mined_height",
-		lo:     lo,
-		hi:     hi,
+		lo:     int64(lo),
+		hi:     int64(hi),
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN tx_inpoints SET STORAGE EXTERNAL`, child)},
 	}
 	if checkFloor {
@@ -271,6 +278,18 @@ SELECT 1
                OFFSET 0)
  LIMIT 1`
 
+// loadOldMined records whether any tx_mined partition is attached (Store.oldMined).
+func (s *Store) loadOldMined(ctx context.Context) error {
+	windows, err := s.listTxMinedWindows(ctx)
+	if err != nil {
+		return err
+	}
+
+	s.oldMined.Store(slices.ContainsFunc(windows, func(w windowState) bool { return w.attached }))
+
+	return nil
+}
+
 // detachTimeout bounds the wait for DETACH CONCURRENTLY, which waits for every open transaction
 // on the parent. A stamp page is such a transaction, so a drop can wait for at most one page;
 // past the timeout the pass stops dropping tx_mined partitions and tries again next block. A
@@ -281,20 +300,28 @@ const detachTimeout = 10 * time.Second
 // oldest first, and returns how many. It stops at the first partition that fails, because the
 // dropped floor is one number and a hole below it must not exist.
 //
-// Partition W drops when all four hold. (a) W has a completion record, written by the stamp when
-// it finished W. (b) height is at least stamped_at(W) plus the longest an undo copy can live,
-// undoMaxLife, the journal retention plus one partition (576 blocks at the default retention,
-// 1,728 at the maximum): a UTXO of W spent before its stamp left an undo copy at (0,0), and the partition is
-// the only thing that can answer for it while that copy lives. (c) No attached undo partition
-// covers any height below stamped_at(W), read from the catalog rather than inferred from the
-// height, because an undo drop can fail or be skipped; this is what keeps (b) true with a late
-// pruner. (d) The pre-drop check finds no identity row joined to a row of W.
+// Partition W drops below utxostore_laneMigration lanes when all four hold. (a) W has a completion
+// record, written by the stamp when it finished W. (b) height is at least stamped_at(W) plus the
+// longest an undo copy can live, undoMaxLife, the journal retention plus one partition (576 blocks
+// at the default retention, 1,728 at the maximum): a UTXO of W spent before its stamp left an undo
+// copy at (0,0), and the partition is the only thing that can answer for it while that copy lives.
+// (c) No attached undo partition covers any height below stamped_at(W), read from the catalog rather
+// than inferred from the height, because an undo drop can fail or be skipped; this is what keeps (b)
+// true with a late pruner. (d) The pre-drop check finds no identity row joined to a row of W.
+//
+// At lanes the stamp does not run, so a partition with no completion record is judged at
+// lanesStampedAt, the height an on-time stamp would have recorded, and (b) and (c) apply to it as
+// they are. (d) is skipped: it proves the stamp missed no UTXO, no UTXO needs stamping at lanes, and
+// an identity row of a transaction only a fork block contained would hold every later drop. The drop
+// of a partition with no record also raises stamp_fence and stamp_complete_floor, which the floor
+// row's CHECK holds at or above the dropped floor.
 //
 // A partition already detached, or pending detach, passed the rule in an earlier pass that was
 // interrupted; it is finished without judging the rule again, because none of the four
-// conditions can become false once it held.
+// conditions can become false once it held. One with no completion record is checked against its
+// due height first, and is reported and left in place when it is not due.
 //
-// The retain-indefinitely setting skips every containment drop. The stamp still runs.
+// The retain-indefinitely setting skips every containment drop. The stamp still runs below lanes.
 func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (int, error) {
 	if s.retainIndefinitely {
 		return 0, nil
@@ -316,13 +343,25 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 	}
 
 	dropped := 0
+	lanes := s.stopsMinedWrites()
 
 	for _, w := range windows {
 		wLo := w.window * s.widths.TxMined
+		stampedAt, recorded := records[wLo]
+		interrupted := w.detachPending || !w.attached
 
-		if w.attached && !w.detachPending {
-			stampedAt, ok := records[wLo]
-			if !ok {
+		if !recorded {
+			stampedAt = s.lanesStampedAt(w.window)
+
+			// Only a drop at lanes detaches a partition with no record, and only once it is due. A table
+			// found here earlier is not that drop's, and dropping it would raise the floors past the tip.
+			if interrupted && height < stampedAt+s.undoMaxLife() {
+				return dropped, errors.NewProcessingError("[utxoset] tx_mined partition %s is detached with no completion record and is not due at height %d; it is left in place", w.name, height)
+			}
+		}
+
+		if !interrupted {
+			if !recorded && !lanes {
 				return dropped, nil
 			}
 
@@ -336,16 +375,18 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 				return dropped, nil
 			}
 
-			refused, err := s.preDropCheck(ctx, w.name)
-			if err != nil {
-				return dropped, err
-			}
+			if !lanes {
+				refused, err := s.preDropCheck(ctx, w.name)
+				if err != nil {
+					return dropped, err
+				}
 
-			if refused {
-				dropRefused.Inc()
-				s.logger.Errorf("[utxoset] refusing to drop partition %s: an identity row is still joined to one of its containment rows, so the stamp missed it", w.name)
+				if refused {
+					dropRefused.Inc()
+					s.logger.Errorf("[utxoset] refusing to drop partition %s: an identity row is still joined to one of its containment rows, so the stamp missed it", w.name)
 
-				return dropped, nil
+					return dropped, nil
+				}
 			}
 		}
 
@@ -397,6 +438,15 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 		// folding it into the literal carries no injection risk.
 		followUp := fmt.Sprintf(`DELETE FROM tx_mined_stamped WHERE window_start = %[1]d;
 UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.window+1)
+
+		// A partition with no record never raised the other two floors, and the floor row's CHECK
+		// holds both at or above the dropped one. The record, not the setting, picks this form, so a
+		// drop interrupted at lanes after its DETACH finishes at any setting.
+		if !recorded {
+			followUp = fmt.Sprintf(`UPDATE tx_mined_floor SET floor = GREATEST(floor, %[1]d),
+  stamp_fence = GREATEST(stamp_fence, %[2]d), stamp_complete_floor = GREATEST(stamp_complete_floor, %[2]d)
+ WHERE id = 0;`, w.window+1, wLo+s.widths.TxMined)
+		}
 
 		removed, err := s.dropStandalonePartition(ctx, w.name, followUp)
 		if err != nil {

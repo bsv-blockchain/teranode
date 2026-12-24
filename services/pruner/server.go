@@ -125,6 +125,9 @@ type Server struct {
 	// laneFloorsAskedAt is the late-rows count the last run read. Worker-owned.
 	laneFloorsAsked   bool
 	laneFloorsAskedAt uint64
+	// laneErasDone is, by era height, where the era floors were last found stored (lane_floors.go).
+	// Worker-owned.
+	laneErasDone map[uint32]laneEraDone
 }
 
 // New creates a new Pruner server instance with the provided dependencies.
@@ -179,6 +182,12 @@ func (s *Server) Init(ctx context.Context) error {
 	}
 	if s.prunerService == nil {
 		return errors.NewServiceError("pruner service not available from UTXO store")
+	}
+
+	// At lanes utxoset drops its tx_below partitions by the stored lane floors. It is given them
+	// here, before Start runs the prune worker.
+	if consumer, ok := utxo.As[pruner.LaneFloorConsumer](s.utxoStore); ok && s.blockchainClient != nil {
+		consumer.SetLaneFloorSource(boundedFloorClient{s.blockchainClient})
 	}
 
 	// The stamp worker, for a store whose UTXOs get their block from a deep pass.

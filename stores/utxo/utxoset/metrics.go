@@ -123,7 +123,7 @@ var (
 	}, []string{"step"})
 	retainIndefinitelyGauge = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "utxoset_retain_indefinitely",
-		Help: "1 while the operator has asked for every tx_mined partition and undo partition to be kept; the stamp still runs",
+		Help: "1 while the operator has asked for every tx_mined partition and undo partition to be kept; the stamp still runs below utxostore_laneMigration lanes",
 	})
 
 	// The prune pass's reclaim, in the units it works in: partitions, carried rows and index
@@ -153,7 +153,7 @@ var (
 	})
 	spendsCarriedForward = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_spends_carried_forward_total",
-		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting or recently mined",
+		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting (at lanes, with an identity row) or recently mined",
 	})
 	indexRebuilds = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_index_rebuilds_total",
@@ -176,7 +176,7 @@ var (
 // before it still cannot. The two gauge families are left out on purpose: the first prune pass's
 // catalog read sets them.
 func init() {
-	for _, step := range []string{"ahead", "bodies", "undo", "containment", "reindex", "horizon"} {
+	for _, step := range []string{"ahead", "bodies", "undo", "containment", "below", "statistics", "reindex", "horizon"} {
 		pruneStepSeconds.WithLabelValues(step)
 		pruneStepErrors.WithLabelValues(step)
 	}

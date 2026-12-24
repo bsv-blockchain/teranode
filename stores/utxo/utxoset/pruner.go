@@ -87,7 +87,9 @@ func ignoreUndefinedTable(err error) error {
 //
 // A tx_mined partition drops on the four-part rule of dropStampedTxMinedWindows, which needs
 // the completion record the stamp writes. The stamp itself runs on the pruner service's own
-// worker through the Stamper interface in stamp.go, never in front of a drop.
+// worker through the Stamper interface in stamp.go, never in front of a drop. At
+// utxostore_laneMigration lanes the stamp does not run: the rule judges a partition with no record
+// at lanesStampedAt, and the pass refreshes the planner statistics the stamp refreshes below lanes.
 //
 // It runs HERE, rather than on the spend path where it used to, for three reasons. The
 // spend path had to swallow the error to avoid failing a spend over old history, and it
@@ -116,8 +118,9 @@ func (journalPruner) Start(_ context.Context) {
 }
 
 // Prune keeps the next range's partitions one range ahead (createPartitionsAhead), drops
-// the bodies, undo partitions and tx_mined partitions that are due at this height, then rebuilds at
-// most one bloated UTXO index.
+// the bodies, undo partitions and tx_mined partitions that are due at this height, at
+// utxostore_laneMigration lanes refreshes the planner statistics once every 288 blocks
+// (TxMinedPartitionBlocks), then rebuilds at most one bloated UTXO index.
 //
 // The height is the tip, not a retention-adjusted one, so the retention is applied here.
 //
@@ -224,6 +227,40 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		fail("containment", err)
 	} else if windows > 0 {
 		p.store.logger.Infof("[utxoset] pruner dropped %d tx_mined partitions at height %d", windows, height)
+	}
+
+	// The reads of tx_mined at lanes stop once its last partition is gone.
+	if p.store.oldMined.Load() {
+		if err = p.store.loadOldMined(ctx); err != nil {
+			fail("containment", err)
+		}
+	}
+
+	// At lanes the netted write's records are in tx_below, dropped by the lane floors. Each drop
+	// logs its own line.
+	if p.store.stopsMinedWrites() {
+		started = time.Now()
+		_, err = p.store.dropBelowPartitions(ctx, height)
+		timed("below", started)
+
+		if err != nil {
+			fail("below", err)
+		}
+	}
+
+	// At lanes no stamp refreshes the statistics of tx_ident and utxo, so the pass does: on its first
+	// run in a process, then once every 288 blocks (TxMinedPartitionBlocks). A skipped or failed
+	// refresh is tried again on the next pass.
+	if due := uint64(height/TxMinedPartitionBlocks) + 1; p.store.stopsMinedWrites() && p.store.prunedStatistics.Load() != due {
+		started = time.Now()
+		ran, err := p.store.refreshStatistics(ctx, height)
+		timed("statistics", started)
+
+		if err != nil {
+			fail("statistics", err)
+		} else if ran {
+			p.store.prunedStatistics.Store(due)
+		}
 	}
 
 	// LAST, and unconditional: every session reaches this, regardless of height or
@@ -358,7 +395,8 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 // makes it due. The rules are the drop functions'. A tx_body partition is due once the height less
 // the body retention reaches the partition's end, and a spend_journal or conflict_children
 // partition the same with the journal retention. A tx_mined partition is due at stamped_at plus
-// the undo lifetime; an unstamped one is not due yet, and the stamp's own lag reports it. The
+// the undo lifetime. Below utxostore_laneMigration lanes an unstamped one is not due yet, and the
+// stamp's own lag reports it; at lanes its stamped_at is lanesStampedAt. The
 // tables the retain-indefinitely setting keeps are never overdue.
 func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (from, overdue uint32) {
 	switch table {
@@ -369,11 +407,16 @@ func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (fr
 
 	case "tx_mined":
 		from = h.oldest * s.widths.TxMined
-		if s.retainIndefinitely || !h.stamped {
+		if s.retainIndefinitely || (!h.stamped && !s.stopsMinedWrites()) {
 			return from, 0
 		}
 
-		return from, overdueBlocks(height, h.stampedAt+s.undoMaxLife())
+		stampedAt := h.stampedAt
+		if !h.stamped {
+			stampedAt = s.lanesStampedAt(h.oldest)
+		}
+
+		return from, overdueBlocks(height, stampedAt+s.undoMaxLife())
 
 	default:
 		from = h.oldest * s.widths.SpendJournal

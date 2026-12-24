@@ -80,6 +80,10 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	                       DROP TABLE IF EXISTS preserved_parent CASCADE;
 	                       DROP TABLE IF EXISTS tx_body_carry CASCADE;
 	                       DROP TABLE IF EXISTS tx_body_carry_floor CASCADE;
+	                       DROP TABLE IF EXISTS tx_below CASCADE;
+	                       DROP TABLE IF EXISTS tx_below_partition CASCADE;
+	                       DROP TABLE IF EXISTS tx_below_lane CASCADE;
+	                       DROP TABLE IF EXISTS tx_below_state CASCADE;
 	                       DROP TABLE IF EXISTS utxoset_widths CASCADE;`)
 
 	// Sweep up detached partitions the parent drop cannot reach. DROP TABLE removes a
@@ -91,7 +95,7 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
         SELECT c.relname FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
          WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
-           AND c.relname ~ '^(tx_body_w|tx_ident_l|utxo_p|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'`)
+           AND c.relname ~ '^(tx_body_w|tx_ident_l|utxo_p|spend_journal_|conflict_children_|tx_mined_w|tx_below_l[0-9]+_p)[0-9]+$'`)
 	if oerr == nil {
 		var names []string
 

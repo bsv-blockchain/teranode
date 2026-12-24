@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -159,6 +160,27 @@ func TestSetLockedContainmentStatementNeverScansItsTable(t *testing.T) {
 			require.NotEqual(t, "Parallel Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
 		}
 	})
+
+	// The same pin for the tx_below statement, on two partitions with rows.
+	atLanes(t, s)
+	require.NoError(t, s.ensureBelowPartitions(ctx, []uint64{lane.Pack(5, 1), lane.Pack(5, s.belowWidth+1)}))
+	populateBelow(t, s, ctx, 40_000, s.belowWidth)
+
+	_, err := s.pool.Exec(ctx, "ANALYZE tx_below")
+	require.NoError(t, err)
+
+	scanned := 0
+
+	walkPlan(explainUnderNoNestloop(t, s, ctx, setLockedBelowSQL, [][]byte{h[:]}, false, FlagLocked), func(n planNode) {
+		if strings.HasPrefix(n.RelationName, "tx_below") {
+			scanned++
+
+			require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+			require.NotEqual(t, "Parallel Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+		}
+	})
+
+	require.Positive(t, scanned)
 }
 
 // LockUnmined locks a transaction only while its identity row carries the unmined marker. A mine
@@ -234,6 +256,18 @@ func TestLockUnmined(t *testing.T) {
 
 		require.Empty(t, lockUnmined(t, tx))
 		require.False(t, locked(t, tx))
+	})
+
+	// The caller has judged it unmined by its lane position, which the marker does not say at lanes.
+	t.Run("at lanes a clear marker is locked", func(t *testing.T) {
+		tx := create(t)
+		mine(t, tx, true)
+		atLanes(t, s)
+
+		got, forkMined := lockUnminedBoth(t, tx)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, got)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, forkMined, "its containment row names a block the caller says is off the chain")
+		require.True(t, locked(t, tx))
 	})
 
 	t.Run("mined on a fork only is locked", func(t *testing.T) {

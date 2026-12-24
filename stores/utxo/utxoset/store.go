@@ -125,9 +125,9 @@ type Store struct {
 	// minedDDL serialises tx_mined partition creation within this process.
 	minedDDL sync.Mutex
 
-	// indexMaintenance keeps the pruner's REINDEX CONCURRENTLY and the stamp worker's
-	// statistics refresh from running against the database at the same time, which
-	// deadlocks: the rebuild waits for the ANALYZE's transaction and the ANALYZE waits for
+	// indexMaintenance keeps the pruner's REINDEX CONCURRENTLY and the statistics refresh, of the
+	// stamp worker or at lanes of the prune pass, from running against the database at the same time,
+	// which deadlocks: the rebuild waits for the ANALYZE's transaction and the ANALYZE waits for
 	// the partition lock the rebuild holds. See rebuildOneBloatedUTXOIndex and
 	// refreshStatistics.
 	indexMaintenance sync.Mutex
@@ -135,6 +135,10 @@ type Store struct {
 	// statisticsPending is set when a due statistics refresh was skipped for an index rebuild or
 	// failed, so each later stamped partition tries it again until one succeeds. It is not kept across a restart.
 	statisticsPending atomic.Bool
+
+	// prunedStatistics is one more than the 288-block range (height/TxMinedPartitionBlocks) the prune
+	// pass last refreshed the statistics in at utxostore_laneMigration lanes, or zero before its first.
+	prunedStatistics atomic.Uint64
 
 	// bodyRetention is how long the serialized transaction bytes are kept, in blocks.
 	bodyRetention uint32
@@ -197,8 +201,8 @@ type Store struct {
 	claimReach uint32
 
 	// retainIndefinitely is the operator's explicit request to keep every tx_mined partition
-	// and undo partition. The stamp still runs; only the drops are skipped, and a gauge shows
-	// the request so the growth is visible.
+	// and undo partition. Below utxostore_laneMigration lanes the stamp still runs; only the drops are
+	// skipped, and a gauge shows the request so the growth is visible.
 	retainIndefinitely bool
 
 	// stampPageHook, when set by a test in this package, is called after each stamp page
@@ -210,6 +214,21 @@ type Store struct {
 	// dropHook, when set by a test in this package, is called between a tx_mined partition's
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
+
+	// belowWidth is the positions each tx_below partition spans, and belowPartitions the ones this
+	// process has made or seen. openBelow sets the width, at utxostore_laneMigration lanes.
+	belowWidth      uint64
+	belowPartitions sync.Map
+
+	// oldMined is set at utxostore_laneMigration lanes while a tx_mined partition is attached: a
+	// database switched to lanes keeps the records written before the switch until they age out.
+	// The statements that read tx_mined on their own run only while it is set. Open and this
+	// process's prune pass set it; a process that does not prune keeps the value it opened with.
+	oldMined atomic.Bool
+
+	// laneFloors is where the pruner pass reads the lane floors it drops tx_below partitions by.
+	// Without one it drops none. See SetLaneFloorSource.
+	laneFloors LaneFloorSource
 
 	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
 	// Tests only.
@@ -427,7 +446,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		s.retainIndefinitely = true
 		retainIndefinitelyGauge.Set(1)
 
-		logger.Warnf("[utxoset] utxostore_retainWindowsIndefinitely is on: no tx_mined partition and no undo partition will be dropped; the stamp still runs and the disk grows without bound")
+		logger.Warnf("[utxoset] utxostore_retainWindowsIndefinitely is on: no tx_mined partition and no undo partition will be dropped; the stamp still runs below utxostore_laneMigration lanes and the disk grows without bound")
 	} else {
 		retainIndefinitelyGauge.Set(0)
 	}
@@ -437,14 +456,14 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// the deep stamp, the pass that writes each block onto the UTXOs of transactions seen
 	// before their block and deletes their identity rows. Skipping the pruner during catch-up
 	// would switch off both the stamp and every partition drop for the whole of catch-up, and
-	// the disk would fill in silence. The stamp always runs on this store and has no off
-	// switch. An operator who wants to keep every partition has a different lever:
-	// utxostore_retainWindowsIndefinitely, which skips the drops and nothing else.
+	// the disk would fill in silence. Below utxostore_laneMigration lanes the stamp always runs on
+	// this store and has no off switch. An operator who wants to keep every partition has a different
+	// lever: utxostore_retainWindowsIndefinitely, which skips the drops and nothing else.
 	if tSettings.Pruner.SkipDuringCatchup {
 		pool.Close()
 
 		return nil, errors.NewConfigurationError(
-			"[utxoset] pruner_skipDuringCatchup is true, and the utxoset store refuses to start with it: on this store the pruner also runs the stamp, so skipping it during catch-up switches off the stamp and every partition drop for the whole catch-up and fills the disk in silence. The stamp always runs and has no off switch. To keep partitions past their retention set utxostore_retainWindowsIndefinitely instead of skipping the pruner")
+			"[utxoset] pruner_skipDuringCatchup is true, and the utxoset store refuses to start with it: on this store the pruner also runs the stamp, so skipping it during catch-up switches off the stamp and every partition drop for the whole catch-up and fills the disk in silence. Below utxostore_laneMigration lanes the stamp always runs and has no off switch. To keep partitions past their retention set utxostore_retainWindowsIndefinitely instead of skipping the pruner")
 	}
 
 	// The partition widths are the database's, and the horizons follow the retention against them.
@@ -483,6 +502,18 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 		return nil, errors.NewConfigurationError("[utxoset] utxostore_laneMigration=%s needs the lane schema (parent_lane_positions %t, utxo and spend_journal lane_position %t); run teranode-cli prepare-lane-schema with the node stopped",
 			tSettings.UtxoStore.LaneMigration, s.laneParentColumn, s.laneCoinColumn)
+	}
+
+	if tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		if err := s.openBelow(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
+
+		if err := s.loadOldMined(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
 	}
 
 	if s.laneShadow && (!s.laneParentColumn || !s.laneCoinColumn) {

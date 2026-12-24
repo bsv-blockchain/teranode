@@ -1,7 +1,10 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -372,35 +375,298 @@ func TestConflictReversalBetweenCopyForwardAndDrop(t *testing.T) {
 	})
 }
 
-// TestJournalCopyForwardReadsItsSpendersOncePerPass is icellan's review point: a pass that
-// retires several journal partitions read every waiting and recently mined transaction again
-// for each one. On a backlog that is many reads of the same set. The pass now reads the set once
-// and carries from each partition with it. Both waiting spends, one in each retiring partition,
-// must still be carried.
+// A pass that retires several journal partitions reads its spenders once, not once for each
+// partition, and still carries the spends in both. At lanes it walks the identity rows, too many to
+// hold, once for each partition.
 func TestJournalCopyForwardReadsItsSpendersOncePerPass(t *testing.T) {
-	s, ctx := newTestStore(t)
+	for _, tc := range []struct {
+		name  string
+		lanes bool
+	}{
+		{name: "below lanes"},
+		{name: "lanes", lanes: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
 
-	parent := mkTx(t, 2, 5_000)
-	_, err := s.Create(ctx, parent, 1_000, utxo.WithMinedBlockInfo(
-		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1_000, OnLongestChain: true}))
+			parent := mkTx(t, 2, 5_000)
+			_, err := s.Create(ctx, parent, 1_000, utxo.WithMinedBlockInfo(
+				utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1_000, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			first := spendOneOutput(t, s, ctx, parent, 0, 1_010)  // partition 3, heights 864-1151
+			second := spendOneOutput(t, s, ctx, parent, 1, 1_200) // partition 4, heights 1152-1439
+
+			if tc.lanes {
+				moveToLanes(s)
+			}
+
+			require.NoError(t, s.SetBlockHeight(1_440))
+
+			reads := 0
+			copyForwardCollected = func() { reads++ }
+
+			handed := map[string]int{}
+			copyForwardHeld = func(c *copyForwardSet) {
+				for _, spender := range c.spenders {
+					handed[string(spender)]++
+				}
+			}
+
+			t.Cleanup(func() { copyForwardCollected, copyForwardHeld = nil, nil })
+
+			_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+			require.NoError(t, err)
+
+			require.Equal(t, 1, reads, "the pass read the spenders again for each retiring partition")
+			require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0), "the spend in partition 3 was carried")
+			require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 1), "the spend in partition 4 was carried")
+
+			if tc.lanes {
+				require.Equal(t, 2, handed[string(hashBytes(first))], "one walk for each partition")
+				require.Equal(t, 2, handed[string(hashBytes(second))], "one walk for each partition")
+			}
+		})
+	}
+}
+
+// pagedSpenders creates a mined parent and, for each entry of inputs, a transaction taking that many
+// of its outputs, spending alternately into journal partitions 0 and 1; every third is then mined.
+// It returns the parent and the spenders.
+func pagedSpenders(t *testing.T, s *Store, ctx context.Context, inputs []int) (*bt.Tx, []*bt.Tx) {
+	t.Helper()
+
+	outputs := 0
+	for _, n := range inputs {
+		outputs += n
+	}
+
+	parent := mkTx(t, outputs, 5_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithMinedBlockInfo(
+		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	spendOneOutput(t, s, ctx, parent, 0, 1_010) // partition 3, heights 864-1151
-	spendOneOutput(t, s, ctx, parent, 1, 1_200) // partition 4, heights 1152-1439
+	spenders := make([]*bt.Tx, 0, len(inputs))
+	vout := 0
 
-	require.NoError(t, s.SetBlockHeight(1_440))
+	for i, n := range inputs {
+		child := bt.NewTx()
 
-	reads := 0
-	copyForwardCollected = func() { reads++ }
+		for range n {
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          uint32(vout), //nolint:gosec // a test's output count
+				LockingScript: parent.Outputs[vout].LockingScript,
+				Satoshis:      parent.Outputs[vout].Satoshis,
+			}))
+			vout++
+		}
 
-	t.Cleanup(func() { copyForwardCollected = nil })
+		child.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: parent.Outputs[0].LockingScript})
 
-	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_440)
+		height := uint32(140)
+		if i%2 == 1 {
+			height = 300
+		}
+
+		_, err := s.Create(ctx, child, height)
+		require.NoError(t, err)
+		_, err = spendOnly(ctx, s, child, height)
+		require.NoError(t, err)
+
+		if i%3 == 0 {
+			_, err = s.SetMinedMulti(ctx, hashes(child), utxo.MinedBlockInfo{BlockID: 2, BlockHeight: 320, OnLongestChain: true})
+			require.NoError(t, err)
+			require.Nil(t, markerOf(t, s, ctx, child))
+		}
+
+		spenders = append(spenders, child)
+	}
+
+	return parent, spenders
+}
+
+// repeatInputs is n input counts taken in turn from pattern.
+func repeatInputs(n int, pattern ...int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = pattern[i%len(pattern)]
+	}
+
+	return out
+}
+
+// requireSpendsCarried requires one journal row for each of parent's outputs, after both journal
+// partitions the spends were written in have gone.
+func requireSpendsCarried(t *testing.T, s *Store, ctx context.Context, parent *bt.Tx) {
+	t.Helper()
+
+	require.False(t, tableExists(t, s, ctx, "spend_journal_0"))
+	require.False(t, tableExists(t, s, ctx, "spend_journal_1"))
+
+	for vout := range parent.Outputs {
+		require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, uint32(vout)), "the spend of output %d", vout) //nolint:gosec // a test's output count
+	}
+}
+
+// At lanes the identity rows are read in pages of at most the row limit, cut at the row that brings
+// a page to the input bound, and no spend is lost or read twice at a page boundary.
+func TestLanesJournalCarryReadsIdentityRowsInPages(t *testing.T) {
+	// 25 spenders over 8 leaves put at least 4 in one leaf, so both limits cut pages inside a leaf.
+	const spenderCount = 25
+
+	for _, tc := range []struct {
+		name   string
+		rows   int
+		batch  int
+		inputs []int
+	}{
+		{name: "pages cut by rows", rows: 2, batch: 10_000, inputs: []int{1}},
+		{name: "pages cut by inputs", rows: 100, batch: 3, inputs: []int{1, 2, 5}},
+		{name: "every page cut after one row", rows: 100, batch: 1, inputs: []int{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newUncheckpointedLaneCopyStore(t)
+
+			parent, spenders := pagedSpenders(t, s, ctx, repeatInputs(spenderCount, tc.inputs...))
+
+			// Two identity rows with no inputs, to be counted in one warning for each walk.
+			for _, sats := range []uint64{6_000, 7_000} {
+				bare := mkTx(t, 1, sats)
+				_, err := s.Create(ctx, bare, 140)
+				require.NoError(t, err)
+				_, err = s.pool.Exec(ctx, "UPDATE tx_ident SET tx_inpoints = ''::bytea WHERE txid = $1", hashBytes(bare))
+				require.NoError(t, err)
+			}
+
+			warns := &warnRecorder{}
+			s.logger = warns
+			moveToLanes(s)
+
+			rows, batch := identitySpenderRows, copyForwardBatch
+			identitySpenderRows, copyForwardBatch = tc.rows, tc.batch
+			pruneCtx, cancel := context.WithCancel(ctx)
+
+			t.Cleanup(func() {
+				identitySpenderRows, copyForwardBatch = rows, batch
+				copyForwardHeld = nil
+
+				cancel()
+			})
+
+			var pages, mostBefore, mostRows int
+
+			handed := map[string]int{}
+			copyForwardHeld = func(c *copyForwardSet) {
+				// A walk whose cursor does not move reads one page for ever.
+				if pages++; pages > 200 {
+					cancel()
+				}
+
+				before, distinct := 0, map[string]bool{}
+
+				for i, spender := range c.spenders {
+					distinct[string(spender)] = true
+					handed[string(spender)+string(c.ukeys[i])]++
+
+					if !bytes.Equal(spender, c.spenders[len(c.spenders)-1]) {
+						before++
+					}
+				}
+
+				mostBefore = max(mostBefore, before)
+				mostRows = max(mostRows, len(distinct))
+			}
+
+			require.NoError(t, s.SetBlockHeight(1_728))
+
+			svc, err := s.GetPrunerService()
+			require.NoError(t, err)
+			_, err = svc.Prune(pruneCtx, 1_728, "test")
+			require.NoError(t, err)
+
+			require.Less(t, mostBefore, tc.batch, "inputs a page held before its last transaction")
+			require.LessOrEqual(t, mostRows, tc.rows, "transactions in a page")
+
+			for _, spender := range spenders {
+				for _, in := range spender.Inputs {
+					k := Pack(in.PreviousTxIDChainHash()[:], in.PreviousTxOutIndex)
+					require.Equal(t, 2, handed[string(hashBytes(spender))+string(k[:])], "each input is read once for each of the two partitions")
+				}
+			}
+
+			requireSpendsCarried(t, s, ctx, parent)
+
+			var noInputs []string
+
+			for _, w := range warns.warns {
+				if strings.Contains(w, "carry no inputs") {
+					noInputs = append(noInputs, w)
+				}
+			}
+
+			require.Len(t, noInputs, 2, "one warning for each partition's walk")
+			require.Contains(t, noInputs[0], "2 identity row transactions")
+		})
+	}
+}
+
+// A carry that fails part way through a journal partition's walk keeps that partition, and the next
+// pass carries what is left. An older partition whose walk finished has already dropped.
+func TestLanesJournalCarryThatFailsPartWayKeepsThePartition(t *testing.T) {
+	s, ctx := newUncheckpointedLaneCopyStore(t)
+
+	parent, spenders := pagedSpenders(t, s, ctx, repeatInputs(12, 1))
+	moveToLanes(s)
+
+	rows := identitySpenderRows
+	identitySpenderRows = 1
+
+	t.Cleanup(func() { identitySpenderRows = rows })
+
+	// Refuse the carried row of the spender the walk of partition 1 reaches last.
+	var last []byte
+
+	txids := make([][]byte, 0, len(spenders))
+	for i := 1; i < len(spenders); i += 2 {
+		txids = append(txids, hashBytes(spenders[i]))
+	}
+
+	require.NoError(t, s.pool.QueryRow(ctx,
+		"SELECT txid FROM tx_ident WHERE txid = ANY($1) ORDER BY leaf DESC, txid DESC LIMIT 1", txids).Scan(&last))
+
+	_, err := s.pool.Exec(ctx, fmt.Sprintf(`
+CREATE OR REPLACE FUNCTION refuse_carry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.spending_txid = '\x%x'::bytea THEN RAISE EXCEPTION 'carry refused'; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER refuse_carry BEFORE INSERT ON spend_journal FOR EACH ROW EXECUTE FUNCTION refuse_carry();`, last))
 	require.NoError(t, err)
 
-	require.Equal(t, 1, reads, "the pass read the spenders again for each retiring partition")
-	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0), "the spend in partition 3 was carried")
-	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 1), "the spend in partition 4 was carried")
+	require.NoError(t, s.SetBlockHeight(1_728))
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	// The fault lasts for two passes.
+	for range 2 {
+		_, err = svc.Prune(ctx, 1_728, "test")
+		require.ErrorContains(t, err, "copy forward spends from journal leaf")
+		require.False(t, tableExists(t, s, ctx, "spend_journal_0"), "the older partition drops")
+		require.True(t, tableExists(t, s, ctx, "spend_journal_1"))
+	}
+
+	var left int
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT count(*) FROM spend_journal_1").Scan(&left))
+	require.Equal(t, 1, left, "the pages before the failure are committed")
+
+	_, err = s.pool.Exec(ctx, "DROP TRIGGER refuse_carry ON spend_journal; DROP FUNCTION refuse_carry()")
+	require.NoError(t, err)
+	_, err = svc.Prune(ctx, 1_728, "test")
+	require.NoError(t, err)
+
+	requireSpendsCarried(t, s, ctx, parent)
 }
 
 // copyForwardUnminedSpends is collectCopyForward then copyForwardFrom, for a test that wants one

@@ -31,11 +31,14 @@ import (
 // is an index of the blockchain database, not of a UTXO store.
 //
 // lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
-// an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
+// an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none). At an
+// era height the pruner stores one for every lane it did not refuse, an empty one (lane.EmptyFloor)
+// for a lane with no row there.
 // InsertLaneFloors writes them and deletes its lanes' floors more than laneFloorKeep blocks below
-// the new one (deleteOldLaneFloors); a late row insert deletes the floors above its block
-// (markLateRows). Nothing else changes a floor. LaneFloorAnchors lists them without their lists, and
-// LaneFloor reads one with its list.
+// the new one, but for those anchored at an era height (lane.EraHeights), and those whose anchor
+// block is no longer stored (deleteOldLaneFloors); a late row insert deletes the floors above its
+// block (markLateRows). Nothing else changes a floor. LaneFloorAnchors lists them without their
+// lists, and LaneFloor reads one with its list.
 // lane_gap holds the stretches a restore procedure jumps over, insert-only too. Its writer comes
 // later; this build installs it so the schema exists before any historical numbering.
 //
@@ -783,16 +786,23 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 		ORDER BY m.lane, m.block_id, m.first`, lanes, above, maxHeights)
 }
 
-// NewestLaneFloors returns each lane's newest floor anchored below belowHeight (by height, then by
-// block ID), checked, with its anchor. A floor calculation starts from these when each is on its
-// anchor's chain. The floor writer stores every lane at every anchor, so the newest anchored height
-// below belowHeight normally holds every lane's newest floor. Take belowHeight 5,000 and floors at
-// 4,999 for lanes 7 and 9, with lane 12's newest at 4,900 because its floor was refused since: the
-// first read finds 4,999 by walking idx_height down, the second reads that height's floors through
-// lane_floor_anchor, and only lane 12, missing there, is read on its own. The first read looks only
-// laneFloorKeep blocks down, so it stays short when no floor is stored; with none there, every lane
-// is read on its own. A floor or late row written meanwhile is in none of the reads. On SQLite a
-// block deleted meanwhile by the rewind tool, which takes no lane lock, can be.
+// emptyFloor is the position and listed bytes of an empty floor (lane.EmptyFloor), which the queries
+// of NewestLaneFloors pass over, as they do not depend on the lane. listed is NULL for a floor that
+// lists nothing, so they ask for that by name.
+var emptyFloor = lane.EmptyFloor(0)
+
+// NewestLaneFloors returns each lane's newest floor that settles something anchored below
+// belowHeight (by height, then by block ID), checked, with its anchor. An empty floor
+// (lane.EmptyFloor) is no floor here: a lane with only those is not returned, and a floor below one
+// is. A floor calculation starts from these when each is on its anchor's chain. The floor writer
+// stores every lane at every anchor, so the newest anchored height below belowHeight normally holds
+// every lane's newest floor. Take belowHeight 5,000 and floors at 4,999 for lanes 7 and 9, with
+// lane 12's newest at 4,900 because its floor was refused since: the first read finds 4,999 by
+// walking idx_height down, the second reads that height's floors through lane_floor_anchor, and only
+// lane 12, missing there, is read on its own. The first read looks only laneFloorKeep blocks down, so
+// it stays short when no floor is stored; with none there, every lane with a floor is read on its
+// own. A floor or late row written meanwhile is in none of the reads. On SQLite a block deleted
+// meanwhile by the rewind tool, which takes no lane lock, can be.
 func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
 	// The reads see one state. On Postgres they share a snapshot. On SQLite they hold the lane write
 	// mutex, which every floor and late row writer takes, rather than a read transaction that would
@@ -837,7 +847,8 @@ func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint3
 		// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
 		newest, err = queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
 			FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
-			WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
+			WHERE b.height = $1 AND (f.floor <> $2 OR f.listed IS NULL OR f.listed <> $3)
+			ORDER BY f.lane, b.id DESC`, top, positionArg(emptyFloor.Position), emptyFloor.Listed)
 		if err != nil {
 			return nil, err
 		}
@@ -865,7 +876,8 @@ func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint3
 
 		older, err := queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
 			FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
-			WHERE f.lane = $1 AND b.height < $2 ORDER BY b.height DESC, f.anchor_block_id DESC LIMIT 1`, int(l), int64(belowHeight))
+			WHERE f.lane = $1 AND b.height < $2 AND (f.floor <> $3 OR f.listed IS NULL OR f.listed <> $4)
+			ORDER BY b.height DESC, f.anchor_block_id DESC LIMIT 1`, int(l), int64(belowHeight), positionArg(emptyFloor.Position), emptyFloor.Listed)
 		if err != nil {
 			return nil, err
 		}
@@ -907,14 +919,16 @@ func newestFloorHeight(ctx context.Context, q queryer, belowHeight uint32, lowes
 	return top, true, nil
 }
 
-// storedFloorLanes returns every lane with a stored floor, by lane, with one primary key probe per
-// lane rather than a scan of the floors.
+// storedFloorLanes returns every lane with a stored floor that settles something, by lane, with one
+// primary key probe per lane returned rather than a scan of the floors. A probe walks the key from
+// the lane before it to the first floor that is not empty, past the empty ones between.
 func storedFloorLanes(ctx context.Context, q queryer) ([]uint8, error) {
 	res, err := q.QueryContext(ctx, `WITH RECURSIVE l(lane) AS (
-			SELECT MIN(lane) FROM lane_floor
+			SELECT MIN(lane) FROM lane_floor WHERE floor <> $1 OR listed IS NULL OR listed <> $2
 			UNION ALL
-			SELECT (SELECT MIN(f.lane) FROM lane_floor f WHERE f.lane > l.lane) FROM l WHERE l.lane IS NOT NULL
-		) SELECT lane FROM l WHERE lane IS NOT NULL`)
+			SELECT (SELECT MIN(f.lane) FROM lane_floor f
+				WHERE f.lane > l.lane AND (f.floor <> $1 OR f.listed IS NULL OR f.listed <> $2)) FROM l WHERE l.lane IS NOT NULL
+		) SELECT lane FROM l WHERE lane IS NOT NULL`, positionArg(emptyFloor.Position), emptyFloor.Listed)
 	if err != nil {
 		return nil, errors.NewStorageError("list the lanes with a stored floor", err)
 	}
@@ -1087,7 +1101,8 @@ func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID 
 // lane depth (settings.LaneDepth), 576 blocks at the default retention. The newest floor is anchored
 // the lane depth below the tip. A reader judges a fork block at most the lane depth below the tip,
 // the deepest reorg the lane index takes in place, against a floor up to the lane depth below that
-// block, so no reader reaches a floor twice the lane depth below the newest one.
+// block, so no reader reaches a floor twice the lane depth below the newest one. The floors at the
+// era heights (lane.EraHeights) are kept beside them.
 func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
 	return 2 * tSettings.LaneDepth()
 }
@@ -1096,8 +1111,10 @@ func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
 // of every lane with a floor at anchorBlockID, in the insert's transaction. Take keep 288 and lane
 // 7's new floor at block 5,000: its floors at 4,712 and above stay, those below go. A lane with no
 // floor at the new anchor keeps every floor it has, so a lane whose floor could not be made keeps
-// its last one. A floor whose anchor block is no longer stored, as the rewind tool's DeleteBlock
-// leaves, goes with the old ones: no read returns it, and nothing else would delete it.
+// its last one. A floor anchored at an era height (lane.EraHeights) is not deleted for its age: a
+// coin whose record holds no height takes its script rules from it. A floor whose anchor block is
+// no longer stored, as the rewind tool's DeleteBlock leaves, goes with the old ones, at any height:
+// no read returns it, and nothing else would delete it.
 func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID uint32) error {
 	var height int64
 
@@ -1108,9 +1125,16 @@ func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID
 	// Below 0 nothing is old enough, but a floor whose anchor block is gone still goes.
 	below := max(height-int64(s.laneFloorKeep), 0)
 
+	// There are at most two era heights; -1 is no block's height.
+	eras := [2]int64{-1, -1}
+	for i, e := range lane.EraHeights(s.chainParams) {
+		eras[i] = int64(e)
+	}
+
 	if _, err := tx.ExecContext(ctx, `DELETE FROM lane_floor
 		WHERE lane IN (SELECT lane FROM lane_floor WHERE anchor_block_id = $2)
-		AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $1)`, below, int64(anchorBlockID)); err != nil {
+		AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND (b.height >= $1 OR b.height IN ($3, $4)))`,
+		below, int64(anchorBlockID), eras[0], eras[1]); err != nil {
 		return floorDeleteError(err, "delete lane floors anchored below height %d", below)
 	}
 

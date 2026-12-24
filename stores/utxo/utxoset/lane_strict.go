@@ -101,7 +101,8 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 	var spends, minedSpends []*utxo.Spend
 
 	for _, it := range chunk {
-		if !it.ident && claimed[string(it.txid[:])] {
+		// A transaction an earlier attempt wrote had its spends checked then.
+		if !it.ident && claimed[string(it.txid[:])] || it.writtenBefore() {
 			continue
 		}
 
@@ -133,7 +134,12 @@ func (s *Store) checkIdentityLanes(ctx context.Context, dbTx pgx.Tx, chunk []*ne
 
 	var n int64
 
-	err := dbTx.QueryRow(ctx, storedParentLanesSQL, leaves, txids).Scan(&n)
+	stmt := storedParentLanesSQL
+	if s.stopsMinedWrites() {
+		stmt = storedParentLanesBelowSQL
+	}
+
+	err := dbTx.QueryRow(ctx, stmt, leaves, txids).Scan(&n)
 
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -166,6 +172,15 @@ var storedParentLanesSQL = `SELECT k.n
                       AND (x.lane_position & ` + laneMask + `) <> 0 OFFSET 0)
  ORDER BY k.n
  LIMIT 1`
+
+// storedParentLanesBelowSQL is storedParentLanesSQL at utxostore_laneMigration lanes, where a
+// tx_below row is a record of a parent too.
+var storedParentLanesBelowSQL = laneStatement(storedParentLanesSQL,
+	"OR EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid OFFSET 0))",
+	`OR EXISTS (SELECT 1 FROM preserved_parent x WHERE x.txid = k.txid OFFSET 0)
+        OR EXISTS (SELECT 1 FROM tx_below x WHERE x.txid = k.txid OFFSET 0))
+   AND NOT EXISTS (SELECT 1 FROM tx_below x WHERE x.txid = k.txid
+                      AND (x.lane_position & `+laneMask+`) <> 0 OFFSET 0)`)
 
 // refusedSpendLanes returns the index in spends of every spend whose coin, live or in the spend
 // journal, holds no valid lane position, in ascending order, from one query: every spend on a
