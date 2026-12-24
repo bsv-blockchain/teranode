@@ -82,6 +82,8 @@ type Server struct {
 	blobStores           map[storetypes.BlobStoreType]blob.Store
 	blobNotify           chan pruneSignal
 	blobDeletionObserver BlobDeletionObserver
+	// blobDeletionObserverMu guards blobDeletionObserver, which a test sets while the worker runs.
+	blobDeletionObserverMu sync.Mutex
 
 	// The stamp worker. stamper is nil for a store that does not stamp, and then no worker
 	// runs. stampNotify holds one signal, the latest. stampRetry is the retry timer's
@@ -583,5 +585,8 @@ func (s *Server) HealthGRPC(ctx context.Context, _ *pruner_api.EmptyMessage) (*p
 // SetBlobDeletionObserver sets an optional observer for blob deletion completion events.
 // This is primarily used for testing to synchronize test execution with deletion processing.
 func (s *Server) SetBlobDeletionObserver(observer BlobDeletionObserver) {
+	s.blobDeletionObserverMu.Lock()
+	defer s.blobDeletionObserverMu.Unlock()
+
 	s.blobDeletionObserver = observer
 }

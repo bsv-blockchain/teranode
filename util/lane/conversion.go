@@ -35,7 +35,7 @@ func CoinbasePosition(blockID uint32) uint64 {
 }
 
 // InCoinbaseLane reports whether v is a valid position in the coinbase lane. A coinbase stored
-// before coinbases took the coinbase lane, or one the seeder imported, has a position in another
+// before coinbases took the coinbase lane, or one an older seeder imported, has a position in another
 // lane, which the mined step does not list.
 func InCoinbaseLane(v uint64) bool {
 	return Valid(v) && Lane(v) == CoinbaseLane
