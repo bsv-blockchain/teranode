@@ -2866,7 +2866,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				u.rejectFinalHeaderVerdict(block, opts.PeerID, baseURL, reason)
 			}
 
-			return errors.NewBlockInvalidError("[ValidateBlock][%s] block does not meet target difficulty: %s", block.Header.Hash().String(), err)
+			return errors.NewBlockInvalidError("[ValidateBlock][%s] block does not meet target difficulty", block.Header.Hash().String(), err)
 		}
 
 		// The bad-coinbase-length check used to also run here, on the unbound body, before
@@ -4979,7 +4979,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 	}
 
 	if headerValid, _, err := blockData.block.Header.HasMetTargetDifficulty(); !headerValid {
-		return errors.NewBlockInvalidError("[reValidateBlock][%s] block does not meet target difficulty: %s", blockData.block.Header.Hash().String(), err)
+		return errors.NewBlockInvalidError("[reValidateBlock][%s] block does not meet target difficulty", blockData.block.Header.Hash().String(), err)
 	}
 
 	// Apply the same expected-nBits policy as ordinary validation: it runs for every block, with

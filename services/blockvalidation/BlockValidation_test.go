@@ -6794,6 +6794,364 @@ func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
 	}
 }
 
+// verdictClass is one row of the BV-VERDICT-001 table: the error code a failed validation
+// returns and the effects it has. A LOCAL outcome returns no verdict code.
+type verdictClass struct {
+	name      string
+	code      error
+	persisted bool // stored as an invalid record
+	strikes   int  // direct strikes on the serving peer; INVALID strikes only through the notification
+	notified  bool // one invalid-block notification, keyed by the block hash
+	retryable bool // a later attempt can still commit the block
+}
+
+var (
+	verdictCorrupt        = verdictClass{name: "CORRUPT", code: errors.ErrBlockCorrupt, strikes: 1, retryable: true}
+	verdictInvalid        = verdictClass{name: "INVALID", code: errors.ErrBlockInvalid, persisted: true, notified: true}
+	verdictHeaderFinal    = verdictClass{name: "HEADER-FINAL", code: errors.ErrBlockInvalid, notified: true}
+	verdictIncomplete     = verdictClass{name: "INCOMPLETE", code: errors.ErrBlockIncomplete, retryable: true}
+	verdictPolicyDeclined = verdictClass{name: "POLICY-DECLINED", code: errors.ErrBlockPolicyDeclined, retryable: true}
+	verdictLocal          = verdictClass{name: "LOCAL", retryable: true}
+
+	verdictCodes = []error{errors.ErrBlockInvalid, errors.ErrBlockCorrupt, errors.ErrBlockIncomplete,
+		errors.ErrBlockHeaderContext, errors.ErrBlockPolicyDeclined}
+)
+
+const (
+	verdictPeerID          = "peer-1"
+	verdictPeerURL         = "http://peer"
+	verdictBlockHeight     = uint32(1)
+	verdictQuietWindow     = 300 * time.Millisecond
+	verdictPowLimitBreaker = "2100ffff" // declares a target easier than any network's proof-of-work limit
+)
+
+// verdictHarness is one Block Validation over fresh stores, with the invalid-blocks topic
+// captured, a strike recorder, and a fault plan on its blockchain client.
+type verdictHarness struct {
+	stack   *testhelpers.Stack
+	plan    *fault.Plan
+	strikes *corruptStrikeP2PClient
+	inst    *crashInstance
+	bits    model.NBit // the difficulty a block on genesis must declare
+	time    uint32
+}
+
+func newVerdictHarness(t *testing.T, adjust func(*settings.Settings)) *verdictHarness {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	plan := fault.NewPlan()
+	stack := testhelpers.NewStack(t, testhelpers.WithFaults(plan), testhelpers.WithInvalidBlocksTopic(),
+		testhelpers.WithSettings(func(s *settings.Settings) {
+			s.BlockValidation.OptimisticMining = false
+			s.ChainCfgParams.Checkpoints = nil
+
+			if adjust != nil {
+				adjust(s)
+			}
+		}))
+
+	// The store writes genesis unmined, and ValidateBlock waits for the parent to be mined.
+	require.NoError(t, stack.InnerBlockchain.SetBlockMinedSet(stack.Ctx, stack.Settings.ChainCfgParams.GenesisHash, 0))
+
+	ctx, cancel := context.WithCancel(stack.Ctx)
+	strikes := &corruptStrikeP2PClient{}
+
+	// Coinbase-only bodies never reach subtree validation; a call fails on the empty mock.
+	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, stack.Settings, stack.Blockchain, stack.SubtreeStore, stack.TxStore,
+		stack.UTXOStore, nil, &subtreevalidation.MockSubtreeValidation{}, strikes)
+
+	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
+	t.Cleanup(inst.stop)
+
+	// NewBlockValidation starts the invalid-block producer on a goroutine, and Publish drops a
+	// message sent before it is ready, so publish a probe until the topic shows it.
+	probe := &kafka.Message{Key: []byte("verdict-harness-probe")}
+	require.Eventually(t, func() bool {
+		bv.invalidBlockKafkaProducer.Publish(probe)
+
+		for _, msg := range stack.InvalidBlocks.Messages() {
+			if string(msg.Key) == string(probe.Key) {
+				return true
+			}
+		}
+
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "the invalid-block producer never started")
+
+	timestamp := uint32(time.Now().Unix()) //nolint:gosec
+
+	bits, err := stack.InnerBlockchain.GetNextWorkRequired(ctx, stack.Settings.ChainCfgParams.GenesisHash, int64(timestamp))
+	require.NoError(t, err)
+
+	return &verdictHarness{stack: stack, plan: plan, strikes: strikes, inst: inst, bits: *bits, time: timestamp}
+}
+
+// coinbaseOnlyBlock builds a block whose whole body is coinbase, so the header's merkle root is
+// the coinbase txid and the body is bound to the header.
+func coinbaseOnlyBlock(t *testing.T, header *model.BlockHeader, coinbase *bt.Tx, height uint32) *model.Block {
+	t.Helper()
+
+	block, err := model.NewBlock(header, coinbase, []*chainhash.Hash{}, 1, uint64(coinbase.Size()), height, 0) //nolint:gosec
+	require.NoError(t, err)
+
+	return block
+}
+
+// blockOnGenesis is a coinbase-only block at height 1 on genesis whose header commits to coinbase.
+func (h *verdictHarness) blockOnGenesis(t *testing.T, coinbase *bt.Tx) *model.Block {
+	t.Helper()
+
+	header := minedHeaderWithBits(t, h.stack.Settings.ChainCfgParams.GenesisHash, coinbase.TxIDChainHash(), h.bits, h.time)
+
+	return coinbaseOnlyBlock(t, header, coinbase, verdictBlockHeight)
+}
+
+// honestBlock is a valid coinbase-only block at height 1 on genesis.
+func (h *verdictHarness) honestBlock(t *testing.T) *model.Block {
+	t.Helper()
+
+	return h.blockOnGenesis(t, coinbaseAtHeight(t, verdictBlockHeight))
+}
+
+func (h *verdictHarness) validate(block *model.Block) error {
+	return h.inst.bv.ValidateBlockWithOptions(h.inst.ctx, block, verdictPeerURL, &ValidateBlockOptions{PeerID: verdictPeerID})
+}
+
+// notifications counts the invalid-block messages published for hash.
+func (h *verdictHarness) notifications(hash *chainhash.Hash) int {
+	count := 0
+
+	for _, msg := range h.stack.InvalidBlocks.Messages() {
+		if string(msg.Key) == hash.String() {
+			count++
+		}
+	}
+
+	return count
+}
+
+// A verdict case makes one validation step fail. failing is the block that fails; retry is
+// the block a later attempt offers, after undo removes the cause.
+type verdictCase struct {
+	name   string
+	step   string // a fragment of the error the failing step returns
+	class  verdictClass
+	adjust func(*settings.Settings)
+	build  func(t *testing.T, h *verdictHarness) (failing, retry *model.Block, undo func())
+}
+
+func verdictCases() []verdictCase {
+	sameBlock := func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+		block := h.honestBlock(t)
+		return block, block, nil
+	}
+
+	headerFailing := func(mutate func(t *testing.T, h *verdictHarness, coinbase *bt.Tx) *model.BlockHeader) func(*testing.T, *verdictHarness) (*model.Block, *model.Block, func()) {
+		return func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+			coinbase := coinbaseAtHeight(t, verdictBlockHeight)
+			block := coinbaseOnlyBlock(t, mutate(t, h, coinbase), coinbase, verdictBlockHeight)
+
+			return block, block, nil
+		}
+	}
+
+	return []verdictCase{
+		{
+			name:   "size gate: larger than excessiveblocksize",
+			step:   "exceeds excessiveblocksize",
+			class:  verdictPolicyDeclined,
+			adjust: func(s *settings.Settings) { s.Policy.ExcessiveBlockSize = 1 },
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				block := h.honestBlock(t)
+				return block, block, func() { h.stack.Settings.Policy.ExcessiveBlockSize = 0 }
+			},
+		},
+		{
+			name:  "coinbase precheck: coinbase not delivered",
+			step:  "coinbase tx is nil or empty",
+			class: verdictIncomplete,
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				honest := h.honestBlock(t)
+
+				missing, err := model.NewBlockFromBytes(mustBytes(honest))
+				require.NoError(t, err)
+
+				missing.CoinbaseTx = nil
+
+				return missing, honest, nil
+			},
+		},
+		{
+			name:  "proof of work: target easier than the network limit",
+			step:  "easier than the network proof-of-work limit",
+			class: verdictHeaderFinal,
+			build: headerFailing(func(t *testing.T, h *verdictHarness, coinbase *bt.Tx) *model.BlockHeader {
+				return minedHeaderWithBits(t, h.stack.Settings.ChainCfgParams.GenesisHash, coinbase.TxIDChainHash(),
+					nBitsFrom(t, verdictPowLimitBreaker), h.time)
+			}),
+		},
+		{
+			name:  "proof of work: hash misses its own target",
+			step:  "does not meet target difficulty",
+			class: verdictHeaderFinal,
+			build: headerFailing(func(t *testing.T, h *verdictHarness, coinbase *bt.Tx) *model.BlockHeader {
+				header := minedHeaderWithBits(t, h.stack.Settings.ChainCfgParams.GenesisHash, coinbase.TxIDChainHash(), h.bits, h.time)
+				for ok, _, _ := header.HasMetTargetDifficulty(); ok; ok, _, _ = header.HasMetTargetDifficulty() {
+					header.Nonce++
+				}
+
+				return header
+			}),
+		},
+		{
+			name:  "checkpoint: another hash is checkpointed at this height",
+			step:  "conflicts with hardcoded checkpoint",
+			class: verdictHeaderFinal,
+			adjust: func(s *settings.Settings) {
+				s.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: int32(verdictBlockHeight), Hash: &chainhash.Hash{0x01}}}
+			},
+			build: sameBlock,
+		},
+		{
+			name:  "difficulty: bits other than the expected ones",
+			step:  "incorrect difficulty bits",
+			class: verdictHeaderFinal,
+			build: headerFailing(func(t *testing.T, h *verdictHarness, coinbase *bt.Tx) *model.BlockHeader {
+				harder := h.bits
+				harder[3]-- // one exponent step down: a 256 times harder target, still within the limit
+
+				return minedHeaderWithBits(t, h.stack.Settings.ChainCfgParams.GenesisHash, coinbase.TxIDChainHash(), harder, h.time)
+			}),
+		},
+		{
+			name:  "parent check: parent stored invalid",
+			step:  "parent block is invalid",
+			class: verdictInvalid,
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				parent := h.blockOnGenesis(t, overpayingCanaryCoinbase(t, verdictBlockHeight))
+				require.ErrorIs(t, h.validate(parent), errors.ErrBlockInvalid, "the parent was not stored invalid")
+
+				bits, err := h.stack.InnerBlockchain.GetNextWorkRequired(h.inst.ctx, parent.Hash(), int64(h.time+1))
+				require.NoError(t, err)
+
+				coinbase := coinbaseAtHeight(t, verdictBlockHeight+1)
+				header := minedHeaderWithBits(t, parent.Hash(), coinbase.TxIDChainHash(), *bits, h.time+1)
+				child := coinbaseOnlyBlock(t, header, coinbase, verdictBlockHeight+1)
+
+				return child, child, nil
+			},
+		},
+		{
+			name:  "block body: bound coinbase pays more than the subsidy",
+			step:  "checkBlockRewardAndFees",
+			class: verdictInvalid,
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				block := h.blockOnGenesis(t, overpayingCanaryCoinbase(t, verdictBlockHeight))
+				return block, block, nil
+			},
+		},
+		{
+			name:  "block body: coinbase does not match the merkle root",
+			step:  "header merkle root is not the coinbase txid",
+			class: verdictCorrupt,
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				honest := h.honestBlock(t)
+				substituted := coinbaseOnlyBlock(t, honest.Header, coinbaseAtHeight(t, verdictBlockHeight), verdictBlockHeight)
+
+				return substituted, honest, nil
+			},
+		},
+		{
+			name:  "store call: expected difficulty unreadable",
+			step:  "failed to get expected work required",
+			class: verdictLocal,
+			build: func(t *testing.T, h *verdictHarness) (*model.Block, *model.Block, func()) {
+				h.plan.On("GetNextWorkRequired").In(fault.StoreBlockchain).Nth(1).Fail(errors.NewStorageError("blockchain store unavailable"))
+				return sameBlock(t, h)
+			},
+		},
+	}
+}
+
+// BV-VERDICT-001, BV-VERDICT-008: a failure at each validation step resolves to exactly one
+// outcome class, with that class's persist, strike, notify and retry effects and no others.
+func TestVerdictClassHasExactlyItsTableEffects(t *testing.T) {
+	for _, c := range verdictCases() {
+		t.Run(c.class.name+"/"+c.name, func(t *testing.T) {
+			h := newVerdictHarness(t, c.adjust)
+			failing, retry, undo := c.build(t, h)
+			hash := failing.Hash()
+
+			err := h.validate(failing)
+			require.Error(t, err)
+			require.ErrorContains(t, err, c.step, "the block failed at another step")
+			require.NotContains(t, err.Error(), "%!", "the error message has a format verb with no argument")
+
+			var matched []error
+
+			for _, code := range verdictCodes {
+				if errors.Is(err, code) {
+					matched = append(matched, code)
+				}
+			}
+
+			if c.class.code == nil {
+				require.Empty(t, matched, "a local failure came back as a verdict: %v", err)
+				require.True(t, isLocalCatchupFault(err), "a local failure is not classed local: %v", err)
+			} else {
+				require.Equal(t, []error{c.class.code}, matched, "not exactly one outcome class: %v", err)
+				require.False(t, isLocalCatchupFault(err), "a verdict is also classed local: %v", err)
+			}
+
+			_, meta, metaErr := h.stack.InnerBlockchain.GetBlockHeader(h.inst.ctx, hash)
+			if c.class.persisted {
+				require.NoError(t, metaErr)
+				require.True(t, meta.Invalid, "the block was stored, but not as invalid")
+			} else {
+				require.ErrorIs(t, metaErr, errors.ErrBlockNotFound, "the block was stored")
+			}
+
+			strikes := h.strikes.recorded()
+			require.Len(t, strikes, c.class.strikes, "strikes on the serving peer: %v", strikes)
+
+			for _, strike := range strikes {
+				require.Equal(t, verdictPeerID, strike.peerID)
+			}
+
+			if c.class.notified {
+				require.Eventually(t, func() bool { return h.notifications(hash) == 1 }, 5*time.Second, 5*time.Millisecond,
+					"no invalid-block notification for the block")
+				require.Never(t, func() bool { return h.notifications(hash) > 1 }, verdictQuietWindow, 10*time.Millisecond,
+					"more than one invalid-block notification")
+			} else {
+				require.Never(t, func() bool { return h.notifications(hash) > 0 }, verdictQuietWindow, 10*time.Millisecond,
+					"the block was published as invalid")
+			}
+
+			// Until the grace window drops the entry, the failed attempt's result is replayed (GAP-BV-066).
+			require.Eventually(t, func() bool { return !h.inst.bv.blocksCurrentlyValidating.Exists(*hash) },
+				5*time.Second, 5*time.Millisecond, "the failed validation was never dropped")
+
+			if undo != nil {
+				undo()
+			}
+
+			if !c.class.retryable {
+				require.ErrorIs(t, h.validate(retry), errors.ErrBlockInvalid, "a final verdict was lifted by trying again")
+				return
+			}
+
+			require.NoError(t, h.validate(retry), "the block could not be committed after the cause was removed")
+
+			_, meta, err = h.stack.InnerBlockchain.GetBlockHeader(h.inst.ctx, retry.Hash())
+			require.NoError(t, err)
+			require.False(t, meta.Invalid, "the retried block was stored invalid")
+		})
+	}
+}
+
 type maliciousRecordingP2PClient struct {
 	maliciousAbortP2PClient
 
