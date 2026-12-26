@@ -49,7 +49,8 @@ type ModelBackend struct {
 	Open func(ctx context.Context, s *settings.Settings) (utxostore.Store, error)
 	// Package is the go test path of the package running the tests, for the rerun command.
 	Package string
-	// Reset empties the data for the next run. It is called with no store open.
+	// Reset empties the data for the next run. The last run's store is closed by then, unless one of
+	// its calls or its close hung.
 	Reset func() error
 	// Pruner returns the pruner of a store just opened.
 	Pruner func(s utxostore.Store) (pruner.Service, error)
