@@ -191,6 +191,7 @@ type modelMachine struct {
 	pruner   pruner.Service
 	stats    *modelStats
 	run      *modelRun
+	calls    sync.WaitGroup // the store calls still running
 	live     map[chainhash.Hash]*modelTx
 	order    []chainhash.Hash // live records in creation order
 	pruned   []*modelTx
@@ -215,7 +216,11 @@ func (p *modelPanic) Error() string { return fmt.Sprintf("%v", p.value) }
 func (m *modelMachine) start(call func() error) <-chan error {
 	done := make(chan error, 1)
 
+	m.calls.Add(1)
+
 	go func() {
+		defer m.calls.Done()
+
 		var err error
 
 		defer func() {
@@ -1527,14 +1532,8 @@ func (m *modelMachine) get(records ...*modelTx) []*meta.Data {
 		})
 	}
 
-	// All of them end before one can fail the run, which closes the store.
-	errs := make([]error, len(records))
-	for i := range records {
-		errs[i] = m.await("Get", done[i])
-	}
-
 	for i, x := range records {
-		require.NoError(m.r, errs[i], "record is gone: %s", x.name)
+		require.NoError(m.r, m.await("Get", done[i]), "record is gone: %s", x.name)
 	}
 
 	return data
@@ -1855,6 +1854,20 @@ func runOnce(rt *rapid.T, b ModelBackend, stats *modelStats, seed uint64, action
 	// Close on the way out of a failed run; its own failure must not replace the run's.
 	defer func() {
 		cancel() // a hung call would keep its locks into the next run
+
+		// A failed run can leave calls behind that still use the store. If one hangs, the store stays open.
+		idle := make(chan struct{})
+
+		go func() {
+			m.calls.Wait()
+			close(idle)
+		}()
+
+		select {
+		case <-idle:
+		case <-time.After(modelCallTimeout):
+			return
+		}
 
 		if m.store != nil {
 			store := m.store
