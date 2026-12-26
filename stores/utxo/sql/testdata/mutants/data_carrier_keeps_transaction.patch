@@ -1,0 +1,22 @@
+Undoes bsv-blockchain/teranode#2466 at sql.go inUTXOSetSQL: every output counts, so an OP_FALSE
+OP_RETURN output, which nothing can spend, keeps its transaction from being pruned.
+Mutant-Package: ./stores/utxo/sql
+Mutant-Run: ^TestRandomOperations$/^sqlite$
+Mutant-Expect: never pruned
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/sql/sql.go b/stores/utxo/sql/sql.go
+index 0f3946378c..c1f9a88af0 100644
+--- a/stores/utxo/sql/sql.go
++++ b/stores/utxo/sql/sql.go
+@@ -902,6 +902,10 @@ func (s *Store) unspendableColumnValue(output *bt.Output) interface{} {
+ // OP_RETURN) created while the Genesis height was 0 stays NULL, kept in every era, whatever
+ // the setting says later.
+ func (s *Store) inUTXOSetSQL() string {
++	if s != nil {
++		return "(o.idx >= 0)" // mutant: every output counts
++	}
++
+ 	return fmt.Sprintf(`(o.unspendable IS NULL OR (NOT o.unspendable AND COALESCE(
+ 		(SELECT MAX(gb.block_height) FROM block_ids gb WHERE gb.transaction_id = o.transaction_id) >= %d, TRUE)))`,
+ 		s.settings.ChainCfgParams.GenesisActivationHeight)

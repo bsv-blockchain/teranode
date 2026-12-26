@@ -50,6 +50,8 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -60,9 +62,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	sqlpruner "github.com/bsv-blockchain/teranode/stores/utxo/sql/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -5106,4 +5110,102 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	db, _ := setup(context.Background(), t)
 
 	tests.DeleteCompleteAndUnspendContract(t, db)
+}
+
+// modelBackends are the engines the random model tests run on. PostgreSQL runs only in a timed run.
+func modelBackends() []string { return []string{"sqlite", "postgres"} }
+
+// sqlModelBackend gives the random model tests a SQL store on one engine.
+func sqlModelBackend(t *testing.T, engine string) tests.ModelBackend {
+	t.Helper()
+
+	if engine == "postgres" && os.Getenv(tests.ModelBudgetEnv) == "" {
+		t.Skipf("set %s to run on PostgreSQL", tests.ModelBudgetEnv)
+	}
+
+	base := test.CreateBaseTestSettings(t)
+	base.UtxoStore.DBTimeout = 30 * time.Second
+
+	t.Cleanup(ResetPrunerServiceForTests)
+
+	b := tests.ModelBackend{
+		Package:    "./stores/utxo/sql",
+		Settings:   base,
+		SpendModel: tests.PerInputSpends,
+		Differences: tests.KnownDifferences{
+			LockedHidesSpent:             true,
+			ConflictingNeedsParentRecord: true,
+			InputErrorsChained:           true,
+			BornMinedIgnoresBlockHeight:  true,
+		},
+		Pruner: func(s utxo.Store) (pruner.Service, error) {
+			ResetPrunerServiceForTests() // the SQL pruner is one per process
+
+			return s.(*Store).GetPrunerService()
+		},
+	}
+
+	var storeURL *url.URL
+
+	if engine == "postgres" {
+		storeURL = postgresTestURL(t)
+
+		db, err := sql.Open("postgres", storeURL.String())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+		b.Reset = func() error {
+			// A call that hung in the last run may still hold its locks.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			var created bool
+			if err := db.QueryRowContext(ctx, `SELECT to_regclass('transactions') IS NOT NULL`).Scan(&created); err != nil || !created {
+				return err
+			}
+
+			_, err := db.ExecContext(ctx, `TRUNCATE transactions, conflict_intents CASCADE`)
+
+			return err
+		}
+	} else {
+		run := 0
+		b.Reset = func() error {
+			old, err := filepath.Glob(filepath.Join(base.DataFolder, "model*.db*"))
+			if err != nil {
+				return err
+			}
+
+			for _, name := range old {
+				if err := os.Remove(name); err != nil {
+					return err
+				}
+			}
+
+			run++
+			storeURL = &url.URL{Scheme: "sqlite", Path: fmt.Sprintf("/model%d", run)}
+
+			return nil
+		}
+	}
+
+	b.Open = func(ctx context.Context, set *settings.Settings) (utxo.Store, error) {
+		return New(ctx, ulogger.TestLogger{}, set, storeURL)
+	}
+
+	return b
+}
+
+// Random operations on one store agree with a model of the store contract after every operation.
+func TestRandomOperations(t *testing.T) {
+	for _, engine := range modelBackends() {
+		t.Run(engine, func(t *testing.T) { tests.RandomOperations(t, sqlModelBackend(t, engine)) })
+	}
+}
+
+// Rival spends and abandoned calls leave the store agreeing with the model.
+func TestRandomRaces(t *testing.T) {
+	for _, engine := range modelBackends() {
+		t.Run(engine, func(t *testing.T) { tests.RandomRaces(t, sqlModelBackend(t, engine)) })
+	}
 }
