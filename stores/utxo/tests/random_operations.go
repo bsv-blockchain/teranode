@@ -106,6 +106,7 @@ var (
 
 type modelOutput struct {
 	spender *chainhash.Hash
+	input   int    // which of the spender's inputs spends it
 	spentAt uint32 // height the spend was made at; a repeat keeps it, as the store does
 	frozen  bool
 	isData  bool
@@ -410,9 +411,10 @@ func (m *modelMachine) remove(h chainhash.Hash) {
 func (m *modelMachine) recordSpend(x *modelTx, inputs []modelInput, height uint32) {
 	h := x.hash()
 
-	for _, in := range inputs {
+	for i, in := range inputs {
 		o := in.p.outputs[in.vout]
 		o.spender = &h
+		o.input = i
 		o.spentAt = height
 	}
 }
@@ -658,6 +660,9 @@ func (m *modelMachine) requireRefused(x *modelTx, inputs []modelInput, spends []
 		}
 
 		if s.Err == nil {
+			// Every input is applied and answered on its own (PerInputSpends).
+			require.False(m.r, m.b.SpendModel == PerInputSpends && len(obstacles) > 0, "input %s reported no error although %v is in the way", target, obstacles)
+
 			continue
 		}
 
@@ -988,7 +993,9 @@ func (m *modelMachine) unmine() {
 	delete(x.blocks, id)
 	x.touched = true
 
-	// With no block left it is unmined again (utxo_data_model.md: Mined to Unlocked & Unmined).
+	// With no block left it is unmined again (utxo_data_model.md: Mined to Unlocked & Unmined). With
+	// one left the flag stays as it was (stores/utxo/sql/sql.go
+	// setMinedMultiChunk, "UnsetMined path").
 	if len(x.blocks) == 0 {
 		x.unmined = true
 	}
@@ -996,9 +1003,8 @@ func (m *modelMachine) unmine() {
 	m.adoptAfterUnmine(x)
 }
 
-// adoptAfterUnmine reads the two values that no comment or conformance test settles after an
-// un-mine, and holds the store to them: the locked flag, and whether a record with blocks left is
-// unmined. Nothing else is taken from the store.
+// adoptAfterUnmine reads the locked flag, which no comment or conformance test settles after an
+// un-mine, and holds the store to it. Nothing else is taken from the store.
 func (m *modelMachine) adoptAfterUnmine(x *modelTx) {
 	data := m.get(x)[0]
 
@@ -1007,15 +1013,6 @@ func (m *modelMachine) adoptAfterUnmine(x *modelTx) {
 	}
 
 	x.locked = data.Locked
-
-	if len(x.blocks) > 0 {
-		unmined := data.UnminedSince != 0
-		if x.unmined != unmined {
-			m.stats.kinds["(adopted unmined with blocks left)"]++
-		}
-
-		x.unmined = unmined
-	}
 }
 
 func (m *modelMachine) markLongest() {
@@ -1530,8 +1527,14 @@ func (m *modelMachine) get(records ...*modelTx) []*meta.Data {
 		})
 	}
 
+	// All of them end before one can fail the run, which closes the store.
+	errs := make([]error, len(records))
+	for i := range records {
+		errs[i] = m.await("Get", done[i])
+	}
+
 	for i, x := range records {
-		require.NoError(m.r, m.await("Get", done[i]), "record is gone: %s", x.name)
+		require.NoError(m.r, errs[i], "record is gone: %s", x.name)
 	}
 
 	return data
@@ -1581,6 +1584,10 @@ func (m *modelMachine) check() {
 			}
 
 			require.Equal(m.r, m.name(o.spender), m.name(got), "spender differs: %s:%d", x.name, vout)
+
+			if got != nil {
+				require.Equal(m.r, o.input, r.SpendingData.Vin, "spending input differs: %s:%d", x.name, vout)
+			}
 		}
 	}
 
@@ -1618,9 +1625,10 @@ type modelActions func(m *modelMachine) map[string]func()
 // RandomOperations runs operations one at a time, so each has one right answer and a failure
 // shrinks. The one pair it submits together has the same right answer in either order.
 func RandomOperations(t *testing.T, b ModelBackend) {
-	// Picked from a scan in which each seed's run failed on a patch in stores/utxo/sql/testdata/mutants.
-	// Pick new ones when the generator changes.
-	runModel(t, b, 80, []uint64{110, 134, 93, 67, 54}, func(m *modelMachine) map[string]func() {
+	// Picked from scans: each of the first five runs failed on a patch in
+	// stores/utxo/sql/testdata/mutants, and the last reaches a repeat under a locked or conflicting
+	// parent and an un-mine that changes the locked flag. Pick new ones when the generator changes.
+	runModel(t, b, 80, []uint64{110, 134, 93, 67, 54, 81}, func(m *modelMachine) map[string]func() {
 		return map[string]func(){
 			"advance":            m.advance,
 			"advance2":           m.advance,
@@ -1733,7 +1741,7 @@ func runModel(t *testing.T, b ModelBackend, percent int, seeds []uint64, actions
 	// A fixed seed is one run, a random seed is 10. rapid cuts both flags under -short, which would
 	// leave a fixed seed no run at all, so they are scaled back up.
 	checks, steps := 1, modelSteps
-	if budget > 0 {
+	if budget > 0 && !seedGiven {
 		checks = 10
 	}
 
