@@ -737,6 +737,113 @@ func TestBatchPolicyBefore(t *testing.T) {
 	require.True(t, err.Matches(types.TIMEOUT))
 }
 
+// A write that may be sent once only is never retried, and none is sent after its deadline.
+func TestExecuteOnceBefore(t *testing.T) {
+	policy := aerospike.NewWritePolicy(0, 0)
+	policy.MaxRetries = 5
+	policy.TotalTimeout = 5 * time.Minute
+	policy.SocketTimeout = 0
+
+	bounded, err := writeOncePolicyBefore(policy, time.Now().Add(2*time.Second))
+	require.Nil(t, err)
+	require.Zero(t, bounded.MaxRetries)
+	require.LessOrEqual(t, bounded.TotalTimeout, 2*time.Second)
+	require.Greater(t, bounded.TotalTimeout, time.Second)
+	require.Greater(t, bounded.SocketTimeout, time.Duration(0))
+	require.LessOrEqual(t, bounded.SocketTimeout, 2*time.Second)
+	require.Equal(t, 5, policy.MaxRetries, "the policy of the caller is not changed")
+
+	// The client has no connection: a send would panic.
+	_, err = (&Client{}).ExecuteOnceBefore(time.Now().Add(-time.Second), policy, nil, "package", "function")
+	require.NotNil(t, err)
+	require.True(t, err.Matches(types.TIMEOUT))
+}
+
+// A once-only write whose deadline has passed is not sent, and does not wait for a connection permit
+// to find that out; nor is one whose permit comes after it. A nil policy takes the default.
+func TestOnceBefore_SendsNothingAfterTheDeadline(t *testing.T) {
+	forms := map[string]func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error{
+		"execute": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			_, err := c.ExecuteOnceBefore(deadline, policy, nil, "package", "function")
+
+			return err
+		},
+		"operate": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			_, err := c.OperateOnceBefore(deadline, policy, nil)
+
+			return err
+		},
+		"put bins": func(c *Client, deadline time.Time, policy *aerospike.WritePolicy) aerospike.Error {
+			return c.PutBinsOnceBefore(deadline, policy, nil)
+		},
+	}
+
+	for name, call := range forms {
+		for policyName, policy := range map[string]*aerospike.WritePolicy{
+			// A policy with no timeout is one a permit is waited for without end.
+			"with no timeout": {},
+			"nil":             nil,
+		} {
+			t.Run(name+", policy "+policyName, func(t *testing.T) {
+				c := &Client{connSemaphore: make(chan struct{}, 1)}
+				c.connSemaphore <- struct{}{}
+
+				done := make(chan aerospike.Error, 1)
+
+				go func() { done <- call(c, time.Now().Add(-time.Second), policy) }()
+
+				select {
+				case err := <-done:
+					require.NotNil(t, err)
+					require.True(t, err.Matches(types.TIMEOUT))
+				case <-time.After(5 * time.Second):
+					<-c.connSemaphore
+					t.Fatal("the call waited for a connection permit")
+				}
+			})
+		}
+	}
+
+	// The wait for a permit has a floor longer than the time that is left here.
+	t.Run("a permit that comes after the deadline", func(t *testing.T) {
+		c := &Client{connSemaphore: make(chan struct{}, 1)}
+		c.connSemaphore <- struct{}{}
+
+		release := time.AfterFunc(4*(minSemaphoreTimeout/10), c.releasePermit)
+		defer release.Stop()
+
+		sends := 0
+		err := c.writeOnceBefore(time.Now().Add(minSemaphoreTimeout/10), nil, func(*aerospike.WritePolicy) aerospike.Error {
+			sends++
+
+			return nil
+		})
+		require.NotNil(t, err)
+		require.True(t, err.Matches(types.TIMEOUT))
+		require.Zero(t, sends)
+
+		var noPermit *PermitTimeoutError
+		require.NotErrorAs(t, err, &noPermit, "the permit came")
+	})
+}
+
+// With time left, a once-only write of a nil policy is sent once with the client's default, which
+// does not retry and ends by the deadline.
+func TestWriteOnceBefore_NilPolicyTakesTheDefault(t *testing.T) {
+	sends := 0
+
+	err := (&Client{}).writeOnceBefore(time.Now().Add(2*time.Second), nil, func(p *aerospike.WritePolicy) aerospike.Error {
+		sends++
+		require.Zero(t, p.MaxRetries)
+		require.Greater(t, p.TotalTimeout, time.Duration(0))
+		require.LessOrEqual(t, p.TotalTimeout, 2*time.Second)
+
+		return nil
+	})
+	require.Nil(t, err)
+	require.Equal(t, 1, sends)
+}
+
 // A batch whose deadline has passed is not sent: the call returns before it touches the client.
 func TestBatchOperateBefore_SendsNothingAfterTheDeadline(t *testing.T) {
 	c := &Client{}

@@ -5105,5 +5105,5 @@ func TestWrapDriverFault(t *testing.T) {
 func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	db, _ := setup(context.Background(), t)
 
-	tests.DeleteCompleteAndUnspendContract(t, db)
+	tests.DeleteCompleteAndUnspendContract(t, db, tests.UnwindTraits{})
 }

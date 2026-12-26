@@ -2773,7 +2773,61 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		}
 	}
 
+	// The mark follows the stamp, whose pre-flight clears or rolls forward a record left creating,
+	// which the mark would report missing. A record that the delete of one block assembly refused
+	// claimed before the stamp reached it carries the creating bin or is gone, so the mark reports it
+	// missing and the block is retried. The stamp leaves any other in the block, and with no stamp, at
+	// lanes, the mark itself makes a claim refuse.
+	if err := u.markExistingSeen(ctx, block, existingTxHashes, existingCount); err != nil {
+		return err
+	}
+
 	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
+
+	return nil
+}
+
+// markExistingSeen marks as seen by a block the count transactions of existing, the records the
+// batch found already stored. A record missing at the mark or a failed mark is a ServiceError, so
+// the block is retried as a local fault.
+func (u *BlockValidation) markExistingSeen(ctx context.Context, block *model.Block, existing map[int][]*chainhash.Hash, count int) error {
+	if count == 0 {
+		return nil
+	}
+
+	hashes := make([]chainhash.Hash, 0, count)
+
+	for _, subtreeHashes := range existing {
+		for _, hash := range subtreeHashes {
+			hashes = append(hashes, *hash)
+		}
+	}
+
+	missing, err := u.utxoStore.MarkBlockSeen(ctx, hashes)
+	if err != nil {
+		return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] failed to mark %d txs already stored", block.Hash().String(), len(hashes), err)
+	}
+
+	var (
+		first chainhash.Hash
+		gone  int
+	)
+
+	for i, isMissing := range missing {
+		if !isMissing {
+			continue
+		}
+
+		if gone == 0 {
+			first = hashes[i]
+		}
+
+		gone++
+	}
+
+	if gone > 0 {
+		return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] %d of %d txs found already stored are missing at the mark, the first %s", block.Hash().String(), gone, len(hashes), first.String())
+	}
 
 	return nil
 }

@@ -831,7 +831,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 // requests none — optimized for common use cases without scripts. Services that
 // need the full transaction (persister, API) explicitly request fields.Tx. Kept
 // package-level so the common path does not re-allocate it per item.
-var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase}
+var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Locked}
 
 // BatchDecorate efficiently fetches metadata for multiple transactions.
 // It optimizes database access by:
@@ -1215,6 +1215,11 @@ NEXT_BATCH_RECORD:
 			case fields.MarkOwed:
 				if markOwed, ok := bins[key.String()].(bool); ok {
 					items[idx].Data.MarkOwed = markOwed
+				}
+
+			case fields.BlockSeen:
+				if blockSeen, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.BlockSeen = blockSeen
 				}
 
 			case fields.ConflictingChildren:

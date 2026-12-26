@@ -276,6 +276,9 @@ type SequentialStore interface {
 	// Store.TakeRollbackHold.
 	TakeRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
 	ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
+	// FinishShedRollback takes their place for the rollback of a shed transaction; see
+	// Store.FinishShedRollback.
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 	// TakeSpendLease, ReleaseSpendLease and SpendLeasesLive fence a spend of a creating record's
 	// inputs against the rollback of the record; see Store.TakeSpendLease.
 	TakeSpendLease(ctx context.Context, hash *chainhash.Hash, attempt []byte) ([]byte, bool, error)
@@ -963,7 +966,9 @@ const (
 // A create-only call made no spend: it creates again over a hold it may clear and otherwise
 // returns existsErr. In block context it first finishes a rollback that its owner left open
 // (FinishRollBackCreating), which leaves a hold it then clears, so a block does not wait for the
-// pruner sweep with the create-first order on or off.
+// pruner sweep with the create-first order on or off. A call that spends does the same, waiting
+// while another holder is at work, and then spends again before it creates: the finish reversed its
+// spends too.
 func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, blockHeight uint32, ignoreFlags IgnoreFlags, blockContext, createOnly bool, spends []*Spend, existsErr error) (bool, []*Spend, error) {
 
 	// The read runs under a context of its own: a caller whose context ended during the round
@@ -1031,11 +1036,21 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and is not a stored transaction; retry after it completes", hash.String())
 	}
 
+	if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 && (!r.txidSupplied || hashesTo(tx, hash)) {
+		if r.finishAbandoned(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, hash, existing, clearHold) {
+			r.carried = spends
+
+			return true, nil, nil
+		}
+
+		expired = !time.Now().Before(r.deadline)
+	}
+
 	if expired {
 		return false, spends, errors.NewStorageError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold within twice the rollback bound; they are left in place", hash.String())
 	}
 
-	outcome, err := r.settle(ctx, logger, s, hash, spends, clearHold)
+	outcome, err := r.settle(ctx, logger, s, tx, hash, spends, clearHold)
 
 	switch outcome {
 	case rollbackGone, rollbackHoldCleared:
@@ -1048,6 +1063,50 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 		return false, nil, errors.NewStorageError("SpendAndCreate: tx %s is held by a rolled back create-first attempt; retry after the hold expires", hash.String())
 	default:
 		return false, spends, errors.NewProcessingError("SpendAndCreate: tx %s is being rolled back by a create-first attempt and the spends of this call could not be reversed under its hold; they are left in place", hash.String(), err)
+	}
+}
+
+// finishAbandoned finishes the open rollback at hash and clears the hold it leaves, for a create in
+// block context, and reports whether it did both. While another holder is at work it looks again,
+// with the waits of settle, until the deadline. It gives up when the record is no longer an open
+// rollback or the finish fails.
+func (r *rollbackInTheWay) finishAbandoned(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, existing *meta.Data, clearHold func() bool) bool {
+	wait := time.Duration(0)
+
+	for {
+		// The call spent, so the rollback of a shed transaction is opened again if it was reversed.
+		finished, err := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, existing.Reversed && !IsShedAttempt(existing.Attempt))
+		if err != nil {
+			logger.Warnf("SpendAndCreate: finishing the open rollback of %s failed: %v", hash.String(), err)
+
+			return false
+		}
+
+		if finished {
+			return clearHold()
+		}
+
+		if !time.Now().Before(r.deadline) {
+			return false
+		}
+
+		wait = min(max(wait*2, leasePollMin), holdPollMax)
+
+		timer := time.NewTimer(wait)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return false
+		case <-timer.C:
+		}
+
+		existing = &meta.Data{}
+
+		if getErr := s.GetMeta(ctx, hash, existing); getErr != nil || !existing.RollingBack || existing.Hold || len(existing.Attempt) == 0 {
+			return false
+		}
 	}
 }
 
@@ -1131,7 +1190,7 @@ func (r *rollbackInTheWay) reverseCarried(ctx context.Context, logger ulogger.Lo
 	wait := claimRetryBackoffBase
 
 	for {
-		outcome, err := r.settle(WithReversalCallHeight(rbCtx, blockHeight), logger, s, hash, r.carried, nil)
+		outcome, err := r.settle(WithReversalCallHeight(rbCtx, blockHeight), logger, s, tx, hash, r.carried, nil)
 
 		// step is the step that failed with nothing written, and so is tried again.
 		step := "the look at the txid"
@@ -1223,10 +1282,15 @@ func claimAndRollBack(ctx context.Context, logger ulogger.Logger, s SequentialSt
 //     it. The reversal tolerates an input that is not spent by this txid, because the owner of the
 //     rollback may have reversed it already.
 //
+// The rollback of a shed transaction is claimed and acted on under its claim. An open or reversed one
+// is first finished to a hold with every input of tx (FinishRollBackCreating), which frees the spends
+// of this call with them; where tx does not hash to a supplied txid the call leaves it and waits. A
+// hold has the spends of this call freed by FinishShedRollback. A failure keeps the claim.
+//
 // While the hold is taken by the owner of the rollback, its cleanup or another holder, the call
 // looks again, at a slower pace than a lease poll, until the deadline. Each of those ends within
 // the rollback bound, and then the record is a hold that is free, or it is gone.
-func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s SequentialStore, hash *chainhash.Hash, spends []*Spend, clear func() bool) (besideRollback, error) {
+func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, hash *chainhash.Hash, spends []*Spend, clear func() bool) (besideRollback, error) {
 	wait := time.Duration(0)
 
 	for {
@@ -1247,21 +1311,46 @@ func (r *rollbackInTheWay) settle(ctx context.Context, logger ulogger.Logger, s 
 			return rollbackHoldCleared, nil
 		}
 
-		took, takeErr := s.TakeRollbackHold(ctx, hash, existing.Attempt)
-		if takeErr != nil {
-			return rollbackUndecided, takeErr
-		}
+		if IsShedAttempt(existing.Attempt) {
+			switch {
+			case existing.Hold:
+				step, finishErr := finishShedRollbackDetached(ctx, logger, s, hash, existing.Attempt, spends)
+				if finishErr != nil {
+					return rollbackUndecided, finishErr
+				}
 
-		if took {
-			unspendErr := unspendDetached(WithReversedRecord(ctx, hash), logger, tolerantReverser{s}, spends)
+				// Every step that was taken freed the spends given.
+				if step != ShedRollbackBusy {
+					return rollbackReversed, nil
+				}
+			case !r.txidSupplied || hashesTo(tx, hash):
+				finished, finishErr := FinishRollBackCreating(ctx, logger, s, tx, existing.Attempt, false)
+				if finishErr != nil {
+					return rollbackUndecided, finishErr
+				}
 
-			releaseRollbackHold(ctx, logger, s, hash, existing.Attempt)
-
-			if unspendErr != nil {
-				return rollbackUndecided, unspendErr
+				if finished {
+					// Every input of tx is free, the ones this call spent among them.
+					return rollbackReversed, nil
+				}
+			}
+		} else {
+			took, takeErr := s.TakeRollbackHold(ctx, hash, existing.Attempt)
+			if takeErr != nil {
+				return rollbackUndecided, takeErr
 			}
 
-			return rollbackReversed, nil
+			if took {
+				unspendErr := unspendDetached(WithReversedRecord(ctx, hash), logger, tolerantReverser{s}, spends)
+
+				releaseRollbackHold(ctx, logger, s, hash, existing.Attempt)
+
+				if unspendErr != nil {
+					return rollbackUndecided, unspendErr
+				}
+
+				return rollbackReversed, nil
+			}
 		}
 
 		if !time.Now().Before(r.deadline) {
@@ -1492,6 +1581,7 @@ type CreatingRollbackFinisher interface {
 	ReleaseRollbackHold(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
 	EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error
 	SpendLeasesLive(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error)
+	FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error)
 }
 
 // FinishRollBackCreating completes a rollback that its owner left marked: the owner crashed, or
@@ -1506,9 +1596,31 @@ type CreatingRollbackFinisher interface {
 // nothing, when the take fails (the record is gone, owned by another attempt, busy or already
 // reversed) or a lease is still live: a spend of the attempt may still land, and the caller tries
 // again later. The pruner sweep calls it, and so does a create-first SpendAndCreate that finds the
-// record in its way.
+// record in its way, a spend-first one in block context, and, for the rollback of a shed transaction,
+// settle.
+//
+// The rollback of a shed transaction is finished by the store's FinishShedRollback, which claims it
+// by itself. No spend lease can be live on it: the claim of the record required none, and none can
+// start on a record that is rolling back. With reversed set it is given no spends. A caller that spent
+// an input, which must be freed, passes false for a shed attempt: the rollback is then opened again.
 func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, tx *bt.Tx, attempt []byte, reversed bool) (bool, error) {
 	hash := tx.TxIDChainHash()
+
+	if IsShedAttempt(attempt) {
+		var inputs []*Spend
+
+		if !reversed {
+			var err error
+
+			if inputs, err = inputSpends(tx); err != nil {
+				return false, err
+			}
+		}
+
+		step, err := finishShedRollbackDetached(ctx, logger, s, hash, attempt, inputs)
+
+		return step == ShedRollbackReversed || step == ShedRollbackCleaned, err
+	}
 
 	if !reversed {
 		took, err := s.TakeRollbackHold(ctx, hash, attempt)
@@ -1547,6 +1659,24 @@ func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s Creati
 	}
 
 	return true, nil
+}
+
+// finishShedRollbackDetached runs FinishShedRollback under rollbackContext. A context error from it is
+// therefore not the caller's: the rollback ran out of its own time or its claim ended. The retry
+// predicate refuses an error that holds one, matched by its text too, so it is replaced with a storage
+// error and its text goes to the log.
+func finishShedRollbackDetached(ctx context.Context, logger ulogger.Logger, s CreatingRollbackFinisher, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error) {
+	rbCtx, cancel := rollbackContext(ctx, s)
+	defer cancel()
+
+	step, err := s.FinishShedRollback(rbCtx, hash, attempt, spends)
+	if errors.IsContextError(err) {
+		logger.Errorf("the rollback of the shed transaction %s did not finish within its bound: %v", hash.String(), err)
+
+		return step, errors.NewStorageError("the rollback of the shed transaction %s did not finish in time, it is left for a later pass", hash.String())
+	}
+
+	return step, err
 }
 
 // leasePollMin and leasePollMax bound the wait between two tries of a write that a live spend

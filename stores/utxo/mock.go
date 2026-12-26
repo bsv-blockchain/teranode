@@ -206,6 +206,22 @@ func (m *MockUtxostore) ClearCreateFirstHold(ctx context.Context, hash *chainhas
 	return args.Bool(0), args.Error(1)
 }
 
+// MarkBlockSeen mocks marking the transactions a block relies on.
+func (m *MockUtxostore) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	args := m.Called(ctx, hashes)
+	missing, _ := args.Get(0).([]bool)
+
+	return missing, args.Error(1)
+}
+
+// FinishShedRollback mocks continuing the rollback of a shed transaction.
+func (m *MockUtxostore) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*Spend) (ShedRollbackStep, error) {
+	args := m.Called(ctx, hash, attempt, spends)
+	step, _ := args.Get(0).(ShedRollbackStep)
+
+	return step, args.Error(1)
+}
+
 // BeginCreateFirstRollback mocks marking a tentative record as rolling back.
 func (m *MockUtxostore) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
 	args := m.Called(ctx, hash, attempt)

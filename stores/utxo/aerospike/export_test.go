@@ -158,6 +158,12 @@ func (s *Store) RollbackIdempotentMatchesForTest(tx *bt.Tx, idempotent []*utxo.S
 	s.rollbackPartialSpends(tx, &spendCompletionResult{idempotentSpends: idempotent, rollbackNeeded: true, sawUnwinnable: true}, "test")
 }
 
+// RollbackPartialSpendsForTest runs the rollback of a failed spend by tx that wrote the given
+// spends, as a spend-first call whose batch failed on another input runs it.
+func (s *Store) RollbackPartialSpendsForTest(tx *bt.Tx, written []*utxo.Spend) {
+	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, sawUnwinnable: true}, "test")
+}
+
 // SetRollbackBeforeProbeForTest installs the hook rollbackPartialSpends runs right before its
 // spender-existence probe, and clears it when given nil.
 func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
@@ -346,3 +352,10 @@ func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Re
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
+
+// SetBeforeUnspendHook sets beforeUnspendHook and returns the function that clears it.
+func SetBeforeUnspendHook(hook func()) (restore func()) {
+	beforeUnspendHook = hook
+
+	return func() { beforeUnspendHook = nil }
+}

@@ -1868,6 +1868,73 @@ func (v minedValidator) ValidateWithOptions(context.Context, *bt.Tx, uint32, *va
 	return &meta.Data{BlockIDs: v.blockIDs, LanePosition: v.lanePosition}, nil
 }
 
+// markingStore reports the record missing for the first gone marks.
+type markingStore struct {
+	utxo.Store
+	gone    int
+	markErr error
+	marks   int
+}
+
+func (s *markingStore) MarkBlockSeen(_ context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	s.marks++
+
+	missing := make([]bool, len(hashes))
+
+	if s.gone > 0 {
+		s.gone--
+		missing[0] = true
+	}
+
+	return missing, s.markErr
+}
+
+// A transaction the validator accepted with a locked record is marked block seen before it is
+// accepted, and validated again when a shed unwind deleted the record first.
+func TestBlessMissing_MarksALockedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		locked      bool
+		store       markingStore
+		validations int
+		marks       int
+		want        error
+	}{
+		{name: "locked record", locked: true, validations: 1, marks: 1},
+		{name: "unlocked record", validations: 1},
+		{name: "deleted before the mark", locked: true, store: markingStore{gone: 1}, validations: 2, marks: 2},
+		{name: "deleted before every mark", locked: true, store: markingStore{gone: maxBlockSeenValidations}, validations: 3, marks: 3, want: errors.ErrStorageError},
+		{name: "mark fails", locked: true, store: markingStore{markErr: errors.NewStorageError("down")}, validations: 1, marks: 1, want: errors.ErrStorageError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, txs, _ := newUnlockFailureServer(t, false, alwaysFail)
+
+			store := tc.store
+			store.Store = server.utxoStore
+			server.utxoStore = &store
+			server.settings.BlockValidation.ProcessTxMetaUsingStoreRetries = 0
+
+			validations := 0
+			server.validatorClient = &validator.MockValidator{ValidateFunc: func(context.Context, *bt.Tx) (*meta.Data, error) {
+				validations++
+
+				return &meta.Data{Locked: tc.locked}, nil
+			}}
+
+			_, _, err := server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, nil, nil, validator.ProcessOptions())
+			if tc.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.want)
+				require.True(t, errors.IsRetryableError(err), "%v", err)
+			}
+
+			require.Equal(t, tc.validations, validations)
+			require.Equal(t, tc.marks, store.marks)
+		})
+	}
+}
+
 // TestBlessMissing_AlreadyMinedNamesNoStoreID: a transaction already mined on this
 // chain is a TX_INVALID verdict, a class on the shared allowlist, so any boundary
 // that sees it shows its message (reconsiderblock's revalidation reaches RPC with
