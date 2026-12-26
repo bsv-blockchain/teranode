@@ -49,7 +49,8 @@ const (
 	// no longer locked and unmined. Nothing was written.
 	UnwindRefused
 	// UnwindKeptLarge: the record has pagination records, so a store that cannot claim them with it
-	// left it in place. Nothing was written.
+	// left it in place, or the transaction has more inputs than one claim can free. Nothing was
+	// written.
 	UnwindKeptLarge
 )
 

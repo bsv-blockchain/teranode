@@ -902,7 +902,8 @@ type Store interface {
 	// without the other. The Aerospike store claims the record, rolling back, with one conditional
 	// write, reverses the spends and leaves a hold. Both refuse a record that is relied on
 	// (UnwindRefused): marked by MarkBlockSeen, with a spent output, conflicting, mined or no longer
-	// locked; Aerospike also keeps one with pagination records (UnwindKeptLarge). The others run
+	// locked; Aerospike also keeps one with pagination records, or with more inputs than one claim
+	// can free (UnwindKeptLarge). The others run
 	// DeleteCompleteThenUnspend, which reads that the record is gone before it reverses, but cannot
 	// exclude a create that lands between that read and the reversal. A failure is an *UnwindError
 	// naming where the call stopped.

@@ -4052,7 +4052,8 @@ func (v *Validator) handoffFloor() time.Duration {
 // The utxoset and Aerospike stores refuse to delete a record this call created when a block
 // check marked it (utxo.Store.MarkBlockSeen), a child spent one of its outputs, or it is no
 // longer locked and unmined (utxo.UnwindRefused); Aerospike also keeps one with pagination
-// records (utxo.UnwindKeptLarge). The transaction then stays stored with its inputs spent.
+// records, or with more inputs than one claim can free (utxo.UnwindKeptLarge). The transaction
+// then stays stored with its inputs spent.
 //
 // # Verify-after-delete
 //

@@ -15,6 +15,12 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 )
 
+// maxShedInputsPerSecond is how many inputs a shed rollback takes on for each second of its claim.
+// One claim has to cover freeing every input, one call each, and no progress is saved, so a
+// transaction with more inputs than that is not claimed. It is an allowance of 10 ms for an input,
+// not a measurement.
+const maxShedInputsPerSecond = 100
+
 // The take-back of a transaction block assembly refused keeps its record, claimed and rolling back,
 // until the inputs are free, so no create of the transaction can land in between.
 //
@@ -92,11 +98,16 @@ func (s *Store) markBlockSeenBatch(ctx context.Context, policy *aerospike.BatchW
 }
 
 // unwindShed is DeleteCompleteAndUnspend for a transaction this submission created: it claims the
-// record and then frees spends, removes the files of the record and leaves a hold.
+// record and then frees spends, removes the files of the record and leaves a hold. With more spends
+// than one claim can free (maxShedInputsPerSecond) it claims nothing.
 func (s *Store) unwindShed(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend) error {
 	key, attempt, err := s.newShedClaim(ctx, hash)
 	if err != nil {
 		return &utxo.UnwindError{Outcome: utxo.UnwindDeleteFailed, DeleteErr: err, Err: err}
+	}
+
+	if int64(len(spends)) > s.holdSeconds()*maxShedInputsPerSecond {
+		return s.shedClaimRefused(key, hash, true, len(spends))
 	}
 
 	holdUntil := time.Now().Unix() + s.holdSeconds()
@@ -107,7 +118,7 @@ func (s *Store) unwindShed(ctx context.Context, hash *chainhash.Hash, spends []*
 			return &utxo.UnwindError{Outcome: utxo.UnwindDeleteUnverified,
 				Err: errors.NewProcessingError("[DeleteCompleteAndUnspend][%s] no record to claim, its inputs are left as they are", hash.String(), claimErr)}
 		case isFilteredOut(claimErr):
-			return s.shedClaimRefused(key, hash)
+			return s.shedClaimRefused(key, hash, false, len(spends))
 		}
 
 		// The answer is lost. The record carrying the token of this call is the proof that the write
@@ -200,12 +211,13 @@ func (s *Store) claimShedRecord(ctx context.Context, key *aerospike.Key, attempt
 	})
 }
 
-// shedClaimRefused names why the claim was filtered out. A record with pagination records, which no
-// one write can check, is kept large when it is locked, in no block, not marked by a block check, not
-// creating, rolling back or conflicting, and no output of its master record has been spent. Anything
-// else is refused. It reads even when the caller's time is up: the two answers
-// are treated differently by the validator, and a read changes nothing.
-func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error {
+// shedClaimRefused names why the claim was filtered out, or was not tried because the transaction
+// has more inputs than one claim can free (tooWide). A record with pagination records, which no one
+// write can check, or of a transaction that is tooWide, is kept large when it is locked, in no block,
+// not marked by a block check, not creating, rolling back or conflicting, and no output of its master
+// record has been spent. Anything else is refused. It reads even when the caller's time is up: the two
+// answers are treated differently by the validator, and a read changes nothing.
+func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash, tooWide bool, inputs int) error {
 	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key,
 		fields.TotalExtraRecs.String(), fields.BlockSeen.String(), fields.SpentUtxos.String(), fields.Locked.String(),
 		fields.BlockIDs.String(), fields.Conflicting.String(), fields.Creating.String(), fields.RollingBack.String())
@@ -218,9 +230,13 @@ func (s *Store) shedClaimRefused(key *aerospike.Key, hash *chainhash.Hash) error
 		blockIDs, _ := rec.Bins[fields.BlockIDs.String()].([]interface{})
 		changing := rec.Bins[fields.Creating.String()] != nil || rec.Bins[fields.RollingBack.String()] != nil
 
-		if extraRecs > 0 && locked && len(blockIDs) == 0 && !seen && !conflicting && !changing && spent == 0 {
-			return &utxo.UnwindError{Outcome: utxo.UnwindKeptLarge,
-				Err: errors.NewProcessingError("[DeleteCompleteAndUnspend][%s] kept: the record has %d pagination records", hash.String(), extraRecs)}
+		if (extraRecs > 0 || tooWide) && locked && len(blockIDs) == 0 && !seen && !conflicting && !changing && spent == 0 {
+			kept := errors.NewProcessingError("[DeleteCompleteAndUnspend][%s] kept: the record has %d pagination records", hash.String(), extraRecs)
+			if tooWide {
+				kept = errors.NewProcessingError("[DeleteCompleteAndUnspend][%s] kept: its %d inputs are more than one claim can free", hash.String(), inputs)
+			}
+
+			return &utxo.UnwindError{Outcome: utxo.UnwindKeptLarge, Err: kept}
 		}
 	}
 

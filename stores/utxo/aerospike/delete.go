@@ -213,7 +213,8 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 // covers the record and its parents, so for a record this submission created it claims the record,
 // rolling back, with one conditional write, then reverses the spends, removes the files and leaves a
 // hold (unwindShed). The claim refuses a record a block check marked, one with a spent output, one
-// that is no longer locked and unmined, and one with pagination records. With created false it runs
+// that is no longer locked and unmined, one with pagination records, and one with more inputs than
+// one claim can free. With created false it runs
 // utxo.DeleteCompleteThenUnspend, which deletes nothing.
 func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
 	if !created {

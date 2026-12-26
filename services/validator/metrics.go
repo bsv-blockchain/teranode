@@ -270,7 +270,7 @@ var (
 	// prometheusValidatorShedUnwindRefused counts shed unwinds the store refused, so the
 	// transaction stays stored with its inputs spent. reason is block_or_child when a block
 	// check or a child spend relies on the record, or it is no longer locked and unmined, and
-	// large when it has pagination records.
+	// large when it has pagination records or more inputs than one claim can free.
 	prometheusValidatorShedUnwindRefused *prometheus.CounterVec
 
 	// prometheusValidatorHandoffDeadlineTotal counts block-assembly handoffs that hit
