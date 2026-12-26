@@ -5129,6 +5129,7 @@ func sqlModelBackend(t *testing.T, engine string) tests.ModelBackend {
 	t.Cleanup(ResetPrunerServiceForTests)
 
 	b := tests.ModelBackend{
+		Package:    "./stores/utxo/sql",
 		Settings:   base,
 		SpendModel: tests.PerInputSpends,
 		Differences: tests.KnownDifferences{

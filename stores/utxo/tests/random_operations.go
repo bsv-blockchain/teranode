@@ -47,6 +47,8 @@ type ModelBackend struct {
 	// Open opens the store on the backend's data. A second Open with no Reset between reopens
 	// the same data.
 	Open func(ctx context.Context, s *settings.Settings) (utxostore.Store, error)
+	// Package is the go test path of the package running the tests, for the rerun command.
+	Package string
 	// Reset empties the data for the next run. It is called with no store open.
 	Reset func() error
 	// Pruner returns the pruner of a store just opened.
@@ -1278,12 +1280,16 @@ func (m *modelMachine) pruneNow() {
 	}
 }
 
-// drain prunes far past every retention and preservation.
 func (m *modelMachine) drain() {
 	if rapid.IntRange(0, 2).Draw(m.t, "drain") < 2 {
 		m.t.Skip("drain less often than the rest")
 	}
 
+	m.drainNow()
+}
+
+// drainNow prunes far past every retention and preservation.
+func (m *modelMachine) drainNow() {
 	m.op("drain", "advance 100 and prune, 3 times")
 
 	for range 3 {
@@ -1747,7 +1753,7 @@ func runModel(t *testing.T, b ModelBackend, percent int, seeds []uint64, actions
 	start := time.Now()
 
 	// Deferred, because rapid ends the test's goroutine on a failure.
-	defer func() { reportModel(t, stats, time.Since(start), budget > 0) }()
+	defer func() { reportModel(t, b.Package, stats, time.Since(start), budget > 0) }()
 
 	chunk := func(seed uint64) {
 		stats.seeds++
@@ -1865,10 +1871,11 @@ func runOnce(rt *rapid.T, b ModelBackend, stats *modelStats, seed uint64, action
 	}
 
 	rt.Repeat(repeat)
+	m.drainNow()
 	m.close()
 }
 
-func reportModel(t *testing.T, stats *modelStats, elapsed time.Duration, timed bool) {
+func reportModel(t *testing.T, pkg string, stats *modelStats, elapsed time.Duration, timed bool) {
 	kinds := make([]string, 0, len(stats.kinds))
 	for k, n := range stats.kinds {
 		kinds = append(kinds, fmt.Sprintf("%s=%d", k, n))
@@ -1882,13 +1889,13 @@ func reportModel(t *testing.T, stats *modelStats, elapsed time.Duration, timed b
 	}
 
 	pattern := "^" + strings.ReplaceAll(t.Name(), "/", "$/^") + "$"
-	env := ""
+	env := "SETTINGS_CONTEXT=test "
 
 	if timed {
-		env = ModelBudgetEnv + "=" + os.Getenv(ModelBudgetEnv) + " "
+		env += ModelBudgetEnv + "=" + os.Getenv(ModelBudgetEnv) + " "
 	}
 
-	t.Logf("failed with seed %d; rerun: %sgo test -run '%s' -rapid.seed=%d <package>", stats.first.seed, env, pattern, stats.first.seed)
+	t.Logf("failed with seed %d; rerun: %sgo test -tags testtxmetacache -run '%s' %s -rapid.seed=%d", stats.first.seed, env, pattern, pkg, stats.first.seed)
 	t.Log("a seed may not reproduce the failure, because the store batches by time")
 	t.Logf("first failing run, %d operations:\n%s", len(stats.first.run.ops), strings.Join(stats.first.run.ops, "\n"))
 	t.Logf("shortest failing run (seed %d), %d operations:\n%s", stats.shortest.seed, len(stats.shortest.run.ops), strings.Join(stats.shortest.run.ops, "\n"))
