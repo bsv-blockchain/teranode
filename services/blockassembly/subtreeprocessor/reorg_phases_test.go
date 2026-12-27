@@ -197,7 +197,10 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 
 	require.NoError(t, sc.run(t))
 
-	want := []string{"wait_pending_blocks", "upfront_reads", "head_drain", "move_back", "move_back_finish"}
+	// the wait for pending blocks runs beside the reads and ends before the first change
+	want := make([]string, 0, 5+len(sc.forward)*len(forwardStepPhases)+6)
+	want = append(want, "upfront_reads", "head_drain", "wait_pending_blocks", "move_back", "move_back_finish")
+
 	for range sc.forward {
 		want = append(want, forwardStepPhases...)
 	}
@@ -205,6 +208,34 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 	want = append(want, "mark_sets", "store_wait", "marks", "announce", "processed_at", "finalize")
 
 	require.Equal(t, want, logger.phases("reorgBlocks"))
+
+	// On the fast path the wait ends after the plan and before the apply, and is recorded once: the
+	// slow path's join after the fast path returns at once.
+	fast := newReorgScenario(t, cfg)
+	fast.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
+	fastLogger := &phaseLogger{}
+	fast.stp.logger = fastLogger
+
+	require.NoError(t, fastReorgPath(t, fast))
+
+	phases := fastLogger.phases("reorgBlocks")
+	require.Equal(t, 1, countOf(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Less(t, slices.Index(phases, "fast_gates"), slices.Index(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Less(t, slices.Index(phases, "wait_pending_blocks"), slices.Index(phases, "fast_remove_coinbase"), "phases: %v", phases)
+
+	// A declined fast path ends its own phase, so the slow path's wait counts only the time blocked on it.
+	declineCfg := cfg
+	declineCfg.coinbaseChildren = 3
+	declined := newReorgScenario(t, declineCfg)
+	declined.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
+	declinedLogger := &phaseLogger{}
+	declined.stp.logger = declinedLogger
+
+	require.NoError(t, fastReorgPath(t, declined))
+
+	phases = declinedLogger.phases("reorgBlocks")
+	require.Equal(t, 1, countOf(phases, "wait_pending_blocks"), "phases: %v", phases)
+	require.Equal(t, slices.Index(phases, "fast_declined")+1, slices.Index(phases, "wait_pending_blocks"), "phases: %v", phases)
 }
 
 // With a disk tx map the reorg releases the retired maps and their log directories before it
@@ -684,7 +715,7 @@ func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
 			inject: func(sc *reorgScenario) {
 				sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[1].Subtrees[0]}
 			},
-			completed: []string{"wait_pending_blocks"},
+			completed: nil, // the wait for pending blocks runs beside the reads, and ends only before a change
 			absent:    "upfront_reads",
 		},
 		{
@@ -713,8 +744,12 @@ func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
 			require.NotContains(t, phases, tt.absent)
 
 			completed := phases[:len(phases)-1]
-			require.Subset(t, completed, tt.completed)
-			require.Equal(t, tt.completed[len(tt.completed)-1], completed[len(completed)-1], "the failing phase follows the last completed one")
+			if len(tt.completed) == 0 {
+				require.Empty(t, completed, "the failure is the first phase")
+			} else {
+				require.Subset(t, completed, tt.completed)
+				require.Equal(t, tt.completed[len(tt.completed)-1], completed[len(completed)-1], "the failing phase follows the last completed one")
+			}
 
 			summary := logger.summary("reorgBlocks")
 			require.NotEmpty(t, summary)

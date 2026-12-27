@@ -432,25 +432,81 @@ func TestProgressHookSkipsReorgBeatsOnceCancelled(t *testing.T) {
 // counting a wait on block validation as progress: only an answer counts. The
 // wait retries forever, so a call that keeps failing must leave the heartbeat
 // to go stale, or liveness reports 200 on a node that can make no progress.
+// A fork reorg's wait, which runs beside its plan and polls every second, too.
 func TestWaitForPendingBlocksDoesNotBeatWhenTheCallFails(t *testing.T) {
 	t.Parallel()
 
+	for _, tc := range []struct {
+		name  string
+		wait  func(ctx context.Context, stp *SubtreeProcessor) error
+		calls int // in 2.5 s
+	}{
+		{"WaitForPendingBlocks", func(ctx context.Context, stp *SubtreeProcessor) error { return stp.WaitForPendingBlocks(ctx) }, 2},
+		{"a fork reorg's wait", func(ctx context.Context, stp *SubtreeProcessor) error {
+			join, stop := stp.waitForPendingBlocksBeside(ctx)
+			defer stop()
+
+			return join()
+		}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			blockchainClient := &blockchain.Mock{}
+			blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return(nil, errors.NewServiceError("block validation unreachable"))
+
+			stp, _ := newProgressTestProcessor(t, blockchainClient)
+
+			counter := &countingHook{}
+			stp.SetProgressHook(counter.hook)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+			defer cancel()
+
+			require.Error(t, tc.wait(ctx, stp))
+
+			blockchainClient.AssertNumberOfCalls(t, "GetBlocksMinedNotSet", tc.calls)
+			require.Zero(t, counter.count(), "a failed check for pending blocks must not beat")
+		})
+	}
+}
+
+// A fork reorg's wait runs in its own goroutine, but beats on the processor's: the caller blocked in
+// join beats for each answered poll, so a reorg waiting minutes on setMined keeps liveness fresh.
+func TestForkReorgWaitBeatsWhileTheReorgIsBlockedOnIt(t *testing.T) {
+	t.Parallel()
+
 	blockchainClient := &blockchain.Mock{}
-	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return(nil, errors.NewServiceError("block validation unreachable"))
+	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{{Header: blockHeader}}, nil).Twice()
+	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{}, nil)
 
 	stp, _ := newProgressTestProcessor(t, blockchainClient)
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)
 
-	// Attempts land at 0s and 1s; the deadline ends the infinite retry after both.
-	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
-	defer cancel()
+	join, stop := stp.waitForPendingBlocksBeside(t.Context())
+	defer stop()
 
-	require.Error(t, stp.WaitForPendingBlocks(ctx))
+	require.NoError(t, join())
+	require.Positive(t, counter.count(), "the answered polls beat through join")
+	blockchainClient.AssertNumberOfCalls(t, "GetBlocksMinedNotSet", 3)
+}
 
-	blockchainClient.AssertNumberOfCalls(t, "GetBlocksMinedNotSet", 2)
-	require.Zero(t, counter.count(), "a failed check for pending blocks must not beat")
+// A panic in a fork reorg's wait, which runs outside the reorg's recover, fails the reorg rather than
+// the process, as it did when the wait ran inside it.
+func TestForkReorgWaitPanicFailsTheWait(t *testing.T) {
+	t.Parallel()
+
+	blockchainClient := &blockchain.Mock{}
+	blockchainClient.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{nil}, nil)
+
+	stp, _ := newProgressTestProcessor(t, blockchainClient)
+
+	join, stop := stp.waitForPendingBlocksBeside(t.Context())
+	defer stop()
+
+	require.Error(t, join())
 }
 
 // TestWaitForBlockBeingMinedDoesNotBeatWhenTheCallFails is the same rule for

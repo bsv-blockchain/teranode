@@ -324,7 +324,7 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	}
 }
 
-// A reorg that declines before it reads the prepared sets (here: two blocks to move back) still has
+// A reorg that declines before it reads the prepared sets (here: no block to move back) still has
 // the build of an unfinished set ended before the slow path allocates.
 func TestPrepareForkBlock_UnfinishedSetIsAwaitedAfterAnEarlyDecline(t *testing.T) {
 	f := newForkFixture(t)
@@ -349,7 +349,7 @@ func TestPrepareForkBlock_UnfinishedSetIsAwaitedAfterAnEarlyDecline(t *testing.T
 
 	returned := make(chan *reorgFastResult, 1)
 	go func() {
-		res, err := f.stp.reorgInPlace(context.Background(), []*model.Block{f.block, f.block}, []*model.Block{f.block}, nil)
+		res, err := f.stp.reorgInPlace(context.Background(), []*model.Block{}, []*model.Block{f.block}, nil)
 		if err != nil {
 			t.Errorf("reorgInPlace: %v", err)
 		}

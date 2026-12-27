@@ -1,6 +1,7 @@
 package blockassembly
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -72,6 +73,133 @@ func recordMoves(t *testing.T, items *baTestItems) *[]recordedMove {
 	injectMockStp(t, items, mockStp)
 
 	return moves
+}
+
+type stopAtReorgAttemptClient struct {
+	blockchain.ClientI
+	from  chainhash.Hash
+	count uint32
+}
+
+func (c *stopAtReorgAttemptClient) SetState(ctx context.Context, key string, data []byte) error {
+	if err := c.ClientI.SetState(ctx, key, data); err != nil {
+		return err
+	}
+	if key == ReorgAttemptStateKey {
+		for i := 0; i+chainhash.HashSize+4 <= len(data); i += chainhash.HashSize + 4 {
+			if bytes.Equal(data[i:i+chainhash.HashSize], c.from[:]) && binary.LittleEndian.Uint32(data[i+chainhash.HashSize:i+chainhash.HashSize+4]) == c.count {
+				panic("third start on B")
+			}
+		}
+	}
+	return nil
+}
+
+func TestBestTipReplayKeepsInterruptedReorgAttemptsAcrossSiblingMoves(t *testing.T) {
+	initPrometheusMetrics()
+	items := setupBlockAssemblyTest(t, withCoinbaseMaturity(testCoinbaseMaturity))
+	ctx := t.Context()
+	ba := items.blockAssembler
+	parent := genesisHeader(t, items)
+	position := startReplayAt(t, items, parent, 0)
+	require.NoError(t, items.blockchainClient.SetState(ctx, BestTipPositionStateKey, position.Bytes()))
+	require.NoError(t, ba.SetState(ctx))
+	for _, nonce := range []uint32{300, 200, 100} {
+		addChain(t, items, buildChain(parent, 1, nonce))
+	}
+	headers, _, more, err := items.blockchainClient.BlocksBetterThan(ctx, position, nil, 0, 50)
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Len(t, headers, 3)
+	a, b, c := headers[0], headers[1], headers[2]
+
+	var bStarts []uint32
+	var targets []chainhash.Hash
+	processor := &subtreeprocessor.MockSubtreeProcessor{}
+	processor.On("MoveForwardBlock", mock.Anything).Return(nil)
+	processor.On("Reorg", mock.Anything, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+		back := args.Get(0).([]*model.Block)
+		forward := args.Get(1).([]*model.Block)
+		if !back[0].Hash().IsEqual(b.Hash()) {
+			return
+		}
+		targets = append(targets, *forward[0].Hash())
+		record, getErr := items.blockchainClient.GetState(ctx, ReorgAttemptStateKey)
+		require.NoError(t, getErr)
+		for i := 0; i+chainhash.HashSize+4 <= len(record); i += chainhash.HashSize + 4 {
+			if bytes.Equal(record[i:i+chainhash.HashSize], b.Hash()[:]) {
+				bStarts = append(bStarts, binary.LittleEndian.Uint32(record[i+chainhash.HashSize:i+chainhash.HashSize+4]))
+			}
+		}
+		if forward[0].Hash().IsEqual(c.Hash()) && len(bStarts) == 1 {
+			panic("interrupt B to C")
+		}
+	})
+	injectMockStp(t, items, processor)
+
+	for attempt := range 2 {
+		if attempt == 1 {
+			ba.blockchainClient = &stopAtReorgAttemptClient{ClientI: ba.blockchainClient, from: *b.Hash(), count: 3}
+		}
+		tip, height, getErr := ba.GetState(ctx)
+		require.NoError(t, getErr)
+		ba.setBestBlockHeader(tip, height)
+		ba.loadBestTipPosition(ctx)
+		if attempt == 0 {
+			require.PanicsWithValue(t, "interrupt B to C", func() { _, _ = ba.replayBestTipChanges(ctx) })
+		} else {
+			require.PanicsWithValue(t, "third start on B", func() { _, _ = ba.replayBestTipChanges(ctx) })
+		}
+		saved, _, getErr := ba.GetState(ctx)
+		require.NoError(t, getErr)
+		require.Equal(t, b.Hash(), saved.Hash())
+		storedPosition, getErr := items.blockchainClient.GetState(ctx, BestTipPositionStateKey)
+		require.NoError(t, getErr)
+		require.Equal(t, position.Bytes(), storedPosition)
+	}
+	require.Equal(t, []chainhash.Hash{*c.Hash(), *a.Hash()}, targets)
+	require.Equal(t, []uint32{1, 2}, bStarts)
+	record, err := items.blockchainClient.GetState(ctx, ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.True(t, bytes.Contains(record, reorgAttemptState(b.Hash(), 3)))
+}
+
+func TestBestTipReplayRetiresAttemptsAfterNoOpBeforeSave(t *testing.T) {
+	items := setupBlockAssemblyTest(t)
+	ctx := t.Context()
+	ba := items.blockAssembler
+	parent := genesisHeader(t, items)
+	startReplayAt(t, items, parent, 0)
+	require.NoError(t, items.blockchainClient.SetState(ctx, ReorgAttemptStateKey, reorgAttemptState(parent.Hash(), 1)))
+	ba.bestTipReplayFinished.Store(true) // a preceding pass completed while the cursor save was throttled
+
+	_, err := ba.replayBestTipChanges(ctx)
+	require.NoError(t, err)
+	ba.saveBestTipPosition(ctx)
+	record, err := items.blockchainClient.GetState(ctx, ReorgAttemptStateKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, record)
+}
+
+func TestBestTipReplayDoesNotAdvanceAfterTipSaveFailure(t *testing.T) {
+	items := setupBlockAssemblyTest(t)
+	ctx := t.Context()
+	ba := items.blockAssembler
+	parent := genesisHeader(t, items)
+	position := startReplayAt(t, items, parent, 0)
+	require.NoError(t, items.blockchainClient.SetState(ctx, BestTipPositionStateKey, position.Bytes()))
+	addChain(t, items, buildChain(parent, 1, 200))
+	processor := &subtreeprocessor.MockSubtreeProcessor{}
+	processor.On("MoveForwardBlock", mock.Anything).Return(nil)
+	injectMockStp(t, items, processor)
+	ba.blockchainClient = &stateFailingClient{ClientI: ba.blockchainClient, failTipSave: true}
+
+	_, err := ba.replayBestTipChanges(ctx)
+	require.ErrorContains(t, err, "writing state")
+	require.Equal(t, position.Hash, ba.bestTipPos.Load().Hash)
+	stored, err := items.blockchainClient.GetState(ctx, BestTipPositionStateKey)
+	require.NoError(t, err)
+	require.Equal(t, position.Bytes(), stored)
 }
 
 func headerHashes(headers ...*model.BlockHeader) []string {

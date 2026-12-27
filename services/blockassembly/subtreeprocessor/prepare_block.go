@@ -83,13 +83,17 @@ func (stp *SubtreeProcessor) PrepareBlock(block *model.Block) {
 	install := true
 
 	stp.preparedMu.Lock()
+	if stp.tipMovedPast(block) || stp.preparedBlocked(block) {
+		stp.preparedMu.Unlock()
+		return
+	}
 
 	if existing := stp.prepared; existing != nil {
 		switch {
 		case !existing.hash.IsEqual(&hash):
-			existing.cancel()
+			stp.retirePreparedLocked(existing)
 		case existing.failed():
-			existing.cancel()
+			stp.retirePreparedLocked(existing)
 		case sameSubtrees(existing.subtrees, block.Subtrees):
 			stp.preparedMu.Unlock()
 			return
@@ -118,7 +122,17 @@ func (stp *SubtreeProcessor) PrepareBlock(block *model.Block) {
 
 // runPrepare binds the block, builds its transaction map, and sets the result on p.
 func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, block *model.Block, installed bool) {
-	defer close(p.done)
+	defer func() {
+		close(p.done)
+		stp.preparedMu.Lock()
+		for i, retired := range stp.retiredPrepared {
+			if retired == p {
+				stp.retiredPrepared = append(stp.retiredPrepared[:i:i], stp.retiredPrepared[i+1:]...)
+				break
+			}
+		}
+		stp.preparedMu.Unlock()
+	}()
 
 	p.txCount, _, p.err = stp.bindPreparedBlock(ctx, block, false)
 	if p.err != nil {
@@ -126,7 +140,7 @@ func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, b
 		return
 	}
 
-	if !installed && !stp.installPrepared(p) {
+	if !installed && !stp.installPrepared(p, block) {
 		p.cancel()
 		p.err = errors.NewProcessingError("prepared block is not the one being prepared")
 
@@ -160,16 +174,19 @@ func (stp *SubtreeProcessor) runPrepare(ctx context.Context, p *preparedTxMap, b
 // installPrepared makes p, whose list is bound to its header, the prepared block, replacing
 // a prepare for the same block hash. It does not replace one for another block, or one with
 // the same list that is already installed.
-func (stp *SubtreeProcessor) installPrepared(p *preparedTxMap) bool {
+func (stp *SubtreeProcessor) installPrepared(p *preparedTxMap, block *model.Block) bool {
 	stp.preparedMu.Lock()
 	defer stp.preparedMu.Unlock()
+	if stp.tipMovedPast(block) || stp.preparedBlocked(block) {
+		return false
+	}
 
 	if existing := stp.prepared; existing != nil {
 		if !existing.hash.IsEqual(&p.hash) || slices.Equal(existing.subtrees, p.subtrees) {
 			return false
 		}
 
-		existing.cancel()
+		stp.retirePreparedLocked(existing)
 	}
 
 	stp.prepared = p
@@ -184,15 +201,67 @@ func (stp *SubtreeProcessor) tipMovedPast(block *model.Block) bool {
 	return currentBlockHeader == nil || !block.Header.HashPrevBlock.IsEqual(currentBlockHeader.Hash())
 }
 
+// preparedBlocked is called with preparedMu held.
+func (stp *SubtreeProcessor) preparedBlocked(block *model.Block) bool {
+	return stp.blockPrepared && block.Header.HashPrevBlock.IsEqual(&stp.blockedPreparedTip)
+}
+
+// retirePreparedLocked cancels p and keeps a builder that has not finished reachable until
+// its done channel closes. preparedMu is held.
+func (stp *SubtreeProcessor) retirePreparedLocked(p *preparedTxMap) {
+	p.cancel()
+	select {
+	case <-p.done:
+	default:
+		stp.retiredPrepared = append(stp.retiredPrepared, p)
+	}
+}
+
+// retirePreparedForReorg detaches the old tip's child map before a fast apply. A cancelled
+// builder must finish before the copy starts; otherwise the fast path declines.
+func (stp *SubtreeProcessor) retirePreparedForReorg(ctx context.Context, tip *chainhash.Hash) bool {
+	stp.preparedMu.Lock()
+	stp.blockedPreparedTip = *tip
+	stp.blockPrepared = true
+	p := stp.prepared
+	stp.prepared = nil
+	if p != nil {
+		stp.retirePreparedLocked(p)
+	}
+	pending := slices.Clone(stp.retiredPrepared)
+	stp.preparedMu.Unlock()
+
+	if len(pending) == 0 {
+		return true
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, retiredBuildWait)
+	defer cancel()
+	for _, retired := range pending {
+		select {
+		case <-retired.done:
+		case <-waitCtx.Done():
+			return false
+		}
+	}
+	return true
+}
+
+func (stp *SubtreeProcessor) finishPreparedReorg() {
+	stp.preparedMu.Lock()
+	stp.blockPrepared = false
+	stp.preparedMu.Unlock()
+}
+
 // dropIfTipMovedPast drops p and its map when the tip has moved past its block: a hint that
 // arrived after the block was added, or a map finished after another block took its place.
 // Nothing takes such a map, and it can be several GB.
 func (stp *SubtreeProcessor) dropIfTipMovedPast(p *preparedTxMap, block *model.Block) bool {
-	if !stp.tipMovedPast(block) {
+	stp.preparedMu.Lock()
+	if !stp.tipMovedPast(block) && !stp.preparedBlocked(block) {
+		stp.preparedMu.Unlock()
 		return false
 	}
-
-	stp.preparedMu.Lock()
 	if stp.prepared == p {
 		stp.prepared = nil
 	}
@@ -330,14 +399,18 @@ func (stp *SubtreeProcessor) takePreparedTxMap(ctx context.Context, block *model
 	}
 
 	if !p.hash.IsEqual(block.Hash()) || !sameSubtrees(p.subtrees, block.Subtrees) || numSubtreesToMap != len(block.Subtrees) {
-		p.cancel()
+		stp.preparedMu.Lock()
+		stp.retirePreparedLocked(p)
+		stp.preparedMu.Unlock()
 		return nil, nil, false
 	}
 
 	select {
 	case <-p.done:
 	case <-ctx.Done():
-		p.cancel()
+		stp.preparedMu.Lock()
+		stp.retirePreparedLocked(p)
+		stp.preparedMu.Unlock()
 		return nil, nil, false
 	}
 

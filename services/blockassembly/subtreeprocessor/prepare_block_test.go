@@ -379,6 +379,41 @@ func TestPrepareBlock_IgnoresBlockNotOnTip(t *testing.T) {
 	require.Nil(t, f.stp.prepared)
 }
 
+func TestPrepareBlock_IgnoresLosingTipDuringFastReorg(t *testing.T) {
+	f := newPrepareFixture(t)
+	require.True(t, f.stp.retirePreparedForReorg(t.Context(), model.GenesisBlockHeader.Hash()))
+	defer f.stp.finishPreparedReorg()
+
+	f.stp.PrepareBlock(f.block)
+	require.Nil(t, waitPrepared(t, f.stp, f.block.Hash()))
+	p := &preparedTxMap{hash: *f.block.Hash()}
+	require.False(t, f.stp.installPrepared(p, f.block), "a bound candidate must not reinstall after the reorg starts")
+}
+
+func TestPrepareBlock_FastReorgWaitsForReplacedBuilder(t *testing.T) {
+	f := newPrepareFixture(t)
+	oldWait := retiredBuildWait
+	retiredBuildWait = 10 * time.Millisecond
+	defer func() { retiredBuildWait = oldWait }()
+	stalled := &preparedTxMap{hash: *f.block.Hash(), cancel: func() {}, done: make(chan struct{})}
+	f.stp.preparedMu.Lock()
+	f.stp.prepared = stalled
+	f.stp.preparedMu.Unlock()
+	other, err := model.NewBlock(&model.BlockHeader{
+		Version:        f.block.Header.Version,
+		HashPrevBlock:  f.block.Header.HashPrevBlock,
+		HashMerkleRoot: f.block.Header.HashMerkleRoot,
+		Bits:           f.block.Header.Bits,
+		Nonce:          f.block.Header.Nonce + 1,
+	}, f.block.CoinbaseTx, f.block.Subtrees, 8, 1000, 1, 0)
+	require.NoError(t, err)
+	f.stp.PrepareBlock(other)
+	require.NotNil(t, waitPrepared(t, f.stp, other.Hash()))
+	require.False(t, f.stp.retirePreparedForReorg(t.Context(), model.GenesisBlockHeader.Hash()))
+	close(stalled.done)
+	f.stp.finishPreparedReorg()
+}
+
 // A map prepared for one block is never used for another, and is dropped when another block
 // moves the tip.
 func TestPrepareBlock_OtherBlockDoesNotUsePreparedMap(t *testing.T) {
