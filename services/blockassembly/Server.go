@@ -1004,6 +1004,16 @@ func (ba *BlockAssembly) runBlockSubmissionListener(ctx context.Context, done ch
 	}
 }
 
+// setSubtreeFile writes a subtree or subtree meta file to the subtree store. In failpoints builds
+// it fails while failpoint.BlockAssemblySubtreeStoreWrite is failing, as a broken store would.
+func (ba *BlockAssembly) setSubtreeFile(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if failpoint.Fails(failpoint.BlockAssemblySubtreeStoreWrite) {
+		return errors.NewStorageError("[BlockAssembly] subtree store write failed by failpoint %s", failpoint.BlockAssemblySubtreeStoreWrite)
+	}
+
+	return ba.subtreeStore.Set(ctx, key, fileType, value, opts...)
+}
+
 // processSubtreeRetry processes a single subtree retry request, handling both meta and subtree data storage.
 func (ba *BlockAssembly) processSubtreeRetry(ctx context.Context, subtreeRetry *subtreeRetrySend, subtreeRetryChan chan *subtreeRetrySend) {
 	dah := ba.blockAssembler.utxoStore.GetBlockHeight() + ba.settings.GlobalBlockHeightRetention
@@ -1037,7 +1047,7 @@ func (ba *BlockAssembly) processSubtreeRetry(ctx context.Context, subtreeRetry *
 
 // storeSubtreeMetaWithRetry attempts to store subtree metadata with retry logic.
 func (ba *BlockAssembly) storeSubtreeMetaWithRetry(ctx context.Context, subtreeRetry *subtreeRetrySend, subtreeRetryChan chan *subtreeRetrySend, dah uint32) error {
-	err := ba.subtreeStore.Set(ctx,
+	err := ba.setSubtreeFile(ctx,
 		subtreeRetry.subtreeHash[:],
 		fileformat.FileTypeSubtreeMeta,
 		subtreeRetry.subtreeMetaBytes,
@@ -1090,7 +1100,7 @@ func (ba *BlockAssembly) storeSubtreeDataWithRetry(ctx context.Context, subtreeR
 		}
 	}
 
-	err := ba.subtreeStore.Set(ctx,
+	err := ba.setSubtreeFile(ctx,
 		subtreeRetry.subtreeHash[:],
 		fileformat.FileTypeSubtree,
 		subtreeRetry.subtreeBytes,
@@ -1160,6 +1170,11 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 	}
 
 	if !isRunning {
+		return
+	}
+
+	if failpoint.Fails(failpoint.BlockAssemblySkipSubtreeAnnounce) {
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification][%s] not announcing the subtree: failpoint %s", subtreeHash.String(), failpoint.BlockAssemblySkipSubtreeAnnounce)
 		return
 	}
 
@@ -1428,11 +1443,22 @@ func acquireStage(ctx context.Context, stage chan struct{}) (release func(), err
 // observes the step metric of the write (subtree_write, meta_write) from the moment it has the slot,
 // so the metric leaves out the slot wait, as meta_build does.
 func (ba *BlockAssembly) setStaged(ctx context.Context, stage chan struct{}, step string, key []byte, fileType fileformat.FileType, value []byte, dah uint32) error {
+	if failpoint.Fails(failpoint.BlockAssemblySubtreeStoreWrite) {
+		return errors.NewStorageError("[BlockAssembly] subtree store write failed by failpoint %s", failpoint.BlockAssemblySubtreeStoreWrite)
+	}
+
 	release, err := acquireStage(ctx, stage)
 	if err != nil {
 		return err
 	}
 	defer release()
+
+	// a chain write holds its writer slot; a snapshot has no stage
+	if stage != nil {
+		failpoint.Hold(failpoint.BlockAssemblySubtreeStoreSlow)
+	} else {
+		failpoint.Hold(failpoint.BlockAssemblySnapshotStoreSlow)
+	}
 
 	writeStart := time.Now()
 	defer func() {

@@ -1,0 +1,131 @@
+id: ba-lag-gate
+name: Block assembly - subtree announcements go quiet while block assembly lags its peers
+description: >
+  Block assembly stops announcing subtrees while most connected teranode peers are more than 3
+  blocks above its own tip, and resumes once it catches up; what it suppressed is never announced
+  again. With the wallet sending and A on 128-item subtrees, A's block assembly is held at the
+  start of its pass over a new block while B mines five blocks, so A's block-assembly tip falls
+  behind both peers. A must log that it stopped announcing, then that it resumed once released,
+  its next block must be accepted everywhere, and every wallet transaction must still be mined with
+  a valid proof: the subtrees it never announced reach the peers in the blocks.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 10
+  armDir: /tmp/teranode-failpoints
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 20000000, count: 48, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+    assert:
+      - check: wallet_tx_status
+        with: { txid: "${fund.txid}", arcade: MINED }
+        timeout: 180s
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 4, shape: opreturn }
+
+  - name: let A chain subtrees
+    action: wait
+    with: { seconds: 30 }
+
+  - { name: mark, action: mark, as: mq }
+
+  - name: hold A's block assembly at its next block
+    action: exec
+    with: { node: A, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_hold-block-announcement.hold" }
+
+  - name: B mines five blocks, one at a time
+    action: mine
+    with: { node: B, blocks: 5 }
+    as: ahead
+    assert:
+      - { check: same_tip, with: { nodes: [B, C] }, timeout: 180s }
+      - check: log_count
+        with: { node: A, contains: "FAILPOINT HOLD: blockassembly/hold-block-announcement", since: "${mq.at}", min: 1 }
+        timeout: 60s
+        message: A's block assembly is held
+
+  - name: A goes quiet
+    action: wait
+    with: { seconds: 5 }
+    assert:
+      - check: log_count
+        with: { node: A, contains: "stopping subtree announcements", since: "${mq.at}", min: 1 }
+        timeout: 180s
+        message: A stopped announcing subtrees while its peers were more than 3 blocks ahead
+
+  - name: release A's block assembly
+    action: exec
+    with: { node: A, cmd: "rm -f ${armDir}/blockassembly_hold-block-announcement.hold" }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - check: log_count
+        with: { node: A, contains: "resuming subtree announcements", since: "${mq.at}", min: 1 }
+        timeout: 180s
+        message: A announces again once its block assembly caught up
+
+  - name: A's next block is accepted everywhere
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: settle
+    action: wait
+    with: { seconds: 45 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${proofs.mismatched}", right: "0" }
+        message: no proof is wrong on any node
+      - check: expr
+        with: { left: "${proofs.meetsMin}", right: "true" }
+        message: the subtrees A never announced still reached every node in blocks (${proofs.summary})

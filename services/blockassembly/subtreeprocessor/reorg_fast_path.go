@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -510,6 +511,8 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		return nil, errors.NewProcessingError("[reorgInPlace][%s] error removing coinbase utxo", lost.String(), err)
 	}
 
+	failpoint.Inject(failpoint.BlockAssemblyFastAfterRemoveCoinbase)
+
 	// No children, so nothing should have left the assembly; if something did, the flags are stale. The
 	// removeMap is not checked: Remove writes it from any goroutine, and a removal accepted after the flag
 	// pass is applied by the processor's removal channel once it resumes, as after any other block move.
@@ -554,6 +557,8 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	}
 
 	stp.phases.done("fast_d1_insert")
+
+	failpoint.Inject(failpoint.BlockAssemblyFastAfterD1Insert)
 	stp.reportProgressUnlessDone(ctx)
 
 	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
@@ -637,6 +642,10 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 
 	for _, block := range moveForwardBlocks {
 		stp.reportProgressUnlessDone(ctx)
+
+		if failpoint.Fails(failpoint.BlockAssemblyFastApplyCoinbase) {
+			return nil, errors.NewProcessingError("[reorgInPlace][%s] error processing coinbase utxos: failpoint %s", block.String(), failpoint.BlockAssemblyFastApplyCoinbase)
+		}
 
 		if err = stp.applyCoinbaseUtxos(ctx, block, true, true); err != nil {
 			return nil, errors.NewProcessingError("[reorgInPlace][%s] error processing coinbase utxos", block.String(), err)

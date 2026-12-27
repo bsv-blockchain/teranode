@@ -8,6 +8,10 @@ TXMETA_TAG=
 EXTRA_BUILD_TAGS ?=
 comma := ,
 EXTRA_BUILD_TAGS_SUFFIX = $(if $(EXTRA_BUILD_TAGS),$(comma)$(EXTRA_BUILD_TAGS))
+# Extra go build flags for coverage-instrumented binaries (empty by default), e.g.
+#   make build COVER_FLAGS="$(COVER_FLAGS_DEFAULT)" EXTRA_BUILD_TAGS=coverflush
+COVER_FLAGS ?=
+COVER_FLAGS_DEFAULT := -cover -covermode=atomic -coverpkg=github.com/bsv-blockchain/teranode/...
 SETTINGS_CONTEXT_DEFAULT := docker.ci
 LOCAL_TEST_START_FROM_STATE ?=
 
@@ -107,11 +111,11 @@ clean_backup:
 # tagged contexts; removing it from build targets changes nothing in the binary.
 .PHONY: build-teranode-with-dashboard
 build-teranode-with-dashboard: set_debug_flags set_txmetacache_flag build-dashboard
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -X main.StartFromState=${START_FROM_STATE}"  -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly $(COVER_FLAGS) -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION} -X main.StartFromState=${START_FROM_STATE}"  -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
 
 .PHONY: build-teranode
 build-teranode: set_debug_flags set_txmetacache_flag
-	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=readonly $(COVER_FLAGS) -tags aerospike,${TXMETA_TAG}$(EXTRA_BUILD_TAGS_SUFFIX) --trimpath -ldflags="-X main.commit=${GIT_COMMIT} -X main.version=${GIT_VERSION}" -gcflags "all=${DEBUG_FLAGS}" -o teranode.run .
 
 .PHONY: build-teranode-no-debug
 build-teranode-no-debug: set_txmetacache_flag

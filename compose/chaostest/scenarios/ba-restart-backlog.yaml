@@ -1,0 +1,207 @@
+id: ba-restart-backlog
+name: Block assembly - restarts and crashes with an unmined backlog lose no transaction
+description: >
+  With mining stopped and the wallet sending (and the blaster, when the runner starts one with
+  --under-load), every node builds an unmined backlog. Each node is then restarted with the
+  backlog in place: A gracefully, B (the ba-disk node when generated with
+  --node-profile 2=ba-disk: on-disk sort, lanes) gracefully and then killed with SIGKILL, C
+  killed. Each must reload its backlog into block assembly at start, rejoin, and mine a block
+  the others accept; in the end every wallet transaction is mined with a proof that holds on
+  every node.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 5
+  backlogSeconds: 120
+  rejoinTimeout: 300s
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+
+  - name: no auto-mining
+    action: automine
+    with: { enabled: false }
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 3, shape: opreturn }
+
+  - name: build a backlog
+    action: wait
+    with: { seconds: "${backlogSeconds}" }
+
+  # ---- A: graceful restart ------------------------------------------------------------------
+
+  - name: A - restart
+    action: chaos
+    with: { node: A, action: restart }
+    as: rA
+    timeout: 5m
+
+  - name: A - reloads its backlog
+    action: mark
+    as: mA
+    assert:
+      - check: log_count
+        with: { node: A, pattern: "(loaded|sorted) [1-9][0-9]* unmined transactions", since: "${m0.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+        message: A's block assembly reloaded the unmined backlog
+
+  - name: A mines after its restart
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: more backlog
+    action: wait
+    with: { seconds: 60 }
+
+  # ---- B: graceful restart, then a crash ----------------------------------------------------
+
+  - name: B - restart
+    action: chaos
+    with: { node: B, action: restart }
+    timeout: 5m
+
+  - name: B - reloads its backlog
+    action: mark
+    assert:
+      - check: log_count
+        with: { node: B, pattern: "(loaded|sorted) [1-9][0-9]* unmined transactions", since: "${mA.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+
+  - name: more backlog
+    action: wait
+    with: { seconds: 60 }
+
+  - name: B - crash (SIGKILL)
+    action: chaos
+    with: { node: B, action: kill }
+    as: kB
+
+  - name: mark the crash
+    action: mark
+    as: mB
+
+  - name: B - start
+    action: chaos
+    with: { node: B, action: start }
+    assert:
+      - check: log_count
+        with: { node: B, pattern: "(loaded|sorted) [1-9][0-9]* unmined transactions", since: "${mB.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+        message: B reloaded its backlog after the crash
+
+  - name: B mines after the crash
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  - name: more backlog
+    action: wait
+    with: { seconds: 60 }
+
+  # ---- C: crash -----------------------------------------------------------------------------
+
+  - name: C - crash (SIGKILL)
+    action: chaos
+    with: { node: C, action: kill }
+
+  - name: mark the crash
+    action: mark
+    as: mC
+
+  - name: the others mine while C is down
+    action: mine
+    with: { node: A, blocks: 2 }
+
+  - name: C - start
+    action: chaos
+    with: { node: C, action: start }
+    assert:
+      - check: log_count
+        with: { node: C, pattern: "(loaded|sorted) [0-9]+ unmined transactions", since: "${mC.at}", min: 1 }
+        timeout: "${rejoinTimeout}"
+
+  - name: C catches up and mines
+    action: mine
+    with: { node: C, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the backlog out
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: B
+    action: mine
+    with: { node: B, blocks: 1 }
+
+  - name: C
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "no transaction lost across restarts and crashes (${proofs.summary})" }

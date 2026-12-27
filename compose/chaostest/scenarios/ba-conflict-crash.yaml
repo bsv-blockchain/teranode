@@ -1,0 +1,234 @@
+id: ba-conflict-crash
+name: Block assembly - SIGKILL while conflicting spends are applied, reorged out or evicted
+description: >
+  Double spends of one output split across a partition, with A killed (SIGKILL, no shutdown)
+  at the moment its block assembly is handling the conflict, then started again. Round 1: A
+  mines spend 1 and is killed at once, while block assembly moves onto its own block. Round 2:
+  A holds spend 1 in its mempool when C's longer fork with spend 2 arrives; A is killed as it
+  rejoins, while it evicts the loser. Round 3: A mined spend 1, C's longer fork with spend 2
+  wins; A is killed as it rejoins, mid-reorg, while it reverses its block. Each time A must
+  come back on the longest chain, drop the losing spend for good, and mine a block every node
+  accepts. The wallet sends throughout; the run ends with chain and proof audits.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 2
+  fee: 500
+  rejoinTimeout: 420s
+steps:
+  - name: converge every node, with mature coinbases
+    action: mine
+    with: { node: B, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: B, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    timeout: 10m
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  # ---- round 1: killed as it applies its own conflicting block --------------------------------
+
+  - { name: (1) a mature coinbase, action: coinbase, with: { node: B, height: "${tip(B) - 100}" }, as: cb1 }
+  - { name: (1) key 1, action: newkey, with: { name: "ba-cc-1a-${cb1.txid}" }, as: k1a }
+  - { name: (1) key 2, action: newkey, with: { name: "ba-cc-1b-${cb1.txid}" }, as: k1b }
+  - { name: (1) spend 1, action: spend, with: { node: B, txid: "${cb1.txid}", vout: 0, key: miner, to: "${k1a.name}", fee: "${fee}" }, as: s1a }
+  - { name: (1) spend 2 of the same output, action: spend, with: { node: B, txid: "${cb1.txid}", vout: 0, key: miner, to: "${k1b.name}", fee: "${fee}" }, as: s1b }
+
+  - name: (1) cut C off
+    action: partition
+    with: { nodes: [C], plane: p2p, on: true }
+
+  - { name: (1) spend 1 to A, action: submit, with: { target: A, tx: "${s1a}" } }
+  - { name: (1) spend 2 to C, action: submit, with: { target: C, tx: "${s1b}" } }
+
+  - name: (1) A mines spend 1
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: r1A
+
+  - name: (1) kill A at once
+    action: chaos
+    with: { node: A, action: kill }
+
+  - name: (1) C mines spend 2 on a longer fork
+    action: mine
+    with: { node: C, blocks: 3 }
+    as: r1C
+
+  - name: (1) start A
+    action: chaos
+    with: { node: A, action: start }
+
+  - name: (1) rejoin C - spend 2 wins
+    action: partition
+    with: { nodes: [C], plane: p2p, on: false }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - { check: tip_is, with: { node: A, hash: "${r1C.last}" }, timeout: 10s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s1a.txid}" }, timeout: 180s, message: the losing spend is gone from A after the crash }
+
+  - name: (1) A mines on
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s1a.txid}" }, timeout: 30s }
+
+  # ---- round 2: killed while a block evicts its mempool conflict ------------------------------
+
+  - { name: (2) a mature coinbase, action: coinbase, with: { node: B, height: "${tip(B) - 100}" }, as: cb2 }
+  - { name: (2) key 1, action: newkey, with: { name: "ba-cc-2a-${cb2.txid}" }, as: k2a }
+  - { name: (2) key 2, action: newkey, with: { name: "ba-cc-2b-${cb2.txid}" }, as: k2b }
+  - { name: (2) spend 1, action: spend, with: { node: B, txid: "${cb2.txid}", vout: 0, key: miner, to: "${k2a.name}", fee: "${fee}" }, as: s2a }
+  - { name: (2) spend 2 of the same output, action: spend, with: { node: B, txid: "${cb2.txid}", vout: 0, key: miner, to: "${k2b.name}", fee: "${fee}" }, as: s2b }
+
+  - name: (2) cut A off
+    action: partition
+    with: { nodes: [A], plane: p2p, on: true }
+
+  - { name: (2) spend 1 to A (mempool only), action: submit, with: { target: A, tx: "${s2a}" } }
+  - { name: (2) spend 2 to C, action: submit, with: { target: C, tx: "${s2b}" } }
+
+  - name: (2) C mines spend 2
+    action: mine
+    with: { node: C, blocks: 2 }
+    as: r2C
+
+  - name: (2) rejoin A
+    action: partition
+    with: { nodes: [A], plane: p2p, on: false }
+
+  - name: (2) kill A as C's block arrives
+    action: chaos
+    with: { node: A, action: kill }
+
+  - name: (2) start A
+    action: chaos
+    with: { node: A, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - { check: tip_is, with: { node: A, hash: "${r2C.last}" }, timeout: 10s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s2a.txid}" }, timeout: 180s, message: A evicted its mempool conflict across the crash }
+
+  - name: (2) A mines on
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s2a.txid}" }, timeout: 30s }
+
+  # ---- round 3: killed mid-reorg, reversing its own conflicting block -------------------------
+
+  - { name: (3) a mature coinbase, action: coinbase, with: { node: B, height: "${tip(B) - 100}" }, as: cb3 }
+  - { name: (3) key 1, action: newkey, with: { name: "ba-cc-3a-${cb3.txid}" }, as: k3a }
+  - { name: (3) key 2, action: newkey, with: { name: "ba-cc-3b-${cb3.txid}" }, as: k3b }
+  - { name: (3) spend 1, action: spend, with: { node: B, txid: "${cb3.txid}", vout: 0, key: miner, to: "${k3a.name}", fee: "${fee}" }, as: s3a }
+  - { name: (3) spend 2 of the same output, action: spend, with: { node: B, txid: "${cb3.txid}", vout: 0, key: miner, to: "${k3b.name}", fee: "${fee}" }, as: s3b }
+
+  - name: (3) cut A off
+    action: partition
+    with: { nodes: [A], plane: p2p, on: true }
+
+  - { name: (3) spend 1 to A, action: submit, with: { target: A, tx: "${s3a}" } }
+  - { name: (3) spend 2 to C, action: submit, with: { target: C, tx: "${s3b}" } }
+
+  - name: (3) A mines spend 1 and builds on it
+    action: mine
+    with: { node: A, blocks: 2 }
+
+  - name: (3) C mines spend 2 on a longer fork
+    action: mine
+    with: { node: C, blocks: 4 }
+    as: r3C
+
+  - name: (3) rejoin A
+    action: partition
+    with: { nodes: [A], plane: p2p, on: false }
+
+  - name: (3) wait for the reorg to start
+    action: wait
+    with: { seconds: 2 }
+
+  - name: (3) kill A mid-reorg
+    action: chaos
+    with: { node: A, action: kill }
+
+  - name: (3) start A
+    action: chaos
+    with: { node: A, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - { check: tip_is, with: { node: A, hash: "${r3C.last}" }, timeout: 10s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s3a.txid}" }, timeout: 180s, message: A dropped the spend of its reversed block across the crash }
+
+  - name: (3) A mines on
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+      - { check: mempool_lacks, with: { node: A, txid: "${s3a.txid}" }, timeout: 30s }
+      - { check: mempool_lacks, with: { node: B, txid: "${s3a.txid}" }, timeout: 30s }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the stragglers
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${chain.divergences}", right: "0" } }
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - { check: expr, with: { left: "${proofs.mismatched}", right: "0" } }
+      - { check: expr, with: { left: "${proofs.meetsMin}", right: "true" }, message: "no wallet transaction lost across the crashes (${proofs.summary})" }

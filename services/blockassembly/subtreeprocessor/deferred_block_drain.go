@@ -10,6 +10,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 )
 
 // deferredBlockDrain is the end of a moveForwardBlock that the caller runs
@@ -81,6 +82,8 @@ func (stp *SubtreeProcessor) runDeferredBlockDrain(ctx context.Context, block *m
 	// keeps the label it had when the clear ran inside moveForwardBlock.
 	stp.drainAndLogDiskTxMapErr("moveForwardBlock_commit")
 	if !stp.drainResetRequested.Load() && drain.ackConflictIntents {
+		failpoint.Inject(failpoint.BlockAssemblyConflictBeforeAck)
+
 		// The block is committed. A failed acknowledgement is only reported, as in moveForwardBlock:
 		// the finished intent stays pending, and the next startup replays and acknowledges it.
 		if err := utxo.CompleteConflictIntentsForBlock(ctx, stp.utxoStore, *block.Hash()); err != nil {

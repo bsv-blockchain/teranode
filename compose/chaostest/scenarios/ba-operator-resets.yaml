@@ -1,0 +1,191 @@
+id: ba-operator-resets
+name: Block assembly - operator resets and checks under load lose no transaction
+description: >
+  Block assembly's operator controls, driven the way an operator would, through teranode-cli
+  inside each node, while the wallet keeps sending. With mining stopped so every node holds an
+  unmined backlog, A gets a plain reset, then a reset that re-validates every unmined input,
+  then a read-only check; B gets a full reset (rebuilds the unmined set and its unmined_since
+  marks); C gets a reset and a second one fired while the first reload still runs. After each,
+  the node must mine a block the others accept, and in the end every wallet transaction must
+  be mined with a proof that holds on every node: a reset may reorder work, never drop it.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  tps: 4
+  backlogSeconds: 60
+  cli: /app/teranode-cli
+steps:
+  - name: converge every node
+    action: mine
+    with: { node: A, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+    assert:
+      - check: wallet_tx_status
+        with: { txid: "${fund.txid}", arcade: MINED }
+        timeout: 180s
+
+  - name: no auto-mining - let every node build a backlog
+    action: automine
+    with: { enabled: false }
+
+  - name: mark the start of the load
+    action: mark
+    as: m0
+
+  - name: start the send
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: build a backlog
+    action: wait
+    with: { seconds: "${backlogSeconds}" }
+
+  # ---- A: plain reset, input-validating reset, read-only check --------------------------------
+
+  - name: A - reset block assembly
+    action: exec
+    with: { node: A, cmd: ["${cli}", resetblockassembly] }
+    as: resetA
+    timeout: 10m
+
+  - name: A - reset with input validation
+    action: exec
+    with: { node: A, cmd: ["${cli}", resetblockassembly, -validate-inputs] }
+    as: validateA
+    timeout: 10m
+
+  - name: A - read-only check of every unmined input
+    action: exec
+    with: { node: A, cmd: ["${cli}", checkblockassembly] }
+    as: checkA
+    timeout: 10m
+    assert:
+      - check: expr
+        with: { left: "${checkA.output}", op: contains, right: "all unmined transactions have valid inputs" }
+        message: A's unmined set has no stale input after the resets
+
+  - name: A mines on its reset state
+    action: mine
+    with: { node: A, blocks: 1 }
+    as: blockA
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s, message: B and C accept A's block }
+
+  # ---- B: full reset --------------------------------------------------------------------------
+
+  - name: more backlog
+    action: wait
+    with: { seconds: 30 }
+
+  - name: B - full reset
+    action: exec
+    with: { node: B, cmd: ["${cli}", resetblockassembly, -full-reset] }
+    as: fullB
+    timeout: 10m
+
+  - name: B mines on its fully reset state
+    action: mine
+    with: { node: B, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s, message: A and C accept B's block }
+
+  # ---- C: a reset racing a reset --------------------------------------------------------------
+
+  - name: more backlog
+    action: wait
+    with: { seconds: 30 }
+
+  - name: C - two resets at once (the second may be refused while the first reloads)
+    action: exec
+    with:
+      node: C
+      cmd: "${cli} resetblockassembly & sleep 0.2; ${cli} resetblockassembly; second=$?; wait $!; first=$?; echo first=$first second=$second"
+    as: raceC
+    timeout: 10m
+    assert:
+      - check: expr
+        with: { left: "${raceC.output}", op: contains, right: "first=0" }
+        message: the first reset completed
+
+  - name: C mines after the race
+    action: mine
+    with: { node: C, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s, message: A and B accept C's block }
+
+  # ---- drain and audit ------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+    as: sent
+    assert:
+      - check: expr
+        with: { left: "${sent.succeeded}", op: "!=", right: "0" }
+        message: the wallet sent something
+
+  - name: let the last subtrees close (a transaction is mined once its subtree is)
+    action: wait
+    with: { seconds: 30 }
+
+  - name: mine the backlog out, one node at a time
+    action: mine
+    with: { node: A, blocks: 1 }
+
+  - name: B
+    action: mine
+    with: { node: B, blocks: 1 }
+
+  - name: C
+    action: mine
+    with: { node: C, blocks: 2 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle
+    action: wait
+    with: { seconds: 60 }
+
+  - name: mine what reached a node late
+    action: mine
+    with: { node: A, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain
+
+  - name: every wallet transaction mined, with a proof that holds everywhere
+    action: proof_audit
+    with: { source: wallet, since: "${m0.at}", nodes: [A, B, C], minProven: 1 }
+    as: proofs
+    timeout: 15m
+    assert:
+      - check: expr
+        with: { left: "${proofs.mismatched}", right: "0" }
+        message: no proof is wrong on any node
+      - check: expr
+        with: { left: "${proofs.meetsMin}", right: "true" }
+        message: no transaction was lost by a reset (${proofs.summary})

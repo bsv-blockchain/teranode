@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 )
 
 // forkPrepared is the set of the winners of a one-back fork reorg (issue 2269), built while the
@@ -522,6 +523,8 @@ func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared
 
 	// not read after the build: a competitor's entry held here would keep its set alive
 	competitor := parent == nil
+
+	failpoint.Hold(failpoint.BlockAssemblyForkPrepare)
 
 	e.err = stp.buildForkSet(ctx, e, parent, block)
 	if e.err != nil {

@@ -1,0 +1,302 @@
+id: ba-running-cap
+name: Block assembly - the lanes running cap locks, drops, refuses and readmits on a strict node
+description: >
+  B runs the ba-lanes-cap profile: lane positions at shadow with its history converted, so lane
+  input is strict and the running cap acts, with a 3-block unmined retention. Transactions only B
+  holds (zero-fee, sent to it while it is cut off: teranodes do not relay loose transactions, and
+  the SV nodes refuse a zero fee) stay unmined
+  while A mines. (1) Past the retention B locks and drops the parent and its pooled child. (2) A
+  new child of the dropped parent is kept out. (3) Once A mines the parent, B puts the dropped
+  child back in its pool and mines it. (4) B is killed between the cap's lock and the drop; at
+  start-up its reload judges the pool against the cap again. Every block stays valid on every node.
+requires: [regtest]
+roles:
+  A: teranode1
+  B: teranode2
+  C: teranode3
+params:
+  fee: 500
+  # spends B alone holds carry zeroFee: below the SV nodes' 1 sat/kB, so they never relay what B holds
+  tps: 2
+  rejoinTimeout: 420s
+  armDir: /tmp/teranode-failpoints
+  reload: teranode_blockassembly_reload_running_cap_total
+steps:
+  - name: converge every node, with mature coinbases
+    action: mine
+    with: { node: B, blocks: 105 }
+    timeout: 5m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  - name: fund the wallet
+    action: wallet_topup
+    with: { node: A, satoshis: 8000000, count: 24, mine: true, waitSeconds: 180 }
+    as: fund
+    timeout: 10m
+
+  - name: start the send, so the blocks A mines hold transactions (the cap moves only then)
+    action: wallet_send_start
+    with: { tps: "${tps}", workers: 2, shape: opreturn }
+
+  - name: B's lane input is strict
+    action: wait
+    with: { seconds: 1 }
+    assert:
+      - { check: log_count, with: { node: B, contains: "strict lane input true", since: "2000-01-01T00:00:00Z" }, timeout: 30s, message: B's history was converted (chaosctl ran convert-lane-history) }
+
+  # ---- (1) unmined past the retention: locked and dropped ------------------------------------
+
+  - { name: (1) a mature coinbase, action: coinbase, with: { node: B, height: 3 }, as: cb1 }
+  - { name: (1) key, action: newkey, with: { name: "ba-cap-1-${cb1.txid}" }, as: k1 }
+  - { name: (1) key 2, action: newkey, with: { name: "ba-cap-1c-${cb1.txid}" }, as: k1c }
+
+  # The SV nodes whitelist the chaos network, so they take B's zero-fee transactions straight from
+  # B when its legacy peers reconnect at rejoin, and pass them to A. They stay paused until B has
+  # dropped what it alone holds; a dropped transaction is not announced again.
+  - { name: (1) pause svnode1, action: chaos, with: { node: svnode1, action: pause } }
+  - { name: (1) pause svnode2, action: chaos, with: { node: svnode2, action: pause } }
+
+  # B's subtree announcements carry its pool to A, which then mines it; B stops announcing while it
+  # alone holds these transactions. The wallet's load still reaches A and C from Arcade.
+  - name: (1) stop B announcing subtrees
+    action: exec
+    with: { node: B, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_skip-subtree-announce.fail" }
+
+  - { name: (1) cut B off, action: partition, with: { nodes: [B], plane: p2p, on: true } }
+
+  - { name: (1) the parent, action: spend, with: { node: B, txid: "${cb1.txid}", vout: 0, key: miner, to: "${k1.name}", zeroFee: true }, as: p1 }
+
+  - name: (1) the parent, to B only
+    action: submit
+    with: { target: B, tx: "${p1}" }
+    assert:
+      - { check: mempool_has, with: { node: B, txid: "${p1.txid}" }, timeout: 60s }
+
+  - name: (1) a moment for B's subtrees
+    action: wait
+    with: { seconds: 5 }
+
+  - { name: (1) rejoin B, action: partition, with: { nodes: [B], plane: p2p, on: false } }
+
+  - { name: (1) mark, action: mark, as: m1 }
+
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 1 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 2 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 3 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  # The child comes three blocks after its parent, so when the parent goes over the cap the child's
+  # own position is not: it is dropped as the parent's descendant, and rejoins once the parent is
+  # mined (3). A child over the cap itself would stay dropped for good.
+  - { name: (1) its child, three blocks later, action: spend, with: { node: B, txid: "${p1.txid}", vout: 0, key: "${k1.name}", to: "${k1c.name}", zeroFee: true }, as: c1 }
+
+  - name: (1) the child, to B only
+    action: submit
+    with: { target: B, tx: "${c1}" }
+    assert:
+      - { check: mempool_has, with: { node: B, txid: "${c1.txid}" }, timeout: 60s }
+
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 4 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+      - { check: mempool_has, with: { node: B, txid: "${p1.txid}" }, timeout: 10s, message: the parent is still B's alone and unmined (a leak to A would have mined it) }
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 5 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+  - { name: (1) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (1) A mines block 6 of 6
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+  - name: (1) B locked and dropped them
+    action: wait
+    with: { seconds: 1 }
+    assert:
+      - check: log_count
+        with: { node: B, contains: "[runningCap] locked and dropped", since: "${m1.at}", min: 1 }
+        timeout: 120s
+        message: B's running cap dropped the transactions left unmined past the retention
+      - { check: mempool_lacks, with: { node: B, txid: "${p1.txid}" }, timeout: 60s, message: the parent left B's pool }
+      - { check: mempool_lacks, with: { node: B, txid: "${c1.txid}" }, timeout: 60s, message: the child left with it }
+      - { check: metric, with: { node: B, name: teranode_subtreeprocessor_running_cap_dropped_set, atLeast: 2 }, timeout: 30s, message: B keeps both dropped hashes, should: true }
+      - { check: log_count, with: { node: B, contains: "and 1 pooled descendants", since: "${m1.at}", min: 1 }, timeout: 10s, message: the child went out as the parent's descendant, should: true }
+
+  - name: (1) B announces subtrees again
+    action: exec
+    with: { node: B, cmd: "rm -f ${armDir}/blockassembly_skip-subtree-announce.fail" }
+  - { name: (1) unpause svnode1, action: chaos, with: { node: svnode1, action: unpause } }
+  - { name: (1) unpause svnode2, action: chaos, with: { node: svnode2, action: unpause } }
+
+  # ---- (2) a late child is kept out ----------------------------------------------------------
+
+  - { name: (2) key, action: newkey, with: { name: "ba-cap-2-${cb1.txid}" }, as: k2 }
+  - { name: (2) a new child of a dropped transaction, action: spend, with: { node: B, txid: "${c1.txid}", vout: 0, key: "${k1c.name}", to: "${k2.name}", zeroFee: true }, as: c2 }
+
+  - name: (2) send it to B
+    action: submit
+    with: { target: B, tx: "${c2}" }
+    as: sub2
+
+  - name: (2) B keeps it out
+    action: wait
+    with: { seconds: 15 }
+    assert:
+      - { check: mempool_lacks, with: { node: B, txid: "${c2.txid}" }, timeout: 10s, message: "a child of a dropped transaction is kept out of the pool (submit: ${sub2.status})", should: true }
+
+  # ---- (3) the parent is mined elsewhere: the children come back ------------------------------
+
+  - { name: (3) mark, action: mark, as: m3 }
+
+  - name: (3) A gets the parent
+    action: submit
+    with: { target: A, tx: "${p1}" }
+    assert:
+      - { check: mempool_has, with: { node: A, txid: "${p1.txid}" }, timeout: 60s }
+
+  - name: (3) A mines it
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+
+  - name: (3) B puts the dropped children back
+    action: wait
+    with: { seconds: 1 }
+    assert:
+      - check: log_count
+        with: { node: B, contains: "[runningCap] put", since: "${m3.at}", min: 1 }
+        timeout: 120s
+        message: B readmitted what its mined parent no longer keeps out
+      - { check: mempool_has, with: { node: B, txid: "${c1.txid}" }, timeout: 60s, message: the first child is back in B's pool }
+
+  - name: (3) B mines the readmitted children
+    action: mine
+    with: { node: B, blocks: 1 }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 180s }
+      - { check: mempool_lacks, with: { node: B, txid: "${c1.txid}" }, timeout: 60s, message: B's block mined the readmitted child }
+
+  # ---- (4) killed between the lock and the drop -----------------------------------------------
+
+  - { name: (4) a mature coinbase, action: coinbase, with: { node: B, height: 4 }, as: cb4 }
+  - { name: (4) key, action: newkey, with: { name: "ba-cap-4-${cb4.txid}" }, as: k4 }
+
+  # The SV nodes whitelist the chaos network, so they take B's zero-fee transactions straight from
+  # B when its legacy peers reconnect at rejoin, and pass them to A. They stay paused until B has
+  # dropped what it alone holds; a dropped transaction is not announced again.
+  - { name: (4) pause svnode1, action: chaos, with: { node: svnode1, action: pause } }
+  - { name: (4) pause svnode2, action: chaos, with: { node: svnode2, action: pause } }
+
+  # B's subtree announcements carry its pool to A, which then mines it; B stops announcing while it
+  # alone holds these transactions. The wallet's load still reaches A and C from Arcade.
+  - name: (4) stop B announcing subtrees
+    action: exec
+    with: { node: B, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_skip-subtree-announce.fail" }
+
+  - { name: (4) cut B off, action: partition, with: { nodes: [B], plane: p2p, on: true } }
+
+  - { name: (4) a transaction for B only, action: spend, with: { node: B, txid: "${cb4.txid}", vout: 0, key: miner, to: "${k4.name}", zeroFee: true }, as: p4 }
+
+  - name: (4) to B only
+    action: submit
+    with: { target: B, tx: "${p4}" }
+    assert:
+      - { check: mempool_has, with: { node: B, txid: "${p4.txid}" }, timeout: 60s }
+
+  - { name: (4) rejoin B, action: partition, with: { nodes: [B], plane: p2p, on: false } }
+
+  - name: (4) reload judgements before
+    action: metric
+    with: { node: B, name: "${reload}" }
+    as: r4
+
+  - name: (4) arm B to die between the cap's lock and its drop
+    action: exec
+    with: { node: B, cmd: "mkdir -p ${armDir} && touch ${armDir}/blockassembly_running-cap-after-lock" }
+
+  - { name: (4) flush B's coverage, action: chaos, with: { node: B, action: flush } }
+
+  - { name: (4) mark, action: mark, as: m4 }
+
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - { name: (4) A mines block 1, action: mine, with: { node: A, blocks: 1 } }
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - { name: (4) A mines block 2, action: mine, with: { node: A, blocks: 1 } }
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - { name: (4) A mines block 3, action: mine, with: { node: A, blocks: 1 } }
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - { name: (4) A mines block 4, action: mine, with: { node: A, blocks: 1 } }
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - { name: (4) A mines block 5, action: mine, with: { node: A, blocks: 1 } }
+  - { name: (4) wait for new lane grants, action: wait, with: { seconds: 20 } }
+  - name: (4) A mines past B's retention - B dies in the cap
+    action: mine
+    with: { node: A, blocks: 1 }
+    assert:
+      - check: log_count
+        with: { node: B, contains: "FAILPOINT HIT: blockassembly/running-cap-after-lock", since: "${m4.at}", min: 1 }
+        timeout: 180s
+        message: B died with the transactions locked and still in its pool
+
+  - name: (4) B is running again
+    action: chaos
+    with: { node: B, action: start }
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: "${rejoinTimeout}" }
+      - { check: mempool_lacks, with: { node: B, txid: "${p4.txid}" }, timeout: 120s, message: the reload kept the locked transaction out of the pool }
+      - { check: metric, with: { node: B, name: "${reload}", since: "0", min: 1 }, timeout: 60s, message: the reload judged the pool against the cap, should: true }
+
+  - name: (4) B announces subtrees again
+    action: exec
+    with: { node: B, cmd: "rm -f ${armDir}/blockassembly_skip-subtree-announce.fail" }
+  - { name: (4) unpause svnode1, action: chaos, with: { node: svnode1, action: unpause } }
+  - { name: (4) unpause svnode2, action: chaos, with: { node: svnode2, action: unpause } }
+
+  - name: (4) B's next block is accepted everywhere
+    action: mine
+    with: { node: B, blocks: 1 }
+    timeout: 10m
+    assert:
+      - { check: same_tip, with: { nodes: [A, B, C] }, timeout: 300s }
+
+  # ---- end -----------------------------------------------------------------------------------
+
+  - name: stop the send
+    action: wallet_send_stop
+    with: { timeoutSeconds: 60 }
+
+  - name: settle the last block
+    action: wait
+    with: { seconds: 20 }
+
+  - name: audit every height on every node
+    action: chain_audit
+    with: { nodes: [A, B, C], arcade: true }
+    as: chain
+    timeout: 20m
+    assert:
+      - check: expr
+        with: { left: "${chain.divergences}", right: "0" }
+        message: every node and the broadcaster hold the same chain

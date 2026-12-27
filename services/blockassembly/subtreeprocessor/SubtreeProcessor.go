@@ -45,6 +45,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
@@ -5064,7 +5065,11 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	// With a store queue the reorg's two calls (wait with no announcement, announce with no wait)
 	// do not send the chain again: it was sent as it was built.
 	if stp.storeQueue != nil && caller == "reorgBlocks" && wait > 0 && skipNotification {
-		return stp.awaitQueuedStores(ctx, caller, wait, deadline)
+		awaitErr := stp.awaitQueuedStores(ctx, caller, wait, deadline)
+
+		failpoint.Hold(failpoint.BlockAssemblyReorgAwaitStores)
+
+		return awaitErr
 	}
 
 	if stp.storeQueue != nil && caller == "reorgBlocks" && wait == 0 && !skipNotification {
@@ -9289,6 +9294,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	// as in reset(). The finished intent stays pending, and the next startup replays and acknowledges
 	// it. A reset would not help: block assembly is already at this block, so it acknowledges nothing.
 	if !deferDrain && len(conflictingNodes) > 0 {
+		failpoint.Inject(failpoint.BlockAssemblyConflictBeforeAck)
+
 		if ackErr := utxostore.CompleteConflictIntentsForBlock(ctx, stp.utxoStore, *block.Hash()); ackErr != nil {
 			stp.logger.Errorf("[moveForwardBlock][%s] conflict WAL acknowledgement failed after commit; the intent stays pending until startup recovery: %v", block.String(), ackErr)
 		}
@@ -9808,6 +9815,11 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 	}
 
 	stp.logger.Debugf("[SubtreeProcessor][%s] height %d storeCoinbaseTx %s blockID %d", block.Header.Hash().String(), blockHeight, block.CoinbaseTx.TxIDChainHash().String(), block.ID)
+
+	if failpoint.Fails(failpoint.BlockAssemblyCoinbaseWriteLost) {
+		stp.logger.Warnf("[SubtreeProcessor][%s] coinbase utxos at height %d not written: failpoint %s", block.Header.Hash().String(), blockHeight, failpoint.BlockAssemblyCoinbaseWriteLost)
+		return nil
+	}
 
 	createOpts := []utxostore.CreateOption{
 		utxostore.WithCreateOnly(),
