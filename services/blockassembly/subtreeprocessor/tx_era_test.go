@@ -76,7 +76,7 @@ func (f txEraFixture) requireOnlyAdmitted(t *testing.T, stp *SubtreeProcessor) {
 
 // TestTxEra_DequeueDropsOtherRulesAndDescendants pins the queue path: a tx tagged
 // with a height under other consensus rules than the next block's is dropped at dequeue,
-// and so is every queued descendant of it, even when the descendant is in a later batch.
+// and so is every queued descendant of it, and the drop asks block assembly for the reload that rechecks it.
 func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -108,6 +108,162 @@ func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 
 	f.requireOnlyAdmitted(t, stp)
+	require.True(t, stp.TakeTxEraRecheckRequested(), "a tx validated under an earlier era's rules asks for a recheck")
+	require.False(t, stp.TakeTxEraRecheckRequested(), "taking the request clears it")
+}
+
+// TestTxEra_DequeueReadsTheRecheckVerdicts pins which dequeue drops ask block assembly for a
+// recheck: only one below the era with no verdict. A late copy of a transaction the recheck passed,
+// or one already in the template, is admitted, so its descendants are not dropped with it.
+func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
+	tests := []struct {
+		name string
+		// height is the dequeued parent's; passed, failed and held its verdict for the era; inMap
+		// that the template holds it already.
+		height        uint32
+		passed        bool
+		failed        bool
+		held          bool
+		inMap         bool
+		wantAdmitted  bool
+		wantRequested bool
+	}{
+		{name: "below the era, no verdict: dropped, recheck asked", height: 99, wantRequested: true},
+		{name: "above the era: dropped, no recheck", height: 250},
+		{name: "below the era, refused: dropped, not asked again", height: 99, failed: true},
+		{name: "below the era, passed: a late copy is admitted", height: 99, passed: true, wantAdmitted: true},
+		{name: "below the era, held for block assembly's probe: dropped, not asked again", height: 99, held: true},
+		{name: "below the era, in the template: a late copy is admitted", height: 99, inMap: true, wantAdmitted: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp := newTestSubtreeProcessorForDequeueStaleness(t, t.Context())
+			stp.SetTxEra(150)
+
+			f := newTxEraFixture()
+
+			gen := stp.TxEraVerdicts().NextGen(100)
+
+			switch {
+			case tt.passed || tt.failed:
+				stp.TxEraVerdicts().Record(100, gen, f.parent, tt.passed)
+			case tt.held:
+				stp.TxEraVerdicts().Hold(100, gen, f.parent)
+			}
+
+			if tt.inMap {
+				stp.currentTxMap.Set(f.parent, &subtreepkg.TxInpoints{})
+			}
+
+			batch := &TxBatch{
+				nodes:            []subtreepkg.Node{{Hash: f.parent}, {Hash: f.child}},
+				txInpoints:       []*subtreepkg.TxInpoints{{}, inpointsWithParent(f.parent)},
+				validatedHeights: []uint32{tt.height, 150},
+			}
+
+			stp.filterTxEra([]*TxBatch{batch})
+
+			if tt.wantAdmitted {
+				require.Len(t, batch.nodes, 2, "the transaction and its child are admitted")
+			} else {
+				require.Empty(t, batch.nodes, "the transaction and its child are dropped")
+			}
+
+			require.Equal(t, tt.wantRequested, stp.TakeTxEraRecheckRequested())
+		})
+	}
+
+	t.Run("verdicts are per era and pruned to the transactions the last reload met", func(t *testing.T) {
+		var v TxEraVerdicts
+
+		a, b, c := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}
+
+		v.Record(100, 0, a, true)
+		require.Zero(t, v.Len(), "no reload started an era: nothing is recorded")
+
+		gen := v.NextGen(100)
+		v.Record(100, gen, a, true)
+		v.Record(100, gen, b, false)
+		v.Record(100, gen, c, true)
+
+		ok, seen := v.Lookup(100, a)
+		require.True(t, ok && seen)
+
+		_, seen = v.Lookup(200, a)
+		require.False(t, seen, "another era has no verdicts")
+
+		// the next reload meets b, and records c again
+		next := v.NextGen(100)
+
+		ok, known := v.Mark(100, next, b)
+		require.True(t, known)
+		require.False(t, ok)
+
+		_, known = v.Mark(100, next, chainhash.Hash{4})
+		require.False(t, known, "no verdict to mark")
+
+		v.Record(100, next, c, true)
+		v.Prune(100, next)
+		require.Equal(t, 2, v.Len(), "a, not met, is forgotten")
+
+		_, seen = v.Lookup(100, a)
+		require.False(t, seen)
+
+		// writes for another era than the latest reload's are dropped, and leave its verdicts
+		v.Record(200, next, a, true)
+		v.Hold(200, next, a)
+		require.False(t, v.Resolve(200, b, true))
+		v.Prune(200, next)
+		require.Equal(t, 2, v.Len())
+
+		v.Prune(200, v.NextGen(200))
+		require.Zero(t, v.Len(), "a new era starts empty")
+	})
+
+	t.Run("a held verdict: seen by the dequeue, unknown to a reload, resolved by the probe", func(t *testing.T) {
+		var v TxEraVerdicts
+
+		held, other := chainhash.Hash{1}, chainhash.Hash{2}
+		gen := v.NextGen(100)
+		v.Hold(100, gen, held)
+
+		ok, seen := v.Lookup(100, held)
+		require.True(t, seen && !ok, "the dequeue drops a late copy without asking")
+
+		_, known := v.Mark(100, gen, held)
+		require.False(t, known, "a reload checks it again")
+
+		require.False(t, v.Resolve(100, other, true), "only a held one is resolved")
+
+		// a reload starts while the probe checks: the probe's pass is stamped as that reload, so
+		// its prune keeps it
+		next := v.NextGen(100)
+		require.True(t, v.Resolve(100, held, true))
+		v.Prune(100, next)
+
+		ok, seen = v.Lookup(100, held)
+		require.True(t, ok && seen)
+		require.False(t, v.Resolve(100, held, false), "resolved once")
+	})
+
+	t.Run("a reload takes the recheck request before its scan, and a failed one puts it back", func(t *testing.T) {
+		stp := newTestSubtreeProcessorForDequeueStaleness(t, t.Context())
+
+		stp.txEraRecheckRequested.Store(true)
+		finish := stp.RestartDroppedTxs()
+		require.False(t, stp.TakeTxEraRecheckRequested(), "taken by the reload, which meets it")
+
+		// a dequeue after the reload's scan asks again: it stays for block assembly
+		stp.txEraRecheckRequested.Store(true)
+		finish(true)
+		require.True(t, stp.TakeTxEraRecheckRequested())
+
+		stp.txEraRecheckRequested.Store(true)
+		finish = stp.RestartDroppedTxs()
+		finish(false)
+		require.True(t, stp.TakeTxEraRecheckRequested(), "a failed reload met nothing")
+	})
 }
 
 // TestTxEra_ReloadDropsOtherRulesAndDescendants pins the reload path: an unmined tx is
@@ -211,15 +367,21 @@ func TestTxEra_BlockMovementDrainDropsOtherRulesAndDescendants(t *testing.T) {
 // TestTxEra_MoveBackKeepsOutABlockUnderOtherRules pins the reorg path: a block moved back
 // returns its transactions to the template, and they were validated at its height. A
 // block below the next block's rules (a reorg that keeps the next height past an
-// activation height) must not return them.
+// activation height) must not return them, and asks for the recheck that can, unless rechecked.
 func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		blockHeight uint32
 		returned    bool
+		// verdict is the recheck's for the block's transactions: nil none, else whether they passed.
+		verdict   *bool
+		requested bool
 	}{
-		{"block under the next block's rules", 150, true},
-		{"block below Genesis, next block past it", 99, false},
+		{name: "block under the next block's rules", blockHeight: 150, returned: true},
+		{name: "block below Genesis, next block past it", blockHeight: 99, requested: true},
+		{name: "block above the era, after a reorg to a lower tip", blockHeight: 250},
+		{name: "block below Genesis, its transactions rechecked and passed", blockHeight: 99, verdict: new(true), returned: true},
+		{name: "block below Genesis, its transactions rechecked and refused", blockHeight: 99, verdict: new(false)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stp := newTestSubtreeProcessorForDequeueStaleness(t, context.Background())
@@ -247,6 +409,12 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 			_, _ = utxoStore.Create(t.Context(), coinbaseTx, 0)
 			stp.InitCurrentBlockHeader(blockHeader)
 
+			if tt.verdict != nil {
+				for _, node := range st.Nodes[1:] {
+					stp.TxEraVerdicts().Record(100, stp.TxEraVerdicts().NextGen(100), node.Hash, *tt.verdict)
+				}
+			}
+
 			// A child of one of the block's transactions, already in the template: if its
 			// parent is kept out, it must go too.
 			child := chainhash.HashH([]byte("tx-era-template-child-of-moved-back"))
@@ -270,6 +438,7 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 			_, ok := stp.currentTxMap.Get(child)
 			require.Equal(t, tt.returned, ok, "the template child of a moved-back transaction")
 			require.Equal(t, tt.returned, templateHolds(stp, child), "the template child of a moved-back transaction")
+			require.Equal(t, tt.requested, stp.TakeTxEraRecheckRequested(), "a recheck is asked for")
 		})
 	}
 }

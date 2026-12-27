@@ -48,6 +48,15 @@ type MockSubtreeProcessor struct {
 	// DrainResetRequested backs TakeDrainResetRequested the same way.
 	DrainResetRequested atomic.Bool
 
+	// TxEraRecheckRequested backs TakeTxEraRecheckRequested the same way.
+	TxEraRecheckRequested atomic.Bool
+
+	// Verdicts backs TxEraVerdicts.
+	Verdicts TxEraVerdicts
+
+	// Era is what TxEra returns, lowest and highest height; nil means no era. SetTxEra leaves it.
+	Era atomic.Pointer[[2]uint32]
+
 	// reorgTipSeenAt is the WithTipSeenAt time the last Reorg call carried, nil before any call.
 	reorgTipSeenAt atomic.Pointer[time.Time]
 }
@@ -112,6 +121,16 @@ func (m *MockSubtreeProcessor) TakeResetRequested() bool {
 // TakeDrainResetRequested implements Interface.TakeDrainResetRequested.
 func (m *MockSubtreeProcessor) TakeDrainResetRequested() bool {
 	return m.DrainResetRequested.Swap(false)
+}
+
+// TxEraVerdicts implements Interface.TxEraVerdicts.
+func (m *MockSubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
+	return &m.Verdicts
+}
+
+// TakeTxEraRecheckRequested implements Interface.TakeTxEraRecheckRequested.
+func (m *MockSubtreeProcessor) TakeTxEraRecheckRequested() bool {
+	return m.TxEraRecheckRequested.Swap(false)
 }
 
 func (m *MockSubtreeProcessor) GetCurrentBlockHeader() *model.BlockHeader {
@@ -254,17 +273,30 @@ func (m *MockSubtreeProcessor) AddBatch(nodes []subtree.Node, txInpoints []*subt
 // SetTxEra implements Interface.SetTxEra. A no-op, so tests need no expectation for it.
 func (m *MockSubtreeProcessor) SetTxEra(uint32) {}
 
-// TxEra implements Interface.TxEra: no era, so nothing is ever reset for one.
+// TxEra implements Interface.TxEra: the range in Era, or no era while it is nil, so nothing is
+// reset for one.
 func (m *MockSubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
-	return 0, 0, false
+	era := m.Era.Load()
+	if era == nil {
+		return 0, 0, false
+	}
+
+	return era[0], era[1], true
 }
 
 // NothingToReload implements Interface.NothingToReload: never, so a rules change reloads.
 func (m *MockSubtreeProcessor) NothingToReload() bool { return false }
 
-// RestartDroppedTxs implements Interface.RestartDroppedTxs. A no-op.
+// RestartDroppedTxs implements Interface.RestartDroppedTxs: it takes TxEraRecheckRequested, and
+// puts it back when the reload fails.
 func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
-	return func(bool) {}
+	requested := m.TxEraRecheckRequested.Swap(false)
+
+	return func(reloaded bool) {
+		if !reloaded && requested {
+			m.TxEraRecheckRequested.Store(true)
+		}
+	}
 }
 
 // RecordReloadCap implements Interface.RecordReloadCap. A no-op.
