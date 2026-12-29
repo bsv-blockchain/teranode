@@ -39,6 +39,12 @@ type blockToDelete struct {
 // preflight validates gates, resolves the target height, and enumerates the
 // block rows that will be deleted.
 func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
+	// 0. No rewind at lanes, with NO override. A mined transaction there keeps its unmined mark and
+	// names no block above the checkpoint, so phase 1 would delete ones that surviving blocks hold.
+	if e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil, errors.NewProcessingError("a rewind cannot run at utxostore_laneMigration=lanes: mined transactions do not record their block there, so it would delete transactions the remaining blocks need; there is no override, and a node that needs a rewind at lanes has to be reset")
+	}
+
 	// 1. FSM state check.
 	fsmState, err := e.blockchainStore.GetFSMState(ctx)
 	if err != nil {
