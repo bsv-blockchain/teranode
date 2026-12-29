@@ -907,3 +907,44 @@ func rejectSent(t *testing.T, peer *peerpkg.Peer, rec *peerMsgRecorder, hash cha
 
 	return rec.wasRejected(hash)
 }
+
+// The reject a peer gets for a block that block validation judged invalid names the reason. The
+// verdicts are shapes block validation returns on the legacy route.
+func TestSyncManager_ARejectedParkedBlockTellsThePeerWhy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		verdict error
+		want    string
+	}{
+		// model.Block checkCoinbaseRules on a merkle-bound body (Block.go, bindErr).
+		"coinbase rule": {errors.NewBlockInvalidError("[BLOCK][%s] coinbase breaks a transaction rule: %s", "x", "bad-txns-vout-empty"), "bad-txns-vout-empty"},
+		// A script failure in a sink-bound subtree list (ValidateBlockWithOptions).
+		"script failure": {inBlock(gobdkVerdict("Script evaluated without error but finished with a false/empty top stack element")), "blk-bad-inputs"},
+		"unclassified":   {errors.NewBlockInvalidError("this block is not one we can take"), "block rejected"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newParkWiringHarnessInState(t, true, blockchain2.FSMStateRUNNING)
+
+			child := h.blocks[1].MsgBlock().BlockHash()
+			h.validation.failOnce(child, tc.verdict)
+
+			require.NoError(t, h.deliver(t, 1))
+			h.sm.parkCommits = make(chan parkCommit, parkSweepRPCBudget)
+			require.NoError(t, h.deliver(t, 0))
+			h.drainOneParkCommit(t)
+
+			require.True(t, WaitUntil(func() bool { return h.rec.wasRejected(child) }, 5*time.Second), "the peer must be told")
+			require.Equal(t, tc.want, h.rec.rejectReason(child))
+		})
+	}
+}
+
+// A disposition with no reason set sends the generic reason; one with a reason sends it as is.
+func TestParkDisposition_WireRejectReason(t *testing.T) {
+	require.Equal(t, defaultBlockRejectReason, parkDisposition{}.wireRejectReason())
+	require.Equal(t, defaultBlockRejectReason, parkDispositionBlockInvalid.wireRejectReason(),
+		"a table row carries no reason of its own")
+
+	d := parkDispositionBlockInvalid
+	d.rejectReason = "bad-cb-amount"
+	require.Equal(t, "bad-cb-amount", d.wireRejectReason())
+}
