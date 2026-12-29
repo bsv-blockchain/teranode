@@ -760,7 +760,7 @@ flowchart TD
     C -- yes --> MF[Move forward]
     C -- no --> D{Stronger competing chain?}
     D -- no --> WAIT[Out-of-order or weaker:<br/>defer until stronger signal]
-    D -- yes --> E{(Depth >= coinbase maturity<br/>AND height > 1000)<br/>OR depth >= UTXO retention (BA-REORG-006)?}
+    D -- yes --> E{"(Depth >= coinbase maturity<br/>AND height > 1000)<br/>OR depth >= UTXO retention (BA-REORG-006)?"}
     E -- yes --> RESET[Full reset]
     E -- no --> REORG[Reorg in place]
     MF --> RUN[Resume assembly]
