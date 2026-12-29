@@ -59,7 +59,10 @@ var spendJournalHashWays = 1
 // the spent parent outputs can still be read, from the journal or the parent's body: about 288
 // blocks at the default retention, longer with a longer journal. A resubmission older than that is
 // refused by the parent-output read either way. At the lanes stage the pruner can also retire a
-// mined transaction's identity row (retireBatch), and the lookup then misses it. At mainnet heights
+// mined transaction's identity row (retireBatch). The lookup then answers from what is left of it
+// that it reads (a containment row in its first read's recent range, its unspent coins, the undo
+// copies of its spent ones or a preserved copy), and misses without them, even while an older
+// containment row remains. At mainnet heights
 // near 876,000 a 288-block partition holds about 36 GB, so the 1440-block journal was 214 GB and
 // filled a disk on 2026-09-27.
 //

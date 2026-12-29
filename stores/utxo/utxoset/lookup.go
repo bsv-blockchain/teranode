@@ -1260,8 +1260,8 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 	return nil
 }
 
-// readUTXOFacts is the last step: a transaction nothing else knows about, answered from one of
-// its own live UTXOs.
+// readUTXOFacts is step 2: a transaction with no identity row and no containment in the first
+// tier, answered from one of its own live UTXOs.
 //
 // What comes back is deliberately thin. The UTXO carries its block and nothing about the
 // transaction's fee, size, inputs or subtree position, which is exactly what a pruned SV Node
@@ -1274,7 +1274,7 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 //
 // At utxostore_laneMigration lanes I1 does not hold, and a UTXO at (0,0) answers, with no block.
 // Nothing writes a block onto the UTXOs of a transaction mined above the checkpoint there, so once
-// the pruner deletes a settled transaction's identity row by the lane rule (a change still to come),
+// the pruner deletes a settled transaction's identity row by the lane rule (retireAndCarry),
 // its UTXOs stay at (0,0) with no identity row. The lane rows say which block mined it.
 // The statement checks for the identity row itself (heldCoin), so a create that commits after
 // the identity read is returned for the second tier instead of answering.
@@ -1349,9 +1349,8 @@ func (s *Store) probeZeroUndoCopies(ctx context.Context, hashes []chainhash.Hash
 	return hits, nil
 }
 
-// readSpentParents is the step past the last one: a transaction with no identity row, no
-// tx_mined partition, no preserved copy and no live UTXO, answered from the journal row its
-// last spend left behind.
+// readSpentParents is step 3: a transaction with no identity row, no containment in the first
+// tier and no live UTXO, answered from an undo copy of one of its spent outputs.
 //
 // It answers exactly what readUTXOFacts answers, and it has to, because the two are the same
 // claim from two sources: this transaction was mined in this block and the store no longer
