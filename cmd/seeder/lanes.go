@@ -33,7 +33,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Lane positions for a seed, at utxostore_laneMigration shadow.
+// Lane positions for a seed, at utxostore_laneMigration shadow or lanes.
 //
 // The seeder gives every record it imports a lane position (util/lane), and writes map rows for
 // every block of the snapshot's main chain. A .utxo-set file is sorted by txid, so a block's records
