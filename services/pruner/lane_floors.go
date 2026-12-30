@@ -154,7 +154,7 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 		return
 	}
 
-	client := boundedFloorClient{s.blockchainClient}
+	client := newBoundedFloorClient(s.blockchainClient)
 
 	// Read before any floor or row, so a late row insert after any of those reads changes it.
 	lateRows, err := client.LaneLateRows(ctx)
@@ -333,7 +333,7 @@ func (s *Server) checkEraFloors(ctx context.Context) {
 		return
 	}
 
-	client := boundedFloorClient{s.blockchainClient}
+	client := newBoundedFloorClient(s.blockchainClient)
 
 	fail := func(what string, err error) {
 		if ctx.Err() != nil {
@@ -520,23 +520,16 @@ func floorStoredBelow(ctx context.Context, client boundedFloorClient, height uin
 	return false, nil
 }
 
-// boundedFloorClient gives each call of the floor run at most laneFloorCallTimeout.
+// boundedFloorClient gives each call of the floor run at most laneFloorCallTimeout: the calls
+// lanereader.FloorSource has come from lanereader.BoundedFloorSource, the others are its own.
 type boundedFloorClient struct {
+	lanereader.BoundedFloorSource
 	c blockchain.ClientI
 }
 
-func (b boundedFloorClient) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockHeader(ctx, blockHash)
-}
-
-func (b boundedFloorClient) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockHeaders(ctx, blockHash, numberOfHeaders)
+// newBoundedFloorClient bounds each call to c by laneFloorCallTimeout as it is now.
+func newBoundedFloorClient(c blockchain.ClientI) boundedFloorClient {
+	return boundedFloorClient{BoundedFloorSource: lanereader.BoundedFloorSource{Source: c, Timeout: laneFloorCallTimeout}, c: c}
 }
 
 func (b boundedFloorClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
@@ -551,62 +544,6 @@ func (b boundedFloorClient) GetBlockHeadersByHeight(ctx context.Context, startHe
 	defer cancel()
 
 	return b.c.GetBlockHeadersByHeight(ctx, startHeight, endHeight)
-}
-
-func (b boundedFloorClient) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockByID(ctx, id)
-}
-
-func (b boundedFloorClient) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
-}
-
-func (b boundedFloorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRows(ctx, blockID)
-}
-
-func (b boundedFloorClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneFloorAnchors(ctx, minAnchorHeight)
-}
-
-func (b boundedFloorClient) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneFloor(ctx, laneNum, anchorBlockID)
-}
-
-func (b boundedFloorClient) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.NewestLaneFloors(ctx, belowHeight)
-}
-
-func (b boundedFloorClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRowsEndingAboveFloors(ctx, bounds)
-}
-
-func (b boundedFloorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 func (b boundedFloorClient) LaneLateRows(ctx context.Context) (uint64, error) {

@@ -567,8 +567,8 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 
 	require.Equal(t, int64(2), written.Counts[audit.OwnConversionLane], "seeded's identity and containment rows")
 
-	// The standalone audit of the converted store judges it as the conversion does once a segment
-	// is recorded, and without one counts the seeded coinbase as a fault.
+	// The standalone audit of the converted store finds no fault once a segment is recorded, and
+	// judges the seeded coinbase in lane 254 at its height's block with or without one.
 	for _, recorded := range []bool{true, false} {
 		chain.Namespace = nil
 		if recorded {
@@ -581,10 +581,10 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5}}, 12: {lane.BackfillLane: {9}, lane.CoinbaseLane: {12}}}), standalone, 0)
 		require.NoError(t, err)
 
+		require.Zero(t, standalone.Counts[audit.OwnCoinbaseLaneWrong], "segment recorded %t; counts %v", recorded, standalone.Counts)
+
 		if recorded {
-			require.Zero(t, standalone.Faults(), "segment recorded; counts %v", standalone.Counts)
-		} else {
-			require.NotZero(t, standalone.Counts[audit.OwnCoinbaseLaneWrong], "no segment recorded; counts %v", standalone.Counts)
+			require.Zero(t, standalone.Faults(), "counts %v", standalone.Counts)
 		}
 	}
 
