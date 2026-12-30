@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConformance(t *testing.T) {
@@ -42,6 +43,35 @@ func TestConformance(t *testing.T) {
 		tests.SpendAndCreateInvalidOptions(t, newTestStore(t))
 	})
 	t.Run("set mined with spent", func(t *testing.T) { tests.SetMinedWithSpent(t, newTestStore(t)) })
+	t.Run("create returns written state", func(t *testing.T) { tests.CreateReturnsWrittenState(t, newTestStore(t)) })
+	t.Run("set conflicting after create", func(t *testing.T) { tests.SetConflictingAfterCreate(t, newTestStore(t)) })
+	t.Run("partial spend rollback", func(t *testing.T) { tests.PartialSpendRollbackFor(t, newTestStore(t), tests.AtomicSpends) })
+	t.Run("delete then unspend restores parent", func(t *testing.T) { tests.DeleteThenUnspendRestoresParent(t, newTestStore(t)) })
+	t.Run("delete then unspend restores parent paginated", func(t *testing.T) {
+		store := newTestStore(t)
+		tests.DeleteThenUnspendRestoresParentPaginated(t, store, int(store.pageSize))
+	})
+	t.Run("quick path create spend mined", func(t *testing.T) { tests.QuickPathCreateSpendMinedSemantics(t, newTestStore(t)) })
+	t.Run("absent record observables", func(t *testing.T) { tests.AbsentRecordObservables(t, newTestStore(t)) })
+	t.Run("reverse keeps the winner when the counter has no body", func(t *testing.T) {
+		tests.ReverseKeepsTheWinnerWhenTheCounterHasNoBody(t, newTestStore(t))
+	})
+	t.Run("sanity", func(t *testing.T) { tests.Sanity(t, newTestStore(t)) })
+	t.Run("stuck locked flag", func(t *testing.T) { tests.StuckLockedFlag(t, t.Context(), newTestStore(t)) })
+	t.Run("mined then spend all prunes", func(t *testing.T) {
+		ResetPrunerServiceForTests()
+		t.Cleanup(ResetPrunerServiceForTests)
+
+		store := newTestStore(t)
+
+		svc, err := store.GetPrunerService()
+		require.NoError(t, err)
+
+		svc.Start(t.Context())
+		tests.MinedThenSpendAllPrunes(t, store, svc)
+	})
+	// StuckLockedFlagByLaneRow, LanePosition* and LaneStrict* do not apply. This store keeps no lane
+	// position, and the factory refuses to open it with lanes enabled.
 }
 
 func TestConflictRecoveryConformance(t *testing.T) {
@@ -100,6 +130,7 @@ func TestSpendAndCreateMultiConformance(t *testing.T) {
 	t.Run("a parent in the list exists", func(t *testing.T) { tests.SpendAndCreateMultiParentExists(t, newTestStore(t)) })
 	t.Run("a refusal writes nothing", func(t *testing.T) { tests.SpendAndCreateMultiRefusalWritesNothing(t, newTestStore(t)) })
 	t.Run("repeat at every cut point", func(t *testing.T) { tests.SpendAndCreateMultiRepeatAtCutPoints(t, newTestStore(t)) })
+	t.Run("repeat at every cut point, atomic", func(t *testing.T) { tests.SpendAndCreateMultiRepeatAtCutPointsAtomic(t, newTestStore(t)) })
 	t.Run("refusals", func(t *testing.T) { tests.SpendAndCreateMultiRefusals(t, newTestStore(t)) })
 	t.Run("an empty list", func(t *testing.T) { tests.SpendAndCreateMultiEmptyList(t, newTestStore(t)) })
 	t.Run("levels parallel and ordered", func(t *testing.T) { tests.SpendAndCreateMultiLevelsParallelAndOrdered(t, newTestStore(t)) })
