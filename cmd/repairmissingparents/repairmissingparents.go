@@ -844,23 +844,77 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 		return fail(OutcomeFailed, "verify: %v", err)
 	}
 
-	// A parent with local unmined children is all spent and mined after the rebuild, so
-	// it gets a delete-at-height and would re-enter the race with the pruner that
+	// A parent with local unmined children gets a delete-at-height as soon as all its
+	// outputs are spent, now or later, and would re-enter the race with the pruner that
 	// removed it. Preserve it the way the pruner preserves the parents of old unmined
-	// transactions. This runs after the replays, because a spend clears the bin.
+	// transactions.
 	if len(r.localSpends[parent]) > 0 {
 		until := currentHeight + r.preserveBlocks
 
-		if err := r.store.PreserveTransactions(ctx, []chainhash.Hash{parent}, until); err != nil {
+		note, err := r.preserve(ctx, parent, until)
+		if err != nil {
 			return fail(OutcomeFailed, "preserve: %v", err)
 		}
 
-		res.Detail = joinDetail(res.Detail, fmt.Sprintf("preserved until height %d", until))
+		res.Detail = joinDetail(res.Detail, note)
 	}
 
 	res.Outcome = OutcomeRepaired
 
 	return res
+}
+
+// preserve keeps the parent from pruning until the given height and returns the report
+// note. The store's preserve writes only to a record that already has a delete-at-height,
+// which a parent with an unspent output does not, and reports no error when it skips one.
+// On Aerospike the bin is therefore read back, set directly when it is missing, and read
+// back again. Any other store offers no way to check, so the note claims only the request.
+func (r *Repairer) preserve(ctx context.Context, parent chainhash.Hash, until uint32) (string, error) {
+	if err := r.store.PreserveTransactions(ctx, []chainhash.Hash{parent}, until); err != nil {
+		return "", err
+	}
+
+	ps, ok := r.paginated()
+	if !ok {
+		return fmt.Sprintf("preservation requested until height %d; this store skips a parent that is not fully spent", until), nil
+	}
+
+	key, aErr := aerospike.NewKey(ps.GetNamespace(), ps.GetName(), parent[:])
+	if aErr != nil {
+		return "", errors.NewProcessingError("record key for %s", parent.String(), aErr)
+	}
+
+	preserved := func() (bool, error) {
+		rec, aErr := ps.GetClient().Get(util.GetAerospikeReadPolicy(r.settings), key, fields.PreserveUntil.String())
+		if aErr != nil {
+			return false, errors.NewStorageError("read back preserveUntil", aErr)
+		}
+
+		got, _ := rec.Bins[fields.PreserveUntil.String()].(int)
+
+		return got == int(until), nil
+	}
+
+	done, err := preserved()
+	if err != nil {
+		return "", err
+	}
+
+	if !done {
+		if _, aErr := ps.GetClient().Execute(util.GetAerospikeWritePolicy(r.settings, 0), key, teranode_aerospike.LuaPackage, "preserveUntil", aerospike.NewIntegerValue(int(until))); aErr != nil {
+			return "", errors.NewStorageError("set preserveUntil", aErr)
+		}
+
+		if done, err = preserved(); err != nil {
+			return "", err
+		}
+
+		if !done {
+			return "", errors.NewStorageError("preserveUntil is not %d after the write", until)
+		}
+	}
+
+	return fmt.Sprintf("preserved until height %d", until), nil
 }
 
 // rollbackTimeout bounds the rollback, which runs on a context detached from the

@@ -2005,7 +2005,7 @@ func TestRebuiltParentWithLocalChildIsPreserved(t *testing.T) {
 
 	res := runOne(t, r)
 	require.Equal(t, OutcomeRepaired, res.Outcome, res.Detail)
-	require.Contains(t, res.Detail, "preserved until height")
+	require.Contains(t, res.Detail, "preservation requested until height")
 	store.AssertExpectations(t)
 }
 
@@ -2581,6 +2581,48 @@ func TestIntegration_RepairRestoresPrunedParentExactly(t *testing.T) {
 	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
 	_, err = store.Get(ctx, f.minedChild.TxIDChainHash(), fields.BlockIDs)
 	require.ErrorIs(t, err, errors.ErrTxNotFound, "the pruned child must not come back")
+}
+
+// The store's own preserve skips a parent that is not fully spent, and returns no error.
+// Such a parent gets a delete-at-height once its last output is spent, so it must be
+// preserved here too.
+func TestIntegration_ParentWithAnUnspentOutputIsPreserved(t *testing.T) {
+	client, store := startAerospike(t)
+	ctx := context.Background()
+
+	extra, err := bscript.NewP2PKHFromAddress(payAddress)
+	require.NoError(t, err)
+
+	f := newFixture(t, &bt.Output{Satoshis: 500, LockingScript: extra})
+
+	require.NoError(t, store.SetBlockHeight(f.blockHeight))
+
+	_, _, err = store.SpendAndCreate(ctx, f.parent, f.blockHeight, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{
+		BlockID: f.blockID, BlockHeight: f.blockHeight, SubtreeIdx: 3, OnLongestChain: true,
+	}))
+	require.NoError(t, err)
+
+	for _, child := range []*bt.Tx{f.minedChild, f.unminedChild} {
+		_, _, err = store.SpendAndCreate(ctx, child, f.blockHeight+1)
+		require.NoError(t, err)
+	}
+
+	items := peerItemsFromStore(t, store, f.parent)
+	require.Equal(t, statusOK, items[2].Status)
+	require.NoError(t, store.Delete(ctx, f.parent.TxIDChainHash()))
+
+	r, out := newIntegrationRepairer(t, store, idleChain(t, f), f.peerServer(t, items).URL, Options{Scan: true})
+
+	report, err := r.Run(ctx)
+	require.NoError(t, err, out.String())
+	require.Equal(t, OutcomeRepaired, report.Results[0].Outcome, report.Results[0].Detail)
+
+	until := f.blockHeight + tipAbove + r.preserveBlocks
+	require.Contains(t, report.Results[0].Detail, fmt.Sprintf("preserved until height %d", until))
+
+	bins := readBins(t, client, store, f.parent.TxIDChainHash())
+	require.EqualValues(t, until, bins[fields.PreserveUntil.String()])
+	require.Nil(t, bins[fields.DeleteAtHeight.String()])
 }
 
 // spendHeights decodes the spendHeights bin: four little-endian bytes per output.
