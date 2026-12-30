@@ -23,8 +23,8 @@ import (
 // A pooled transaction is over the cap when its lane position is below its lane's cap grant
 // (lane.CapGrant) for the block the pool sits on: the cap height is that block's height less
 // utxostore_unminedTxRetention, and a position below the cap grant was taken below the cap height.
-// The test is position only. A lane whose cap grant does not exist, or whose grants could not be
-// read, caps nothing.
+// The test is position only. A lane whose cap starts at lane.FirstPosition, or whose grants could
+// not be read, caps nothing.
 //
 // Each block that holds transactions already copies every pooled transaction, with its lane
 // position, into a fresh tx map (processRemainderTxHashes, processOwnBlockSubtreeNodes). The test is

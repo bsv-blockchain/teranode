@@ -1847,11 +1847,17 @@ func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.G
 	}
 
 	for _, g := range c.Grants {
+		// a lane capped whole has no hand-out time, which travels as 0: a zero time has no UnixNano
+		var handedAtNanos int64
+		if !g.HandedAt.IsZero() {
+			handedAtNanos = g.HandedAt.UnixNano()
+		}
+
 		resp.Grants = append(resp.Grants, &blockchain_api.LaneCapGrant{
 			Lane:          uint32(g.Lane),
 			First:         g.First,
 			Height:        g.Height,
-			HandedAtNanos: g.HandedAt.UnixNano(),
+			HandedAtNanos: handedAtNanos,
 		})
 	}
 

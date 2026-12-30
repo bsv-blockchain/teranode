@@ -27,19 +27,20 @@ import (
 // the blockchain database first stored a block at or above it, on any chain (lane.Cap). Before the
 // cap time the tip was below the cap height. In each lane, the cap grant is the grant two before the
 // lane's first grant handed out at or after the cap time, or the lane's second-newest grant when it
-// has none (lane.CapGrant). A grant is used until it is used up, however old, but every position of a
-// grant is taken before the grant two after it is asked for, so a record whose position is below its
-// lane's cap grant was created below the cap height, whatever the tip did after, and is dropped as
-// capped. A lane with fewer grants caps nothing, and so does a lane with no readable grant: one with
-// no hand-out, only a seed's (lane.SeedHolderPrefix), or hand-outs that could not be read, which the
-// run counts. When no lane has a hand-out other than a seed's and none is unknown, no record can be
-// kept, and the run reads nothing. Otherwise Aerospike's window starts at the cap time, or at the
-// earliest hand-out of the cap grants when that is later and no lane is unknown, since a record of a
-// grant is created after the grant was handed out; utxoset's is every record whose body is still on
-// disk, since one created below the cap height at a position its cap grant does not cap can still be
-// waiting. A sampled transaction of today's pool the window did not read counts as no position when
-// it has none; as capped when its position is below its lane's cap grant or it was created before the
-// cap time; and as not read otherwise.
+// has none, and a lease that closed before the cap time can cut higher (lane.CapGrant). A grant is
+// used until it is used up or its lease closes, however old, but every position of a grant is taken
+// before the grant two after it is asked for, so a record whose position is below its lane's cap
+// grant was created below the cap height, whatever the tip did after, and is dropped as capped. A
+// lane with fewer grants, none of a lease closed before the cap time, caps nothing, and so does a
+// lane with no readable grant: one with no hand-out, only a seed's (lane.SeedHolderPrefix), or
+// hand-outs that could not be read, which the run counts. When no lane has a hand-out other than a
+// seed's and none is unknown, no record can be kept, and the run reads nothing. Otherwise Aerospike's
+// window starts at the earliest hand-out of the cap grants, before or after the cap time, since a
+// record at a position its cap grant does not cap was written after that hand-out; it starts at the
+// cap time when a lane is unknown or every lane is capped whole, and no later than that when one is. utxoset's is every record whose body is still on disk, since one created
+// below the cap height at a position its cap grant does not cap can still be waiting. A sampled
+// transaction of today's pool the window did not read counts as no position when it has none; as
+// capped when its position is below its lane's cap grant; and as not read otherwise.
 
 const (
 	// laneRestartSampleTarget is about how many of today's kept transactions the hash comparison
@@ -122,14 +123,14 @@ const (
 	laneSampleBoth = "both"
 	// laneSampleLanesOnly: the window would keep it, today's reload did not. A disagreement.
 	laneSampleLanesOnly = "lanes_only"
-	// laneSampleTodayNotRead: in today's pool with a position the cap and the time rule keep, and not
-	// in the window. A disagreement: the window missed it.
+	// laneSampleTodayNotRead: in today's pool with a position the cap keeps, and not in the window. A
+	// disagreement: the window missed it.
 	laneSampleTodayNotRead = "today_only_not_read"
 	// laneSampleTodayMined: in today's pool, and the window read it as mined on the target's
 	// chain. A disagreement.
 	laneSampleTodayMined = "today_only_mined"
 	// laneSampleTodayCapped: in today's pool, judged capped, or not read with a position below its
-	// lane's cap grant or created before the cap time.
+	// lane's cap grant.
 	laneSampleTodayCapped = "today_only_capped"
 	// laneSampleTodayNoPosition: in today's pool with no lane position.
 	laneSampleTodayNoPosition = "today_only_no_position"
@@ -480,7 +481,7 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		deps.logger.Warnf("[laneRestart] the hand-outs of lanes %v could not be read: they cap nothing", c.Unknown)
 	}
 
-	j := &laneJudge{laneWindowJudge: laneWindowJudge{caps: caps}, t: t, floor: c.Time, laneSample: map[chainhash.Hash]laneTodayEntry{}}
+	j := &laneJudge{laneWindowJudge: laneWindowJudge{caps: caps}, t: t, laneSample: map[chainhash.Hash]laneTodayEntry{}}
 
 	if len(c.Grants) == 0 && len(c.Unknown) == 0 {
 		// No lane has a hand-out other than a seed's, whose records are all mined: no record can be
@@ -567,30 +568,43 @@ func runOutcome(ctx context.Context, otherwise string) string {
 	return otherwise
 }
 
-// laneWindowStart is where Aerospike's window starts: the cap time, or the earliest hand-out of the
-// cap grants when that is later and no lane is unknown. Every grant a lane's walk read, from its cap
-// grant up, was handed out at or after that grant's HandedAt, and a record of a grant is created
-// after the grant was handed out; a record below its lane's cap grant is capped wherever the window
-// starts. So on a freshly seeded node, whose cap block was stored before the first hand-out, the
-// window skips the seed's records, all last updated before it. Both times are the blockchain
-// database's clock, compared with the Aerospike server's.
+// laneWindowStart is where Aerospike's window starts: the earliest hand-out of the cap grants,
+// before or after the cap time. A record at a position its lane's cap grant does not cap holds a
+// position handed out at or after that grant's HandedAt, so it was written after it, however long it
+// has waited; a record below its lane's cap grant is capped wherever the window starts. A lane capped
+// whole has a zero HandedAt. Its next lease can open after the cap read passed the lane and write
+// before a hand-out the read then found in a later lane, so with such a lane the window starts no
+// later than the cap time. With a lane unknown, or no hand-out time, it starts at the cap time. On a
+// freshly seeded node the earliest hand-out is after the seed's records were last updated, so the
+// window skips them. Both times are the blockchain database's clock, compared with the Aerospike
+// server's.
 func laneWindowStart(c *lane.Cap) time.Time {
-	if len(c.Unknown) > 0 || len(c.Grants) == 0 {
+	if len(c.Unknown) > 0 {
 		return c.Time
 	}
 
-	earliest := c.Grants[0].HandedAt
-	for _, g := range c.Grants[1:] {
-		if g.HandedAt.Before(earliest) {
+	var (
+		earliest    time.Time
+		cappedWhole bool
+	)
+
+	for _, g := range c.Grants {
+		if g.HandedAt.IsZero() {
+			cappedWhole = true
+
+			continue
+		}
+
+		if earliest.IsZero() || g.HandedAt.Before(earliest) {
 			earliest = g.HandedAt
 		}
 	}
 
-	if earliest.After(c.Time) {
-		return earliest
+	if earliest.IsZero() || (cappedWhole && earliest.After(c.Time)) {
+		return c.Time
 	}
 
-	return c.Time
+	return earliest
 }
 
 // laneCapCoverage counts the target chain's blocks from fromHeight, the scan height, to
@@ -624,8 +638,6 @@ func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetH
 type laneJudge struct {
 	laneWindowJudge
 	t *laneRestartToday
-	// floor is the cap time: a record created before it was created below the cap height.
-	floor time.Time
 	// keptWithoutCapGrant counts kept records in a lane that caps nothing: one with no readable grant,
 	// or whose cap grant does not exist (First lane.FirstPosition).
 	keptWithoutCapGrant uint64
@@ -711,12 +723,7 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
-		// createdAt is stamped by the clock of the host that wrote the record, the floor by the
-		// blockchain database's clock, so skew between them can misjudge a record created within
-		// that skew of the cap time. It can then move an unread sampled transaction between the
-		// capped and not-read kinds, in the sample counts and the disagreement log. No record's
-		// verdict uses this comparison.
-		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
+		case j.capped(e.pos):
 			return laneSampleTodayCapped
 		}
 

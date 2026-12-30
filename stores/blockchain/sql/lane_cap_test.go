@@ -84,6 +84,78 @@ func setStoredAt(t *testing.T, s *SQL, hash *chainhash.Hash, at time.Time) {
 	require.Equal(t, int64(1), n)
 }
 
+// setClosedAt sets when a lease's close was recorded, as the engine stores it.
+func setClosedAt(t *testing.T, s *SQL, id lane.LeaseID, at time.Time) {
+	t.Helper()
+
+	var v any = at.UTC()
+	if s.engine != util.Postgres {
+		v = at.UTC().Format("2006-01-02 15:04:05.000")
+	}
+
+	res, err := s.db.ExecContext(context.Background(), `UPDATE lane_close SET closed_at = $1 WHERE lease_id = $2`, v, s.leaseParam(id))
+	require.NoError(t, err)
+
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), n)
+}
+
+// recordTestLeaseRows writes n hand-out rows of 10 positions from first for lease id, or for no
+// lease when id is nil, handed out at at.
+func recordTestLeaseRows(t *testing.T, s *SQL, l uint8, first uint64, n int, id *lane.LeaseID, at time.Time) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	var lease any
+	if id != nil {
+		lease = s.leaseParam(*id)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	for i := range n {
+		from := first + uint64(i)*10 //nolint:gosec // a test index
+		_, err = s.laneExec(ctx, tx, recordGrantSQL, int(l), lane.ToSigned(from), lane.ToSigned(min(from+9, lane.MaxPosition)), "test", int64(90), lease)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, tx.Commit())
+
+	for i := range n {
+		setHandedAt(t, s, l, first+uint64(i)*10, at.Add(time.Duration(i)*time.Second)) //nolint:gosec // a test index
+	}
+}
+
+// openTestLease opens a lease for holder with the chain tip at height.
+func openTestLease(t *testing.T, s *SQL, holder string, height uint32) (lane.LeaseID, lane.Grant) {
+	t.Helper()
+
+	req := leaseOpen(holder)
+	req.Height = height
+
+	id, g, _, err := s.OpenLaneLease(context.Background(), req)
+	require.NoError(t, err)
+
+	return id, g
+}
+
+// nextTestGrant takes lease id's grant after cur with the chain tip at height.
+func nextTestGrant(t *testing.T, s *SQL, id lane.LeaseID, cur lane.Grant, height uint32) lane.Grant {
+	t.Helper()
+
+	req := leaseRenew(id, cur)
+	req.WantGrant, req.CurrentLast, req.Height = true, cur.Last, height
+
+	g, granted, _, _, err := s.RenewLaneLease(context.Background(), req)
+	require.NoError(t, err)
+	require.True(t, granted)
+
+	return g
+}
+
 // storeCapBranch stores n blocks on parent, the first at height from, and returns them. branch
 // sets their timestamps, so blocks of two branches at one height differ.
 func storeCapBranch(t *testing.T, s *SQL, parent *chainhash.Hash, from uint32, n int, branch uint32) []*model.Block {
@@ -113,7 +185,7 @@ func storeCapChain(t *testing.T, s *SQL, n int) []*model.Block {
 
 // A lane's cap grant is the grant two before its first grant handed out at or after the cap time,
 // the first time a block at or above the cap height was stored, found by walking the lane's grants
-// down its primary key, across pages. Its height and time are the lowest of every grant read.
+// down its primary key, across pages. With no lease closed, its height and time are the lowest read.
 func TestLaneCap(t *testing.T) {
 	runLaneHandoutTests(t, "two grants before the first at or after the cap time", func(t *testing.T, s *SQL) {
 		const capHeight = 3
@@ -278,35 +350,14 @@ func TestLaneCap(t *testing.T) {
 
 		chain := storeCapChain(t, s, 1)
 
-		open := func(height uint32) (lane.LeaseID, lane.Grant) {
-			req := leaseOpen("pod")
-			req.Height = height
-
-			id, g, _, err := s.OpenLaneLease(ctx, req)
-			require.NoError(t, err)
-
-			return id, g
-		}
-
-		after := func(id lane.LeaseID, cur lane.Grant, height uint32) lane.Grant {
-			req := leaseRenew(id, cur)
-			req.WantGrant, req.CurrentLast, req.Height = true, cur.Last, height
-
-			g, granted, _, _, err := s.RenewLaneLease(ctx, req)
-			require.NoError(t, err)
-			require.True(t, granted)
-
-			return g
-		}
-
-		p, g1 := open(80)
-		g2 := after(p, g1, 90)
-		after(p, g2, 95)
+		p, g1 := openTestLease(t, s, "pod", 80)
+		g2 := nextTestGrant(t, s, p, g1, 90)
+		nextTestGrant(t, s, p, g2, 95)
 		require.False(t, releaseWith(t, s, p, 0, 15_000, true))
 
-		c, h1 := open(100)
+		c, h1 := openTestLease(t, s, "pod", 100)
 		require.Equal(t, uint64(15_001), h1.First)
-		after(c, h1, 105)
+		nextTestGrant(t, s, c, h1, 105)
 		require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}, {15_001, 25_000}, {25_001, 35_000}}, laneRanges(t, s, 0))
 
 		for first, at := range map[uint64]int{1: 10, 10_001: 20, 15_001: 40, 25_001: 50} {
@@ -345,6 +396,170 @@ func TestLaneCap(t *testing.T) {
 		}
 	})
 
+	// A lease that closed before the cap time took everything below the cap height, so its lane's cap
+	// ends where the lane's next lease starts, or above all it gave out when it has none.
+	runLaneHandoutTests(t, "leases closed before the cap time", func(t *testing.T, s *SQL) {
+		ctx := context.Background()
+
+		chain := storeCapChain(t, s, 1)
+		setStoredAt(t, s, chain[1].Hash(), capAt(100))
+
+		// three opens a lease and takes two more grants, handed out at minutes 1 to 3.
+		three := func(holder string) (lane.LeaseID, uint8) {
+			t.Helper()
+
+			id, g1 := openTestLease(t, s, holder, 80)
+			g3 := nextTestGrant(t, s, id, nextTestGrant(t, s, id, g1, 90), 95)
+			require.Equal(t, uint64(30_000), g3.Last)
+
+			for first, at := range map[uint64]int{1: 1, 10_001: 2, 20_001: 3} {
+				setHandedAt(t, s, g1.Lane, first, capAt(at))
+			}
+
+			return id, g1.Lane
+		}
+
+		release := func(id lane.LeaseID, l uint8, taken uint64, handover bool, at time.Time) {
+			t.Helper()
+
+			require.False(t, releaseWith(t, s, id, l, taken, handover))
+			setClosedAt(t, s, id, at)
+		}
+
+		lapse := func(id lane.LeaseID, at time.Time) {
+			t.Helper()
+
+			ageLeases(t, s, 10*time.Minute)
+
+			n, err := s.CloseStaleLaneLeases(ctx, 3*time.Minute)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+
+			setClosedAt(t, s, id, at)
+		}
+
+		// The lapsed cases come first: ageLeases ages every open lease.
+		lapsedID, lapsedLane := three("lapsed")
+		lapse(lapsedID, capAt(30))
+
+		// Only a clean release reports what it took, so a lapse's last is not read.
+		_, err := s.db.ExecContext(ctx, `UPDATE lane_close SET last = 15000 WHERE lease_id = $1`, s.leaseParam(lapsedID))
+		require.NoError(t, err)
+
+		topID, top := openTestLease(t, s, "top", 80)
+		recordTestLeaseRows(t, s, top.Lane, lane.MaxPosition-9, 1, &topID, capAt(1))
+		lapse(topID, capAt(80))
+		_, err = s.db.ExecContext(ctx, `UPDATE lane_close SET last = 0 WHERE lease_id = $1`, s.leaseParam(topID))
+		require.NoError(t, err)
+
+		nearID, near := openTestLease(t, s, "stopped short of the top", 80)
+		recordTestLeaseRows(t, s, near.Lane, lane.MaxPosition-9, 1, &nearID, capAt(1))
+		release(nearID, near.Lane, lane.MaxPosition-4, true, capAt(50))
+
+		handoverID, handover := three("handover")
+		release(handoverID, handover, 15_000, true, capAt(50))
+
+		firstID, first := openTestLease(t, s, "took nothing", 80)
+		release(firstID, first.Lane, 5_000, true, capAt(10))
+		emptyID, empty := openTestLease(t, s, "took nothing", 85)
+		require.Equal(t, uint64(5_001), empty.First)
+		release(emptyID, empty.Lane, 0, true, capAt(20))
+
+		atID, atLane := three("closed at the cap time")
+		release(atID, atLane, 30_000, false, capAt(100))
+
+		laterID, laterLane := three("closed after it")
+		release(laterID, laterLane, 30_000, false, capAt(101))
+
+		justID, justLane := three("closed just before it")
+		release(justID, justLane, 29_999, false, capAt(100).Add(-time.Millisecond))
+
+		highID, highLane := three("reported above its grants")
+		release(highID, highLane, 40_000, true, capAt(50))
+
+		negativeID, negativeLane := three("reported below zero")
+		release(negativeID, negativeLane, lane.FromSigned(-1), true, capAt(50))
+
+		olderID, older := openTestLease(t, s, "a newer lease", 80)
+		release(olderID, older.Lane, 100, true, capAt(40))
+		_, newer := openTestLease(t, s, "a newer lease", 85)
+		require.Equal(t, uint64(101), newer.First)
+		setHandedAt(t, s, newer.Lane, newer.First, capAt(150))
+
+		// More rows above the closed lease's than one page of the walk, all after the cap time.
+		pageID, page := openTestLease(t, s, "page boundary", 80)
+		release(pageID, page.Lane, 10_000, false, capAt(60))
+		recordTestLeaseRows(t, s, page.Lane, 10_001, capGrantPage, nil, capAt(110))
+
+		// A lease that took nothing, with more rows than one page of the walk.
+		beforeID, before := openTestLease(t, s, "took nothing across pages", 80)
+		release(beforeID, before.Lane, 100, true, capAt(41))
+		longID, long := openTestLease(t, s, "took nothing across pages", 85)
+		require.Equal(t, uint64(101), long.First)
+		recordTestLeaseRows(t, s, long.Lane, long.Last+1, capGrantPage+40, &longID, capAt(42))
+		release(longID, long.Lane, 0, false, capAt(70))
+
+		cases := map[uint8]struct {
+			why      string
+			first    uint64
+			height   uint32
+			handedAt time.Time // zero when the lane is capped whole
+		}{
+			lapsedLane:   {why: "lapsed: above its newest grant", first: 30_001, height: 95},
+			top.Lane:     {why: "no higher than the lane's last position, which is kept", first: lane.MaxPosition, height: 90, handedAt: capAt(1)},
+			near.Lane:    {why: "stopped short of the lane's last position: capped whole", first: lane.MaxPosition - 3, height: 90},
+			handover:     {why: "a handover: above the last position taken, inside its grant", first: 15_001, height: 95},
+			empty.Lane:   {why: "took nothing: its own first position", first: 5_001, height: 85},
+			atLane:       {why: "closed at the cap time", first: 10_001, height: 90, handedAt: capAt(2)},
+			laterLane:    {why: "closed after the cap time", first: 10_001, height: 90, handedAt: capAt(2)},
+			justLane:     {why: "closed a millisecond before the cap time, one short of its grant", first: 30_000, height: 95},
+			highLane:     {why: "reported above its grants: as if lapsed", first: 30_001, height: 95},
+			negativeLane: {why: "reported below zero: as if lapsed", first: 30_001, height: 95},
+			older.Lane:   {why: "the newer lease's first and hand-out", first: 101, height: 85, handedAt: capAt(150)},
+			page.Lane:    {why: "the closed lease's row is on the second page", first: 10_001, height: 90, handedAt: capAt(110)},
+			long.Lane:    {why: "the first row of the lease is on the second page", first: 101, height: 90},
+		}
+
+		read := func() map[uint8]lane.CapGrant {
+			t.Helper()
+
+			got, err := s.LaneCap(ctx, chain[1].Hash(), 1)
+			require.NoError(t, err)
+			require.Empty(t, got.Unknown)
+
+			grants := map[uint8]lane.CapGrant{}
+			for _, g := range got.Grants {
+				grants[g.Lane] = g
+			}
+
+			return grants
+		}
+
+		grants := read()
+		require.Len(t, grants, len(cases), "a lane capped whole is still listed")
+
+		for l, c := range cases {
+			g := grants[l]
+			require.Equal(t, c.first, g.First, c.why)
+			require.Equal(t, c.height, g.Height, c.why)
+			require.True(t, c.handedAt.Equal(g.HandedAt), "%s: handed at %s, want %s", c.why, g.HandedAt, c.handedAt)
+		}
+
+		// The lane's next lease, by handover, takes nothing below a cap read before it opened.
+		for holder, want := range map[string]uint64{"handover": 15_001, "took nothing": 5_001} {
+			_, g := openTestLease(t, s, holder, 120)
+			require.Equal(t, want, g.First, holder)
+			require.False(t, grants[g.Lane].Below(lane.Pack(g.Lane, g.First)), holder)
+
+			// Read again, the cap starts at the new lease's first position and hand-out.
+			setHandedAt(t, s, g.Lane, g.First, capAt(200))
+
+			again := read()[g.Lane]
+			require.Equal(t, want, again.First, holder)
+			require.True(t, capAt(200).Equal(again.HandedAt), "%s: %s", holder, again.HandedAt)
+		}
+	})
+
 	// A chain started at genesis gives its first lease a grant at height 0. Once that lease closes, the
 	// lane is still returned and caps nothing, so its records are read rather than capped.
 	runLaneHandoutTests(t, "a closed lease's grant at height 0", func(t *testing.T, s *SQL) {
@@ -371,10 +586,14 @@ func TestLaneCap(t *testing.T) {
 	for name, row := range map[string]struct {
 		first  int64
 		height int64
+		// last, when set, is the row's last position.
+		last int64
 	}{
-		"no first position":    {0, 200},
-		"first above the lane": {int64(lane.MaxPosition) + 1, 200},
-		"height above 32 bits": {1, int64(1) << 33},
+		"no first position":    {first: 0, height: 200},
+		"first above the lane": {first: int64(lane.MaxPosition) + 1, height: 200},
+		"height above 32 bits": {first: 1, height: int64(1) << 33},
+		"last above the lane":  {first: 1, height: 200, last: int64(lane.MaxPosition) + 1},
+		"last below the lane":  {first: 1, height: 200, last: -1},
 	} {
 		runLaneHandoutTests(t, "an unknown lane: "+name, func(t *testing.T, s *SQL) {
 			ctx := context.Background()
@@ -389,8 +608,14 @@ func TestLaneCap(t *testing.T) {
 			tx, err := s.db.BeginTx(ctx, nil)
 			require.NoError(t, err)
 
-			_, err = s.laneExec(ctx, tx, recordGrantSQL, 6, row.first, row.first+10, "test", row.height, nil)
+			last := row.last
+			if last == 0 {
+				last = row.first + 10
+			}
+
+			_, err = s.laneExec(ctx, tx, recordGrantSQL, 6, row.first, last, "test", row.height, nil)
 			require.NoError(t, err)
+
 			require.NoError(t, tx.Commit())
 
 			got, err := s.LaneCap(ctx, chain[1].Hash(), 1)
@@ -398,8 +623,11 @@ func TestLaneCap(t *testing.T) {
 			require.Equal(t, []uint8{6}, got.Unknown)
 			require.Equal(t, []lane.CapGrant{{Lane: 5, First: 1_001, Height: 1, HandedAt: got.Grants[0].HandedAt}}, got.Grants, "lane 5 is read as before")
 
-			_, _, err = s.LaneGrantAtOrAbove(ctx, 100)
-			require.Error(t, err)
+			// LaneGrantAtOrAbove reads no last position.
+			if row.last == 0 {
+				_, _, err = s.LaneGrantAtOrAbove(ctx, 100)
+				require.Error(t, err)
+			}
 		})
 	}
 }
@@ -498,14 +726,17 @@ func TestLaneCapReadErrors(t *testing.T) {
 		capTimeQ = `SELECT inserted_at FROM blocks`
 		targetQ  = `SELECT id, height FROM blocks WHERE hash`
 		blocksQ  = `SELECT id, parent_id, height FROM blocks`
-		grantsQ  = `SELECT first, height, handed_at FROM lane_handout`
+		grantsQ  = `FROM lane_handout h LEFT JOIN lane_close`
 	)
 
 	target := &chainhash.Hash{0x42}
 	capRow := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"inserted_at"}).AddRow(capBase) }
+	grantRows := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"first", "last", "height", "handed_at", "lease_id", "kind", "last", "closed_at"})
+	}
 	noGrants := func(mock sqlmock.Sqlmock, from int) {
 		for l := from; l <= lane.MaxLane; l++ {
-			mock.ExpectQuery(grantsQ).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}))
+			mock.ExpectQuery(grantsQ).WillReturnRows(grantRows())
 		}
 	}
 
@@ -568,7 +799,7 @@ func TestLaneCapReadErrors(t *testing.T) {
 			cancel: true,
 			expect: func(mock sqlmock.Sqlmock) {
 				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
-				mock.ExpectQuery(grantsQ).WillDelayFor(time.Minute).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}))
+				mock.ExpectQuery(grantsQ).WillDelayFor(time.Minute).WillReturnRows(grantRows())
 			},
 			wantErr: "canceling query due to user request",
 		},
@@ -578,7 +809,7 @@ func TestLaneCapReadErrors(t *testing.T) {
 				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
 				mock.ExpectQuery(grantsQ).WillReturnError(errors.NewStorageError("statement timeout"))
 				mock.ExpectPing()
-				mock.ExpectQuery(grantsQ).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}).AddRow(1, 3, "not a time"))
+				mock.ExpectQuery(grantsQ).WillReturnRows(grantRows().AddRow(1, 2, 3, "not a time", nil, nil, nil, nil))
 				mock.ExpectPing()
 				noGrants(mock, 2)
 			},
