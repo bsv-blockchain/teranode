@@ -2,6 +2,8 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -745,8 +747,8 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
 }
 
-// The shed unwind on Aerospike keeps a record that is relied on, or has pagination records, which no
-// one write can check, and leaves a hold in place of one it takes back.
+// The shed unwind on Aerospike keeps a record that is relied on, has pagination records, which no one
+// write can check, or has more inputs than a claim can free, and leaves a hold for one it takes back.
 func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 
@@ -820,6 +822,78 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true})
 			require.NoError(t, err)
 			requireRefused("mined")
+		})
+	}
+
+	// A claim of 2 s frees at most 200 inputs. A claim ends on a whole second, so one of 1 s can have
+	// almost no time left.
+	const limit = 200
+
+	for _, wide := range []struct {
+		name   string
+		inputs int
+		marked bool
+		// kept is the outcome of a delete that leaves the record, zero where it is taken back.
+		kept utxo.UnwindOutcome
+	}{
+		{name: "more inputs than one claim can free is kept", inputs: limit + 1, kept: utxo.UnwindKeptLarge},
+		{name: "more inputs than one claim can free and marked is refused", inputs: limit + 1, marked: true, kept: utxo.UnwindRefused},
+		{name: "as many inputs as one claim can free is taken back", inputs: limit},
+	} {
+		t.Run(wide.name, func(t *testing.T) {
+			parent := uniqueTx(tests.Tx.Clone())
+
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6003, 2)
+			hash := tx.TxIDChainHash()
+
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
+			require.Len(t, spends, 1)
+
+			if wide.marked {
+				missing, err := store.MarkBlockSeen(ctx, []chainhash.Hash{*hash})
+				require.NoError(t, err)
+				require.Equal(t, []bool{false}, missing)
+			}
+
+			bound := tSettings.UtxoStore.SpendRollbackTimeout
+			tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+
+			t.Cleanup(func() { tSettings.UtxoStore.SpendRollbackTimeout = bound })
+
+			// Freeing a free input writes nothing new, so one real spend stands for every input.
+			err = store.DeleteCompleteAndUnspend(ctx, hash, slices.Repeat(spends, wide.inputs), true)
+
+			utxoHash, hashErr := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[4], 4)
+			require.NoError(t, hashErr)
+
+			input, getErr := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 4, UTXOHash: utxoHash})
+			require.NoError(t, getErr)
+
+			if wide.kept == 0 {
+				require.NoError(t, err)
+				require.Contains(t, recordBins(t, store.GetClient(), store, hash, 0, fields.Hold), fields.Hold.String(), "a hold is left")
+				require.Nil(t, input.SpendingData, "the input is free")
+
+				return
+			}
+
+			unwind, ok := utxo.AsUnwindError(err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, wide.kept, unwind.Outcome, "%v", err)
+
+			if wide.kept == utxo.UnwindKeptLarge {
+				require.ErrorContains(t, err, fmt.Sprintf("%d inputs", wide.inputs))
+			}
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, hash, got))
+			require.False(t, got.RollingBack, "nothing is written")
+			require.True(t, got.Locked)
+			require.NotNil(t, input.SpendingData, "the input stays spent")
 		})
 	}
 }

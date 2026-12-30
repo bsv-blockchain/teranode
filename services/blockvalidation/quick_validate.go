@@ -2753,15 +2753,10 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// OnLongestChain: quick validation runs only on the checkpointed chain, and the block is stored
 	// mined, so no setMined run clears the unmined mark full validation's records carry.
 	// At lanes the stamp, a second write to records that already exist, stops with the mined write:
-	// the block's lane rows say where it mined them. A mark takes the stamp's place in keeping away
-	// the delete of one that block assembly refused.
+	// the block's lane rows say where it mined them.
 	stamped := existingTxHashes
 	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
 		stamped = nil
-
-		if err := u.markExistingSeen(ctx, block, existingTxHashes, existingCount); err != nil {
-			return err
-		}
 	}
 
 	for subtreeIdx, hashes := range stamped {
@@ -2776,6 +2771,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
 			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to update mined info for %d existing txs in subtree %d", block.Hash().String(), len(hashes), subtreeIdx, err)
 		}
+	}
+
+	// The mark follows the stamp, whose pre-flight clears or rolls forward a record left creating,
+	// which the mark would report missing. A record that the delete of one block assembly refused
+	// claimed before the stamp reached it carries the creating bin or is gone, so the mark reports it
+	// missing and the block is retried. The stamp leaves any other in the block, and with no stamp, at
+	// lanes, the mark itself makes a claim refuse.
+	if err := u.markExistingSeen(ctx, block, existingTxHashes, existingCount); err != nil {
+		return err
 	}
 
 	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
