@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -512,10 +513,10 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting},
 		svc.queryBinNames(), "today's bins exactly")
 
-	svc.defensiveEnabled = true
+	svc.defensiveEnabled, svc.verifyChildren = true, true
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldUtxos},
 		svc.queryBinNames())
-	svc.defensiveEnabled = false
+	svc.defensiveEnabled, svc.verifyChildren = false, false
 
 	calls := 0
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
@@ -539,6 +540,84 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	require.Equal(t, wouldPush, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackWould))
 }
 
+// infoRecorder records the lines a service logs at info level.
+type infoRecorder struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *infoRecorder) Infof(format string, args ...interface{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+}
+
+// NewService decides once whether defensive mode's child check runs, and the query asks for the bins
+// that follow: unminedSince except at lanes, where it is stale, and the utxos bin only for the child
+// check. At lanes with defensive mode on it logs one line saying the check is off.
+func TestNewServiceDecidesTheChildCheckAndTheQueryBins(t *testing.T) {
+	laneBins := []string{fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}
+	svcBins := func(withUnmined, withUtxos bool, extra ...string) []string {
+		bins := []string{fields.TxID.String(), fields.External.String(), fields.TotalExtraRecs.String()}
+		if withUnmined {
+			bins = append(bins, fields.UnminedSince.String())
+		}
+
+		bins = append(bins, fields.Conflicting.String())
+		if withUtxos {
+			bins = append(bins, fields.Utxos.String())
+		}
+
+		return append(bins, extra...)
+	}
+
+	for _, tc := range []struct {
+		step      settings.LaneMigration
+		defensive bool
+		verify    bool
+		logs      int
+		bins      []string
+	}{
+		{settings.LaneMigrationOff, false, false, 0, svcBins(true, false)},
+		{settings.LaneMigrationOff, true, true, 0, svcBins(true, true)},
+		{settings.LaneMigrationShadow, false, false, 0, svcBins(true, false, laneBins...)},
+		{settings.LaneMigrationShadow, true, true, 0, svcBins(true, true, laneBins...)},
+		{settings.LaneMigrationLanes, false, false, 0, svcBins(false, false, append(slices.Clone(laneBins), fields.DAHVersion.String())...)},
+		{settings.LaneMigrationLanes, true, false, 1, svcBins(false, false, append(slices.Clone(laneBins), fields.DAHVersion.String())...)},
+	} {
+		t.Run(fmt.Sprintf("%s/defensive=%t", tc.step, tc.defensive), func(t *testing.T) {
+			if tc.step == settings.LaneMigrationOff {
+				lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+			} else {
+				installLaneIndex(t, laneIndexForTests(t))
+			}
+
+			tSettings := createTestSettings()
+			tSettings.UtxoStore.LaneMigration = tc.step
+			tSettings.Pruner.UTXODefensiveEnabled = tc.defensive
+
+			logger := &infoRecorder{}
+
+			svc, err := NewService(tSettings, Options{
+				Logger:        logger,
+				Client:        &uaerospike.Client{},
+				ExternalStore: memory.New(),
+				Namespace:     "test",
+				Set:           "test",
+				IndexWaiter:   &MockIndexWaiter{},
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.verify, svc.verifyChildren)
+			require.Equal(t, tc.defensive, svc.defensiveEnabled, "conflict losers' parent references are cleared on defensive mode alone")
+			require.Equal(t, tc.bins, svc.queryBinNames())
+			require.Len(t, logger.lines, tc.logs)
+		})
+	}
+}
+
 // TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter: at shadow the query adds the lane bins and
 // not the utxos bin, a paged master's page is read, once, before the delete batch, and the lane rule
 // judges only after the delete batch, so the batch waits on nothing but the page read.
@@ -553,11 +632,11 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"no utxos bin outside defensive mode")
 
-	svc.defensiveEnabled = true
+	svc.defensiveEnabled, svc.verifyChildren = true, true
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldUtxos,
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"defensive mode reads utxos for today's child check")
-	svc.defensiveEnabled = false
+	svc.defensiveEnabled, svc.verifyChildren = false, false
 
 	// Deletes run, so the order of the page read and the delete batch shows.
 	svc.settings.Pruner.SkipDeletions = false

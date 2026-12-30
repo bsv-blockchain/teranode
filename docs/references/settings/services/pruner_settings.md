@@ -14,7 +14,7 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | BlockAssemblyWaitTimeout | time.Duration | 10m | pruner_blockAssemblyWaitTimeout | Maximum wait for Block Assembly to be ready before pruning |
 | ConnectionPoolWarningThreshold | float64 | 0.7 | pruner_connectionPoolWarningThreshold | Aerospike connection pool utilization (0.0-1.0) above which the chunk group limit is auto-reduced |
 | BlockTrigger | string | "OnBlockPersisted" | pruner_block_trigger | What triggers a pruning cycle ("OnBlockPersisted" or "OnBlockMined") |
-| UTXODefensiveEnabled | bool | false | pruner_utxoDefensiveEnabled | Verify every spending child is mined and stable before deleting a parent |
+| UTXODefensiveEnabled | bool | false | pruner_utxoDefensiveEnabled | Verify every spending child is mined and stable before deleting a parent; at `utxostore_laneMigration=lanes` it does not run on Aerospike, where the pruner's lane rule decides instead |
 | UTXODefensiveBatchReadSize | int | 10000 (Go default; settings.conf ships 1024) | pruner_utxoDefensiveBatchReadSize | Children verified per Aerospike BatchGet in defensive mode |
 | UTXOChunkSize | int | 1000 (Go default; settings.conf ships 1024) | pruner_utxoChunkSize | Records accumulated per parallel chunk |
 | UTXOChunkGroupLimit | int | 10 (Go default; settings.conf ships 1) | pruner_utxoChunkGroupLimit | Maximum chunks processed in parallel per worker |
@@ -273,6 +273,10 @@ many children are verified per BatchGet, and only applies while defensive mode i
 
 Enable it for production environments with high transaction resubmission rates, environments with
 frequent reorgs, or wherever data integrity outweighs pruning speed.
+
+At `utxostore_laneMigration=lanes` this child check does not run on Aerospike, where the pruner's lane
+rule decides instead. A record marked conflicting goes at its delete height whatever the lane rule or
+its spenders say.
 
 ## Context-Specific Configuration
 

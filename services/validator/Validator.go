@@ -2904,10 +2904,12 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
+	atLanes := v.stopsMinedWrites()
+
 	// At lanes one judge of the candidate's chain serves every input, so a failed load is tried once
 	// per resolution; it is then dropped from the shared set, and the next validation tries again.
 	var judge *lanereader.ParentJudge
-	if candidate != nil && v.stopsMinedWrites() {
+	if candidate != nil && atLanes {
 		judge = v.laneJudge(ctx, *candidate)
 
 		defer func() {
@@ -2920,7 +2922,8 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 	var (
 		storeIdxs []int
 		outpoints []utxo.Outpoint
-		// The lanes shadow of this check, at shadow only (inputLanes is set only then).
+		// The lanes shadow of this check: it compares the lane index with the store's answer, at shadow
+		// only. Its reader stays nil when lane positions are not read, and at lanes.
 		shadow parentShadow
 		// laneRefusal is the first parent read without a valid lane position under strict lane
 		// input. It is returned only once every input has resolved without a verdict, so a
@@ -2968,7 +2971,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		}
 	}
 
-	if inputLanes != nil {
+	if inputLanes != nil && !atLanes {
 		shadow.reader = lanereader.Current()
 	}
 
@@ -2989,7 +2992,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
-		if v.stopsMinedWrites() {
+		if atLanes {
 			height, err := v.laneParentHeight(txID, parentTxHash, answer, judge)
 			if err != nil && laneUnjudged == nil {
 				laneUnjudged = err
@@ -3010,18 +3013,20 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 				laneRefusal = v.checkParentLanePosition(txID, parentTxHash, answer.LanePosition)
 			}
 
-			reader := lanereader.ReaderValidator
-			if _, ok := prefetched[utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex}]; ok {
-				reader = lanereader.ReaderSubtreePrefetch
-			}
-
 			inputLanes[inputIdx] = answer.LanePosition
 
 			if unminedLanes != nil && answer.Unmined {
 				unminedLanes[inputIdx] = answer.LanePosition
 			}
 
-			shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+			if shadow.reader != nil {
+				reader := lanereader.ReaderValidator
+				if _, ok := prefetched[utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex}]; ok {
+					reader = lanereader.ReaderSubtreePrefetch
+				}
+
+				shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+			}
 		}
 	}
 
