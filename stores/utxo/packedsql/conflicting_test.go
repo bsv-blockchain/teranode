@@ -442,3 +442,46 @@ func TestLockUnmined(t *testing.T) {
 	require.Empty(t, locked)
 	require.Empty(t, forkMined)
 }
+
+// TestSetConflictingSeesAConcurrentSpend holds a spend of the transaction's output open while
+// SetConflicting runs. The spender must be in the answer: it is the descendant the caller marks
+// next, and a spend that was missed would stay valid on a conflicting parent.
+func TestSetConflictingSeesAConcurrentSpend(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	for i, vout := range []uint32{0, store.pageSize} {
+		tx := newExtendedTx(t, int(store.pageSize)+1, 690_000+uint64(i)*1000) //nolint:gosec
+
+		_, err := createTx(ctx, store, tx, 100)
+		require.NoError(t, err)
+
+		child := newSpendingTx(t, tx, vout)
+
+		spends, err := utxo.GetSpends(child)
+		require.NoError(t, err)
+
+		holder, err := store.pool.Begin(ctx)
+		require.NoError(t, err)
+
+		defer func() { _ = holder.Rollback(ctx) }()
+
+		require.NoError(t, store.spendOnQuerier(ctx, holder, spends, 101, utxo.IgnoreFlags{}))
+
+		var spenders []chainhash.Hash
+
+		done := make(chan error, 1)
+
+		go func() {
+			var setErr error
+
+			_, spenders, setErr = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+			done <- setErr
+		}()
+
+		waitForLockWait(t, store, "packed_txs")
+		require.NoError(t, holder.Commit(ctx))
+		require.NoError(t, awaitErr(t, done))
+		require.Equal(t, []chainhash.Hash{*child.TxIDChainHash()}, spenders)
+	}
+}
