@@ -1196,12 +1196,24 @@ func TestSpenderPrunedAtThePeerIsReadFromTheLocalStore(t *testing.T) {
 	res := runOne(t, r)
 	require.Equal(t, OutcomePlanned, res.Outcome, res.Detail)
 
-	// Without the transaction in the local record either, the parent fails.
-	r, _ = newRepairer(t, missingParentStore(f), idleChain(t, f), p.serve(t).URL, opts)
+	// A seeded record has no inputs and a nil output for each one spent at the snapshot.
+	// Neither it nor a record without the transaction can be replayed: the parent fails.
+	seeded := bt.NewTx()
+	seeded.Outputs = []*bt.Output{nil, f.minedChild.Outputs[0]}
 
-	res = runOne(t, r)
-	require.Equal(t, OutcomeFailed, res.Outcome)
-	require.Contains(t, res.Detail, f.minedChild.TxID())
+	withNilOutput := bt.NewTx()
+	withNilOutput.Inputs = f.minedChild.Inputs
+	withNilOutput.Outputs = []*bt.Output{nil}
+
+	for _, tx := range []*bt.Tx{nil, seeded, withNilOutput} {
+		local.Tx = tx
+
+		r, _ = newRepairer(t, store, idleChain(t, f), p.serve(t).URL, opts)
+
+		res = runOne(t, r)
+		require.Equal(t, OutcomeFailed, res.Outcome)
+		require.Contains(t, res.Detail, f.minedChild.TxID())
+	}
 }
 
 // A mined spender's other parent is absent because it was pruned by design; it is not a hole.

@@ -1579,7 +1579,8 @@ func (r *Repairer) spenderTx(ctx context.Context, spender chainhash.Hash) (*bt.T
 			return nil, lookupErr
 		}
 
-		if local != nil && local.Tx != nil && local.Tx.TxIDChainHash().IsEqual(&spender) {
+		// A record from a UTXO-set snapshot has nil outputs, and hashing it panics.
+		if local.TxIsSerializable() && local.Tx.TxIDChainHash().IsEqual(&spender) {
 			tx, err = local.Tx, nil
 		}
 	}
