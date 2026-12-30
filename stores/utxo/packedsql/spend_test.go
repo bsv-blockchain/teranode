@@ -2,7 +2,6 @@ package packedsql
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -303,55 +302,59 @@ func TestSpendNotFoundParent(t *testing.T) {
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxNotFound), "got %v", spends[0].Err)
 }
 
+// TestPageCompletionCountsOnceUnderConcurrentSpends spends every output of an overflow page at once
+// through both writers of spends. Exactly one of them completes the page: a page counted twice
+// would tombstone a parent that still has unspent outputs on another page.
 func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
 	store := newTestStore(t)
+	ctx := context.Background()
 
-	for i := 0; i < 6; i++ {
-		parent := newExtendedTx(t, int(store.pageSize)+2, 280_000+uint64(i)*1000)
+	const pageSpends = 16
 
-		_, err := createTx(context.Background(), store, parent, 100,
+	for round := 0; round < 5; round++ {
+		parent := newExtendedTx(t, int(store.pageSize)+pageSpends, 280_000+uint64(round)*1000) //nolint:gosec
+
+		_, err := createTx(ctx, store, parent, 100,
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 		require.NoError(t, err)
 
-		page0 := make([]uint32, 0, store.pageSize)
-		for v := uint32(0); v < store.pageSize; v++ {
-			page0 = append(page0, v)
-		}
+		start := make(chan struct{})
+		errs := make(chan error, pageSpends)
 
-		_, err = spendTx(context.Background(), store, newSpendingTx(t, parent, page0...), 101)
-		require.NoError(t, err)
+		for j := uint32(0); j < pageSpends; j++ {
+			child := newSpendingTx(t, parent, store.pageSize+j)
 
-		var wg sync.WaitGroup
-
-		errs := make([]error, 2)
-
-		for j := 0; j < 2; j++ {
-			wg.Add(1)
+			spends, spendsErr := utxo.GetSpends(child)
+			require.NoError(t, spendsErr)
 
 			go func() {
-				defer wg.Done()
+				<-start
 
-				spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, store.pageSize+uint32(j)), 101)
-				if err != nil {
-					errs[j] = err
+				if j%4 == 0 {
+					_, _, spendErr := store.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly())
+					errs <- spendErr
+
 					return
 				}
 
-				errs[j] = spends[0].Err
+				errs <- store.RestoreConflictSpends(ctx, spends, 101)
 			}()
 		}
 
-		wg.Wait()
-		require.NoError(t, errs[0])
-		require.NoError(t, errs[1])
+		close(start)
 
-		var pagesSpent, pagesTotal int
+		for j := 0; j < pageSpends; j++ {
+			require.NoError(t, awaitErr(t, errs))
+		}
 
-		var dah *int64
-		require.NoError(t, store.pool.QueryRow(context.Background(),
-			`SELECT pages_spent, pages_total, delete_at_height FROM packed_txs WHERE hash = $1`,
-			parent.TxIDChainHash()[:]).Scan(&pagesSpent, &pagesTotal, &dah))
-		require.Equal(t, pagesTotal, pagesSpent, "a page must be counted exactly once")
-		require.NotNil(t, dah)
+		var (
+			pagesSpent int
+			dah        *int64
+		)
+
+		require.NoError(t, store.pool.QueryRow(ctx, `SELECT pages_spent, delete_at_height FROM packed_txs WHERE hash = $1`,
+			parent.TxIDChainHash()[:]).Scan(&pagesSpent, &dah))
+		require.Equal(t, 1, pagesSpent, "the page is complete once")
+		require.Nil(t, dah, "page 0 is unspent")
 	}
 }

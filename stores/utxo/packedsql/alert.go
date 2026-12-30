@@ -11,17 +11,14 @@ import (
 )
 
 type overrideState struct {
-	frozen         bool
-	spendableIn    *int64
-	reassignedHash []byte
-	exists         bool
-	spentBy        []byte
+	frozen  bool
+	spentBy []byte
 }
 
-// readOverrideState reads the slot and flags under a row lock (FOR UPDATE on the row holding the slot),
-// so a spend committing between this read and the caller's override write cannot be missed. q must be a
-// transaction.
-func (s *Store) readOverrideState(ctx context.Context, q pgxQuerier, sp *utxo.Spend) (*overrideState, error) {
+// readOverrideState reads the slot, the flags and the override of one output. The caller holds the
+// lock on the parent's master row, which every spend of the parent also takes, so a spend cannot
+// commit between this read and the caller's write.
+func (s *Store) readOverrideState(ctx context.Context, dbTx pgx.Tx, sp *utxo.Spend) (*overrideState, error) {
 	page := pageOfVout(sp.Vout, s.pageSize)
 	slot := slotOfVout(sp.Vout, s.pageSize)
 	spendFrom := int(slot)*slotSpendSize + 1
@@ -35,14 +32,14 @@ func (s *Store) readOverrideState(ctx context.Context, q pgxQuerier, sp *utxo.Sp
 	)
 
 	if page == 0 {
-		err = q.QueryRow(ctx,
-			`SELECT substring(spends FROM $2 FOR 36), flags FROM packed_txs WHERE hash = $1 FOR UPDATE`,
+		err = dbTx.QueryRow(ctx,
+			`SELECT substring(spends FROM $2 FOR 36), flags FROM packed_txs WHERE hash = $1`,
 			sp.TxID[:], spendFrom).Scan(&storedSpend, &flags)
 	} else {
-		err = q.QueryRow(ctx,
+		err = dbTx.QueryRow(ctx,
 			`SELECT substring(p.spends FROM $3 FOR 36), m.flags
 			 FROM packed_tx_pages p JOIN packed_txs m ON m.hash = p.hash
-			 WHERE p.hash = $1 AND p.page = $2 FOR UPDATE OF p`,
+			 WHERE p.hash = $1 AND p.page = $2`,
 			sp.TxID[:], page, spendFrom).Scan(&storedSpend, &flags)
 	}
 
@@ -58,33 +55,37 @@ func (s *Store) readOverrideState(ctx context.Context, q pgxQuerier, sp *utxo.Sp
 		st.spentBy = storedSpend
 	}
 
-	st.frozen = flags&flagFrozen != 0
+	var overrideFrozen bool
 
-	var oFrozen bool
-
-	err = q.QueryRow(ctx,
-		`SELECT frozen, spendable_in, reassigned_hash FROM utxo_overrides WHERE hash = $1 AND vout = $2`,
-		sp.TxID[:], sp.Vout).Scan(&oFrozen, &st.spendableIn, &st.reassignedHash)
-
-	switch {
-	case err == nil:
-		st.exists = true
-		st.frozen = st.frozen || oFrozen
-	case errors.Is(err, pgx.ErrNoRows):
-	default:
+	err = dbTx.QueryRow(ctx,
+		`SELECT frozen FROM utxo_overrides WHERE hash = $1 AND vout = $2`,
+		sp.TxID[:], sp.Vout).Scan(&overrideFrozen)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, errors.NewStorageError("packedsql: failed to read override %s:%d", sp.TxID, sp.Vout, err)
 	}
+
+	st.frozen = flags&flagFrozen != 0 || overrideFrozen
 
 	return st, nil
 }
 
-func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings *settings.Settings) error {
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin FreezeUTXOs transaction", err)
+func lockParents(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend) error {
+	parents := make([][]byte, len(spends))
+	for i, sp := range spends {
+		parents[i] = sp.TxID[:]
 	}
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
+	return lockMasters(ctx, dbTx, parents)
+}
+
+func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings *settings.Settings) error {
+	return s.inTx(ctx, "FreezeUTXOs", func(dbTx pgx.Tx) error { return s.freezeIn(ctx, dbTx, spends) })
+}
+
+func (s *Store) freezeIn(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend) error {
+	if err := lockParents(ctx, dbTx, spends); err != nil {
+		return err
+	}
 
 	for _, sp := range spends {
 		st, err := s.readOverrideState(ctx, dbTx, sp)
@@ -93,13 +94,12 @@ func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings
 		}
 
 		if st.spentBy != nil {
-			spendingData := unpackSpendingData(st.spentBy)
 			var uh chainhash.Hash
 			if sp.UTXOHash != nil {
 				uh = *sp.UTXOHash
 			}
 
-			return errors.NewUtxoSpentError(*sp.TxID, sp.Vout, uh, spendingData)
+			return errors.NewUtxoSpentError(*sp.TxID, sp.Vout, uh, unpackSpendingData(st.spentBy))
 		}
 
 		if st.frozen {
@@ -108,102 +108,88 @@ func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings
 	}
 
 	for _, sp := range spends {
-		if _, err = dbTx.Exec(ctx,
+		if _, err := dbTx.Exec(ctx,
 			`INSERT INTO utxo_overrides (hash, vout, frozen) VALUES ($1, $2, TRUE)
 			 ON CONFLICT (hash, vout) DO UPDATE SET frozen = TRUE`,
 			sp.TxID[:], sp.Vout); err != nil {
 			return errors.NewStorageError("packedsql: failed to freeze %s:%d", sp.TxID, sp.Vout, err)
 		}
 
-		if _, err = dbTx.Exec(ctx,
+		if _, err := dbTx.Exec(ctx,
 			`UPDATE packed_txs SET flags = flags | 16 WHERE hash = $1`, sp.TxID[:]); err != nil {
 			return errors.NewStorageError("packedsql: failed to set overrides flag for %s", sp.TxID, err)
 		}
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit FreezeUTXOs transaction", err)
 	}
 
 	return nil
 }
 
 func (s *Store) UnFreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings *settings.Settings) error {
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin UnFreezeUTXOs transaction", err)
-	}
+	return s.inTx(ctx, "UnFreezeUTXOs", func(dbTx pgx.Tx) error {
+		if err := lockParents(ctx, dbTx, spends); err != nil {
+			return err
+		}
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
+		for _, sp := range spends {
+			st, err := s.readOverrideState(ctx, dbTx, sp)
+			if err != nil {
+				return err
+			}
 
-	for _, sp := range spends {
-		st, err := s.readOverrideState(ctx, dbTx, sp)
+			if !st.frozen {
+				return errors.NewUtxoFrozenError("packedsql: transaction %s:%d is not frozen", sp.TxID, sp.Vout)
+			}
+		}
+
+		for _, sp := range spends {
+			if _, err := dbTx.Exec(ctx,
+				`DELETE FROM utxo_overrides WHERE hash = $1 AND vout = $2 AND spendable_in IS NULL AND reassigned_hash IS NULL`,
+				sp.TxID[:], sp.Vout); err != nil {
+				return errors.NewStorageError("packedsql: failed to unfreeze %s:%d", sp.TxID, sp.Vout, err)
+			}
+
+			if _, err := dbTx.Exec(ctx,
+				`UPDATE utxo_overrides SET frozen = FALSE WHERE hash = $1 AND vout = $2`,
+				sp.TxID[:], sp.Vout); err != nil {
+				return errors.NewStorageError("packedsql: failed to unfreeze override %s:%d", sp.TxID, sp.Vout, err)
+			}
+
+			if _, err := dbTx.Exec(ctx,
+				`UPDATE packed_txs SET flags = flags & ~16 WHERE hash = $1
+				 AND NOT EXISTS (SELECT 1 FROM utxo_overrides WHERE hash = $1)`,
+				sp.TxID[:]); err != nil {
+				return errors.NewStorageError("packedsql: failed to clear overrides flag for %s", sp.TxID, err)
+			}
+		}
+
+		return nil
+	})
+}
+
+func (s *Store) ReAssignUTXO(ctx context.Context, oldUtxo *utxo.Spend, newUtxo *utxo.Spend, tSettings *settings.Settings) error {
+	return s.inTx(ctx, "ReAssignUTXO", func(dbTx pgx.Tx) error {
+		if err := lockParents(ctx, dbTx, []*utxo.Spend{oldUtxo}); err != nil {
+			return err
+		}
+
+		st, err := s.readOverrideState(ctx, dbTx, oldUtxo)
 		if err != nil {
 			return err
 		}
 
 		if !st.frozen {
-			return errors.NewUtxoFrozenError("packedsql: transaction %s:%d is not frozen", sp.TxID, sp.Vout)
+			return errors.NewUtxoFrozenError("packedsql: transaction %s:%d is not frozen", oldUtxo.TxID, oldUtxo.Vout)
 		}
-	}
 
-	for _, sp := range spends {
-		if _, err = dbTx.Exec(ctx,
-			`DELETE FROM utxo_overrides WHERE hash = $1 AND vout = $2 AND spendable_in IS NULL AND reassigned_hash IS NULL`,
-			sp.TxID[:], sp.Vout); err != nil {
-			return errors.NewStorageError("packedsql: failed to unfreeze %s:%d", sp.TxID, sp.Vout, err)
-		}
+		spendableIn := int64(s.GetBlockHeight()) + int64(utxo.ReassignedSpendableBlocks(tSettings))
 
 		if _, err = dbTx.Exec(ctx,
-			`UPDATE utxo_overrides SET frozen = FALSE WHERE hash = $1 AND vout = $2`,
-			sp.TxID[:], sp.Vout); err != nil {
-			return errors.NewStorageError("packedsql: failed to unfreeze override %s:%d", sp.TxID, sp.Vout, err)
+			`INSERT INTO utxo_overrides (hash, vout, frozen, spendable_in, reassigned_hash) VALUES ($1, $2, FALSE, $3, $4)
+			 ON CONFLICT (hash, vout) DO UPDATE SET frozen = FALSE, spendable_in = $3, reassigned_hash = $4`,
+			oldUtxo.TxID[:], oldUtxo.Vout, spendableIn, newUtxo.UTXOHash[:]); err != nil {
+			return errors.NewStorageError("packedsql: failed to reassign %s:%d", oldUtxo.TxID, oldUtxo.Vout, err)
 		}
 
-		if _, err = dbTx.Exec(ctx,
-			`UPDATE packed_txs SET flags = flags & ~16 WHERE hash = $1
-			 AND NOT EXISTS (SELECT 1 FROM utxo_overrides WHERE hash = $1)`,
-			sp.TxID[:]); err != nil {
-			return errors.NewStorageError("packedsql: failed to clear overrides flag for %s", sp.TxID, err)
-		}
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit UnFreezeUTXOs transaction", err)
-	}
-
-	return nil
-}
-
-func (s *Store) ReAssignUTXO(ctx context.Context, oldUtxo *utxo.Spend, newUtxo *utxo.Spend, tSettings *settings.Settings) error {
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin ReAssignUTXO transaction", err)
-	}
-
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	st, err := s.readOverrideState(ctx, dbTx, oldUtxo)
-	if err != nil {
-		return err
-	}
-
-	if !st.frozen {
-		return errors.NewUtxoFrozenError("packedsql: transaction %s:%d is not frozen", oldUtxo.TxID, oldUtxo.Vout)
-	}
-
-	spendableIn := int64(s.GetBlockHeight()) + int64(utxo.ReassignedSpendableBlocks(tSettings))
-
-	if _, err = dbTx.Exec(ctx,
-		`INSERT INTO utxo_overrides (hash, vout, frozen, spendable_in, reassigned_hash) VALUES ($1, $2, FALSE, $3, $4)
-		 ON CONFLICT (hash, vout) DO UPDATE SET frozen = FALSE, spendable_in = $3, reassigned_hash = $4`,
-		oldUtxo.TxID[:], oldUtxo.Vout, spendableIn, newUtxo.UTXOHash[:]); err != nil {
-		return errors.NewStorageError("packedsql: failed to reassign %s:%d", oldUtxo.TxID, oldUtxo.Vout, err)
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit ReAssignUTXO transaction", err)
-	}
-
-	return nil
+		return nil
+	})
 }

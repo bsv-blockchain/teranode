@@ -76,7 +76,7 @@ func (s *Store) batchDecorateChunk(ctx context.Context, items []*utxo.Unresolved
 			bins = item.Fields
 		}
 
-		item.Data, item.Err = s.rowToMeta(ctx, r, bins)
+		item.Data, item.Err = s.rowToMeta(ctx, s.pool, r, bins)
 	}
 
 	return nil
@@ -99,6 +99,12 @@ func (s *Store) PreviousOutputsDecorate(ctx context.Context, tx *bt.Tx) error {
 }
 
 func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) error {
+	return s.previousOutputsOn(ctx, s.pool, max(s.settings.UtxoStore.BatchPreviousOutputsDecorateConcurrency, 1), txs)
+}
+
+// previousOutputsOn fills in the previous outputs the inputs do not carry. A database transaction
+// runs one statement at a time, so a caller that passes one passes a concurrency of 1.
+func (s *Store) previousOutputsOn(ctx context.Context, q pgxQuerier, concurrency int, txs []*bt.Tx) error {
 	var refs []outpointRef
 
 	for txIdx, tx := range txs {
@@ -120,11 +126,6 @@ func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) 
 		return nil
 	}
 
-	concurrency := s.settings.UtxoStore.BatchPreviousOutputsDecorateConcurrency
-	if concurrency < 1 {
-		concurrency = 1
-	}
-
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
 
@@ -135,14 +136,14 @@ func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) 
 		chunk := refs[start:end]
 
 		g.Go(func() error {
-			return s.decorateChunk(gctx, txs, chunk)
+			return s.decorateChunk(gctx, q, txs, chunk)
 		})
 	}
 
 	return g.Wait()
 }
 
-func (s *Store) decorateChunk(ctx context.Context, txs []*bt.Tx, refs []outpointRef) error {
+func (s *Store) decorateChunk(ctx context.Context, q pgxQuerier, txs []*bt.Tx, refs []outpointRef) error {
 	// The two 4-byte offsets that delimit output v live at bytes 4+4v and 8+4v of the
 	// offset blob header (1-based for substring: v*4+5). Reading them for a vout at or past
 	// the output count would read *payload* and reinterpret it as offsets, so the count is
@@ -151,7 +152,7 @@ func (s *Store) decorateChunk(ctx context.Context, txs []*bt.Tx, refs []outpoint
 	offsetSQL, offsetArgs := buildOutpointQuery(refs, `CASE WHEN v.vout < `+outputCountExpr+`
 	     THEN substring(t.outputs FROM v.vout * 4 + 5 FOR 8) END, octet_length(t.outputs)`)
 
-	rows, err := s.pool.Query(ctx, offsetSQL, offsetArgs...)
+	rows, err := q.Query(ctx, offsetSQL, offsetArgs...)
 	if err != nil {
 		return errors.NewStorageError("packedsql: outpoint offset query failed", err)
 	}
@@ -199,7 +200,7 @@ func (s *Store) decorateChunk(ctx context.Context, txs []*bt.Tx, refs []outpoint
 		}
 	}
 
-	return s.fetchOutputBytes(ctx, refs, spans, func(idx int, outputBytes []byte) error {
+	return s.fetchOutputBytes(ctx, q, refs, spans, func(idx int, outputBytes []byte) error {
 		output := &bt.Output{}
 		if _, err := output.ReadFrom(bytes.NewReader(outputBytes)); err != nil {
 			return errors.NewTxInvalidError("packedsql: could not read previous output", err)
@@ -216,7 +217,7 @@ func (s *Store) decorateChunk(ctx context.Context, txs []*bt.Tx, refs []outpoint
 
 // fetchOutputBytes reads the output at each span with one substring read per outpoint, so a
 // large parent is never read whole, and hands each result to fn with its index into refs.
-func (s *Store) fetchOutputBytes(ctx context.Context, refs []outpointRef, spans []outputSpan, fn func(idx int, outputBytes []byte) error) error {
+func (s *Store) fetchOutputBytes(ctx context.Context, q pgxQuerier, refs []outpointRef, spans []outputSpan, fn func(idx int, outputBytes []byte) error) error {
 	var sb strings.Builder
 
 	sb.WriteString(`SELECT v.idx, substring(t.outputs FROM v.strt FOR v.len) FROM (VALUES `)
@@ -240,7 +241,7 @@ func (s *Store) fetchOutputBytes(ctx context.Context, refs []outpointRef, spans 
 
 	sb.WriteString(`) AS v(hash, idx, strt, len) JOIN packed_txs t ON t.hash = v.hash`)
 
-	dataRows, err := s.pool.Query(ctx, sb.String(), args...)
+	dataRows, err := q.Query(ctx, sb.String(), args...)
 	if err != nil {
 		return errors.NewStorageError("packedsql: outpoint data query failed", err)
 	}

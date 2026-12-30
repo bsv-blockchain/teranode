@@ -160,7 +160,7 @@ func (s *Store) LoadConflictRecovery(ctx context.Context, intentID chainhash.Has
 // RestoreConflictSpends writes each spend synchronously on ctx through the ordinary spend
 // writer, ignoring the conflicting and locked flags. A different existing spender is refused
 // and the same spender is accepted. Cancelling ctx stops the write, so no queued work can land
-// after the caller gave up.
+// after the caller gave up. Each spend commits on its own, so the ones written before a failure stay.
 func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, blockHeight uint32) error {
 	ig := utxo.IgnoreFlags{IgnoreConflicting: true, IgnoreLocked: true}
 
@@ -173,7 +173,9 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 			return errors.NewProcessingError("packedsql: invalid conflict restoration spend")
 		}
 
-		if err := s.spendOnQuerier(ctx, s.pool, []*utxo.Spend{sp}, blockHeight, ig); err != nil {
+		if err := s.inTx(ctx, "RestoreConflictSpends", func(dbTx pgx.Tx) error {
+			return s.spendOnQuerier(ctx, dbTx, []*utxo.Spend{sp}, blockHeight, ig)
+		}); err != nil {
 			return err
 		}
 	}
@@ -185,81 +187,71 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 // holds the durable operation id, and every ordinary lock writer clears it, so an operation
 // never releases a lock another holder took.
 func (s *Store) SetConflictLocks(ctx context.Context, intentID chainhash.Hash, parents []chainhash.Hash, locked bool) error {
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin conflict lock transaction", err)
-	}
+	return s.inTx(ctx, "SetConflictLocks", func(dbTx pgx.Tx) error {
+		if err := lockMasters(ctx, dbTx, hashBytesOf(parents)); err != nil {
+			return err
+		}
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
+		for _, h := range parents {
+			if locked {
+				ct, execErr := dbTx.Exec(ctx,
+					`UPDATE packed_txs SET flags = flags | 8, conflict_owner = $2, delete_at_height = NULL
+					 WHERE hash = $1 AND ((flags & 8) = 0 OR conflict_owner = $2)`, h[:], intentID[:])
+				if execErr != nil {
+					return errors.NewStorageError("packedsql: failed to lock conflict parent %s", h, execErr)
+				}
 
-	for _, h := range parents {
-		if locked {
-			ct, execErr := dbTx.Exec(ctx,
-				`UPDATE packed_txs SET flags = flags | 8, conflict_owner = $2, delete_at_height = NULL
-				 WHERE hash = $1 AND ((flags & 8) = 0 OR conflict_owner = $2)`, h[:], intentID[:])
-			if execErr != nil {
-				return errors.NewStorageError("packedsql: failed to lock conflict parent %s", h, execErr)
+				if ct.RowsAffected() == 0 {
+					return errors.NewProcessingError("packedsql: conflict operation %s does not own parent lock %s", intentID, h)
+				}
+
+				continue
 			}
 
-			if ct.RowsAffected() == 0 {
+			released, relErr := s.releaseConflictLock(ctx, dbTx, intentID, h)
+			if relErr != nil {
+				return relErr
+			}
+
+			if released {
+				continue
+			}
+
+			var alreadyUnlocked bool
+
+			if qErr := dbTx.QueryRow(ctx, `SELECT (flags & 8) = 0 FROM packed_txs WHERE hash = $1`, h[:]).Scan(&alreadyUnlocked); qErr != nil {
+				if errors.Is(qErr, pgx.ErrNoRows) {
+					return errors.NewTxNotFoundError("packedsql: conflict parent %s not found", h, qErr)
+				}
+
+				return errors.NewStorageError("packedsql: failed to read conflict parent lock %s", h, qErr)
+			}
+
+			if !alreadyUnlocked {
 				return errors.NewProcessingError("packedsql: conflict operation %s does not own parent lock %s", intentID, h)
 			}
-
-			continue
 		}
 
-		released, relErr := s.releaseConflictLock(ctx, dbTx, intentID, h)
-		if relErr != nil {
-			return relErr
-		}
-
-		if released {
-			continue
-		}
-
-		var alreadyUnlocked bool
-
-		if qErr := dbTx.QueryRow(ctx, `SELECT (flags & 8) = 0 FROM packed_txs WHERE hash = $1`, h[:]).Scan(&alreadyUnlocked); qErr != nil {
-			if errors.Is(qErr, pgx.ErrNoRows) {
-				return errors.NewTxNotFoundError("packedsql: conflict parent %s not found", h, qErr)
-			}
-
-			return errors.NewStorageError("packedsql: failed to read conflict parent lock %s", h, qErr)
-		}
-
-		if !alreadyUnlocked {
-			return errors.NewProcessingError("packedsql: conflict operation %s does not own parent lock %s", intentID, h)
-		}
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit conflict lock transaction", err)
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // ReleaseConflictLocks releases only the locks conflict_owner shows this operation still owns.
 // A lock another holder took, or one this operation never took, is left as it is.
 func (s *Store) ReleaseConflictLocks(ctx context.Context, intentID chainhash.Hash, parents []chainhash.Hash) error {
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin conflict lock release", err)
-	}
-
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	for _, h := range parents {
-		if _, err = s.releaseConflictLock(ctx, dbTx, intentID, h); err != nil {
+	return s.inTx(ctx, "ReleaseConflictLocks", func(dbTx pgx.Tx) error {
+		if err := lockMasters(ctx, dbTx, hashBytesOf(parents)); err != nil {
 			return err
 		}
-	}
 
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit conflict lock release", err)
-	}
+		for _, h := range parents {
+			if _, err := s.releaseConflictLock(ctx, dbTx, intentID, h); err != nil {
+				return err
+			}
+		}
 
-	return nil
+		return nil
+	})
 }
 
 func (s *Store) releaseConflictLock(ctx context.Context, q pgxQuerier, intentID, parent chainhash.Hash) (bool, error) {

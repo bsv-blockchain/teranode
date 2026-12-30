@@ -59,8 +59,8 @@ func scanPackedRow(row pgx.Row) (*packedRow, error) {
 	return r, nil
 }
 
-func (s *Store) fetchRow(ctx context.Context, hash *chainhash.Hash) (*packedRow, error) {
-	r, err := scanPackedRow(s.pool.QueryRow(ctx, selectRowSQL, hash[:]))
+func (s *Store) fetchRow(ctx context.Context, q pgxQuerier, hash *chainhash.Hash) (*packedRow, error) {
+	r, err := scanPackedRow(q.QueryRow(ctx, selectRowSQL, hash[:]))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, errors.NewTxNotFoundError("packedsql: transaction %s not found", hash, err)
@@ -72,8 +72,8 @@ func (s *Store) fetchRow(ctx context.Context, hash *chainhash.Hash) (*packedRow,
 	return r, nil
 }
 
-func (s *Store) fetchPages(ctx context.Context, hash *chainhash.Hash) ([]pageRow, error) {
-	rows, err := s.pool.Query(ctx,
+func (s *Store) fetchPages(ctx context.Context, q pgxQuerier, hash *chainhash.Hash) ([]pageRow, error) {
+	rows, err := q.Query(ctx,
 		`SELECT page, spendable_count, spends, utxo_hashes FROM packed_tx_pages WHERE hash = $1 ORDER BY page`,
 		hash[:])
 	if err != nil {
@@ -112,12 +112,16 @@ func (s *Store) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.Field
 		bins = f
 	}
 
-	r, err := s.fetchRow(ctx, hash)
+	return s.getOn(ctx, s.pool, hash, bins)
+}
+
+func (s *Store) getOn(ctx context.Context, q pgxQuerier, hash *chainhash.Hash, bins []fields.FieldName) (*meta.Data, error) {
+	r, err := s.fetchRow(ctx, q, hash)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.rowToMeta(ctx, r, bins)
+	return s.rowToMeta(ctx, q, r, bins)
 }
 
 func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
@@ -133,7 +137,7 @@ func (s *Store) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Da
 	return nil
 }
 
-func (s *Store) rowToMeta(ctx context.Context, r *packedRow, bins []fields.FieldName) (*meta.Data, error) {
+func (s *Store) rowToMeta(ctx context.Context, q pgxQuerier, r *packedRow, bins []fields.FieldName) (*meta.Data, error) {
 	data := &meta.Data{
 		Fee:         uint64(r.fee),         //nolint:gosec
 		SizeInBytes: uint64(r.sizeInBytes), //nolint:gosec
@@ -202,7 +206,7 @@ func (s *Store) rowToMeta(ctx context.Context, r *packedRow, bins []fields.Field
 	}
 
 	if containsField(bins, fields.ConflictingChildren) {
-		children, err := s.conflictingChildrenOf(ctx, r.hash)
+		children, err := s.conflictingChildrenOf(ctx, q, r.hash)
 		if err != nil {
 			return nil, err
 		}
@@ -211,7 +215,7 @@ func (s *Store) rowToMeta(ctx context.Context, r *packedRow, bins []fields.Field
 	}
 
 	if containsField(bins, fields.Utxos) {
-		if err := s.fillSpendingDatas(ctx, r, data, len(tx.Outputs)); err != nil {
+		if err := s.fillSpendingDatas(ctx, q, r, data, len(tx.Outputs)); err != nil {
 			return nil, err
 		}
 	}
@@ -232,8 +236,8 @@ func (s *Store) rowToMeta(ctx context.Context, r *packedRow, bins []fields.Field
 	return data, nil
 }
 
-func (s *Store) conflictingChildrenOf(ctx context.Context, hash []byte) ([]chainhash.Hash, error) {
-	rows, err := s.pool.Query(ctx, `SELECT child_hash FROM conflicting_children WHERE hash = $1`, hash)
+func (s *Store) conflictingChildrenOf(ctx context.Context, q pgxQuerier, hash []byte) ([]chainhash.Hash, error) {
+	rows, err := q.Query(ctx, `SELECT child_hash FROM conflicting_children WHERE hash = $1`, hash)
 	if err != nil {
 		return nil, errors.NewStorageError("packedsql: failed to fetch conflicting children", err)
 	}
@@ -254,12 +258,8 @@ func (s *Store) conflictingChildrenOf(ctx context.Context, hash []byte) ([]chain
 	return children, rows.Err()
 }
 
-func (s *Store) frozenVouts(ctx context.Context, hash []byte) (map[uint32]bool, error) {
-	if s == nil {
-		return nil, nil
-	}
-
-	rows, err := s.pool.Query(ctx, `SELECT vout FROM utxo_overrides WHERE hash = $1 AND frozen`, hash)
+func (s *Store) frozenVouts(ctx context.Context, q pgxQuerier, hash []byte) (map[uint32]bool, error) {
+	rows, err := q.Query(ctx, `SELECT vout FROM utxo_overrides WHERE hash = $1 AND frozen`, hash)
 	if err != nil {
 		return nil, errors.NewStorageError("packedsql: failed to fetch overrides", err)
 	}
@@ -280,13 +280,13 @@ func (s *Store) frozenVouts(ctx context.Context, hash []byte) (map[uint32]bool, 
 	return frozen, rows.Err()
 }
 
-func (s *Store) fillSpendingDatas(ctx context.Context, r *packedRow, data *meta.Data, outputCount int) error {
+func (s *Store) fillSpendingDatas(ctx context.Context, q pgxQuerier, r *packedRow, data *meta.Data, outputCount int) error {
 	spendBlobs := [][]byte{r.spends}
 
 	if r.pagesTotal > 0 {
 		hash := chainhash.Hash(r.hash)
 
-		pages, err := s.fetchPages(ctx, &hash)
+		pages, err := s.fetchPages(ctx, q, &hash)
 		if err != nil {
 			return err
 		}
@@ -300,7 +300,7 @@ func (s *Store) fillSpendingDatas(ctx context.Context, r *packedRow, data *meta.
 
 	if r.flags&flagHasOverrides != 0 {
 		var err error
-		if frozen, err = s.frozenVouts(ctx, r.hash); err != nil {
+		if frozen, err = s.frozenVouts(ctx, q, r.hash); err != nil {
 			return err
 		}
 	}

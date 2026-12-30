@@ -149,7 +149,7 @@ func (s *Store) parentOutputsChunk(ctx context.Context, chunk []utxo.Outpoint) (
 		spanOwner = append(spanOwner, idx)
 	}
 
-	err = s.fetchOutputBytes(ctx, spanRefs, spanList, func(i int, outputBytes []byte) error {
+	err = s.fetchOutputBytes(ctx, s.pool, spanRefs, spanList, func(i int, outputBytes []byte) error {
 		output := &bt.Output{}
 		if _, readErr := output.ReadFrom(bytes.NewReader(outputBytes)); readErr != nil {
 			results[spanOwner[i]] = &utxo.ParentOutput{Err: errors.NewTxInvalidError("packedsql: could not read parent output", readErr)}

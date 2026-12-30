@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/stretchr/testify/require"
 )
@@ -72,4 +74,65 @@ func TestUnspendOwnershipFence(t *testing.T) {
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT flags FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&flags))
 	require.NotZero(t, flags&flagLocked)
+}
+
+// TestUnspendDeleteAtHeight pins that a parent loses its delete_at_height with its first freed
+// output, and that a conflicting parent keeps it: nothing else would ever prune that row.
+func TestUnspendDeleteAtHeight(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	for i, tc := range []struct {
+		name        string
+		conflicting bool
+		overflow    bool
+	}{
+		{name: "page 0"},
+		{name: "overflow page", overflow: true},
+		{name: "page 0, conflicting", conflicting: true},
+		{name: "overflow page, conflicting", conflicting: true, overflow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := newExtendedTx(t, int(store.pageSize)+1, 740_000+uint64(i)*1000) //nolint:gosec
+
+			_, err := createTx(ctx, store, parent, 100,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			all := make([]uint32, len(parent.Outputs))
+			for v := range all {
+				all[v] = uint32(v) //nolint:gosec
+			}
+
+			spends, err := spendTx(ctx, store, newSpendingTx(t, parent, all...), 101)
+			require.NoError(t, err)
+
+			if tc.conflicting {
+				_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+				require.NoError(t, err)
+			}
+
+			_, before := minedStateOf(t, store, parent)
+			require.NotNil(t, before)
+
+			freed := spends[:1]
+			if tc.overflow {
+				freed = spends[store.pageSize:]
+			}
+
+			require.NoError(t, store.Unspend(ctx, freed))
+
+			_, after := minedStateOf(t, store, parent)
+
+			if tc.conflicting {
+				require.Equal(t, before, after)
+				return
+			}
+
+			require.Nil(t, after)
+		})
+	}
+
+	require.ErrorIs(t, store.Unspend(ctx, []*utxo.Spend{{TxID: &chainhash.Hash{1}}}), errors.ErrInvalidArgument,
+		"a spend without its spending data cannot name its spender")
 }

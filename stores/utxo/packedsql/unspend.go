@@ -1,9 +1,7 @@
 package packedsql
 
 import (
-	"bytes"
 	"context"
-	"slices"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -18,7 +16,6 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 	return s.inTx(ctx, "Unspend", func(dbTx pgx.Tx) error { return s.unspendIn(ctx, dbTx, spends, setLocked) })
 }
 
-// unspendIn frees the outputs in hash order, the order every writer locks its rows in.
 func (s *Store) unspendIn(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend, setLocked bool) error {
 	for _, sp := range spends {
 		if sp == nil || sp.TxID == nil || sp.SpendingData == nil || sp.SpendingData.TxID == nil {
@@ -26,10 +23,11 @@ func (s *Store) unspendIn(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend
 		}
 	}
 
-	ordered := slices.Clone(spends)
-	slices.SortStableFunc(ordered, func(a, b *utxo.Spend) int { return bytes.Compare(a.TxID[:], b.TxID[:]) })
+	if err := lockParents(ctx, dbTx, spends); err != nil {
+		return err
+	}
 
-	for _, sp := range ordered {
+	for _, sp := range spends {
 		if err := s.unspendOne(ctx, dbTx, sp, setLocked); err != nil {
 			return err
 		}
@@ -38,6 +36,9 @@ func (s *Store) unspendIn(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend
 	return nil
 }
 
+// unspendOne frees one output of a parent whose master row the caller has locked. The parent is no
+// longer fully spent, so it loses its delete_at_height. A conflicting parent keeps it, because that
+// height does not depend on its spends and is what gets the row pruned.
 func (s *Store) unspendOne(ctx context.Context, dbTx pgx.Tx, sp *utxo.Spend, setLocked bool) error {
 	page := pageOfVout(sp.Vout, s.pageSize)
 	slot := slotOfVout(sp.Vout, s.pageSize)
@@ -45,27 +46,22 @@ func (s *Store) unspendOne(ctx context.Context, dbTx pgx.Tx, sp *utxo.Spend, set
 	expected := packSpendingData(sp.SpendingData)
 	zeros := make([]byte, slotSpendSize)
 
-	lockedExpr := ""
+	masterExpr := "delete_at_height = CASE WHEN (flags & 4) <> 0 THEN delete_at_height END"
 	if setLocked {
-		lockedExpr = ", flags = flags | 8, conflict_owner = NULL"
+		masterExpr = "delete_at_height = NULL, flags = flags | 8, conflict_owner = NULL"
 	}
 
 	if page == 0 {
 		if _, err := dbTx.Exec(ctx,
 			`UPDATE packed_txs SET
 			   spends = overlay(spends PLACING $2::bytea FROM $3),
-			   spent_count = spent_count - 1,
-			   delete_at_height = NULL`+lockedExpr+`
+			   spent_count = spent_count - 1, `+masterExpr+`
 			 WHERE hash = $1 AND substring(spends FROM $3 FOR 36) = $4::bytea`,
 			sp.TxID[:], zeros, spendFrom, expected); err != nil {
 			return errors.NewStorageError("packedsql: unspend failed for %s:%d", sp.TxID, sp.Vout, err)
 		}
 
 		return nil
-	}
-
-	if err := lockMasters(ctx, dbTx, [][]byte{sp.TxID[:]}); err != nil {
-		return err
 	}
 
 	var wasComplete bool
@@ -85,14 +81,11 @@ func (s *Store) unspendOne(ctx context.Context, dbTx pgx.Tx, sp *utxo.Spend, set
 		return errors.NewStorageError("packedsql: unspend page update failed for %s:%d", sp.TxID, sp.Vout, err)
 	}
 
-	pagesSpentExpr := ""
 	if wasComplete {
-		pagesSpentExpr = ", pages_spent = pages_spent - 1"
+		masterExpr += ", pages_spent = pages_spent - 1"
 	}
 
-	if _, err = dbTx.Exec(ctx,
-		`UPDATE packed_txs SET delete_at_height = NULL`+pagesSpentExpr+lockedExpr+` WHERE hash = $1`,
-		sp.TxID[:]); err != nil {
+	if _, err = dbTx.Exec(ctx, `UPDATE packed_txs SET `+masterExpr+` WHERE hash = $1`, sp.TxID[:]); err != nil {
 		return errors.NewStorageError("packedsql: unspend master update failed for %s:%d", sp.TxID, sp.Vout, err)
 	}
 

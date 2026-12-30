@@ -63,12 +63,7 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	err := pgtx.Run(ctx, s.pool, "DeleteCompleteAndUnspend", func(dbTx pgx.Tx) error {
 		unowned, absent = false, false
 
-		parents := make([][]byte, len(spends))
-		for i, sp := range spends {
-			parents[i] = sp.TxID[:]
-		}
-
-		if err := lockMasters(ctx, dbTx, parents); err != nil {
+		if err := lockParents(ctx, dbTx, spends); err != nil {
 			return err
 		}
 

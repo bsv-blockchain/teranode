@@ -11,37 +11,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// SpendAndCreate spends the inputs and writes the record in one database transaction. A refused
+// spend or a failed create leaves nothing behind. When the record already exists, the spends stay
+// and the call reports ErrTxExists.
 func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
 	options, err := utxo.ParseCreateOptions(opts...)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return nil, nil, errors.NewStorageError("packedsql: failed to begin SpendAndCreate transaction", err)
-	}
-
-	committed := false
-
-	defer func() {
-		if !committed {
-			_ = dbTx.Rollback(ctx)
-		}
-	}()
-
-	commit := func() error {
-		if err := dbTx.Commit(ctx); err != nil {
-			return errors.NewStorageError("packedsql: failed to commit SpendAndCreate transaction", err)
-		}
-
-		committed = true
-
-		return nil
-	}
-
-	if _, err = dbTx.Exec(ctx, "SAVEPOINT sp1"); err != nil {
-		return nil, nil, errors.NewStorageError("packedsql: failed to create savepoint", err)
 	}
 
 	var spends []*utxo.Spend
@@ -56,72 +32,76 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 		if err != nil {
 			return nil, nil, err
 		}
+	}
 
-		if len(spends) > 0 {
-			if err = s.spendOnQuerier(ctx, dbTx, spends, blockHeight, options.IgnoreFlags); err != nil {
-				if _, rbErr := dbTx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp1"); rbErr != nil {
-					return nil, spends, errors.NewStorageError("packedsql: savepoint rollback failed after spend error", rbErr, err)
-				}
+	var (
+		md           *meta.Data
+		existsErr    error
+		createFailed bool
+	)
 
-				if !options.SpendOnly && s.onlyMissingParents(spends) && s.recordExists(ctx, dbTx, recordHash(tx, options)) {
-					for _, sp := range spends {
-						sp.Err = nil
-					}
+	err = s.inTx(ctx, "SpendAndCreate", func(dbTx pgx.Tx) error {
+		md, existsErr, createFailed = nil, nil, false
 
-					err = errors.NewTxExistsError("packedsql: transaction %s already exists, its spends were made by an earlier call", recordHash(tx, options))
-				}
-
-				if cErr := commit(); cErr != nil {
-					return nil, spends, cErr
-				}
-
-				return nil, spends, err
-			}
+		if spendErr := s.spendInputs(ctx, dbTx, tx, spends, blockHeight, options); spendErr != nil {
+			return spendErr
 		}
 
 		if options.SpendOnly {
-			if err = commit(); err != nil {
-				return nil, spends, err
-			}
-
-			return nil, spends, nil
+			return nil
 		}
-	}
 
-	rows, md, err := s.buildTxRows(tx, blockHeight, options)
-	if err != nil {
+		rows, built, createErr := s.buildTxRows(tx, blockHeight, options)
+		if createErr == nil {
+			createErr = s.insertTxRowsOn(ctx, dbTx, rows)
+		}
+
+		if errors.Is(createErr, errors.ErrTxExists) {
+			existsErr = createErr
+			return nil
+		}
+
+		if createErr != nil {
+			createFailed = true
+			return createErr
+		}
+
+		md = built
+
+		return nil
+	})
+
+	switch {
+	case createFailed:
 		return nil, nil, err
-	}
-
-	if err = s.insertTxRowsOn(ctx, dbTx, rows); err != nil {
-		if errors.Is(err, errors.ErrTxExists) {
-			if cErr := commit(); cErr != nil {
-				return nil, spends, cErr
-			}
-
-			return nil, spends, err
-		}
-
-		if _, rbErr := dbTx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp1"); rbErr != nil {
-			return nil, spends, errors.NewStorageError("packedsql: savepoint rollback failed after create error", rbErr, err)
-		}
-
-		if cErr := commit(); cErr != nil {
-			return nil, nil, cErr
-		}
-
-		return nil, nil, err
-	}
-
-	if err = commit(); err != nil {
+	case err != nil:
 		return nil, spends, err
-	}
-
-	if options.CreateOnly {
-		return md, nil, nil
+	case existsErr != nil:
+		return nil, spends, existsErr
 	}
 
 	return md, spends, nil
+}
+
+func (s *Store) spendInputs(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, spends []*utxo.Spend, blockHeight uint32, options *utxo.CreateOptions) error {
+	if len(spends) == 0 {
+		return nil
+	}
+
+	err := s.spendOnQuerier(ctx, dbTx, spends, blockHeight, options.IgnoreFlags)
+	if err == nil {
+		return nil
+	}
+
+	if !options.SpendOnly && s.onlyMissingParents(spends) && s.recordExists(ctx, dbTx, recordHash(tx, options)) {
+		for _, sp := range spends {
+			sp.Err = nil
+		}
+
+		return errors.NewTxExistsError("packedsql: transaction %s already exists, its spends were made by an earlier call", recordHash(tx, options))
+	}
+
+	return err
 }
 
 // SpendAndCreateMulti writes each dependency level of the list concurrently through the atomic

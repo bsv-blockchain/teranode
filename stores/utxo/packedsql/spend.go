@@ -26,48 +26,46 @@ type spendSlot struct {
 }
 
 type parentSpendGroup struct {
-	hash  chainhash.Hash
-	page  uint32
-	slots []spendSlot
+	hash         chainhash.Hash
+	page         uint32
+	outpointOnly bool
+	slots        []spendSlot
 }
 
+// groupSpendsByParentPage groups the spends by the row that holds their slots, in the order the
+// rows are locked: by parent hash, then page. Spends that carry no UTXO hash form their own group.
 func groupSpendsByParentPage(spends []*utxo.Spend, pageSize uint32) []*parentSpendGroup {
 	type key struct {
-		hash chainhash.Hash
-		page uint32
+		hash         chainhash.Hash
+		page         uint32
+		outpointOnly bool
 	}
 
 	byKey := make(map[key]*parentSpendGroup)
-	order := make([]key, 0, len(spends))
+	groups := make([]*parentSpendGroup, 0, len(spends))
 
 	for _, sp := range spends {
-		k := key{hash: *sp.TxID, page: pageOfVout(sp.Vout, pageSize)}
+		k := key{hash: *sp.TxID, page: pageOfVout(sp.Vout, pageSize), outpointOnly: sp.OutpointOnly}
 
 		g, ok := byKey[k]
 		if !ok {
-			g = &parentSpendGroup{hash: k.hash, page: k.page}
+			g = &parentSpendGroup{hash: k.hash, page: k.page, outpointOnly: k.outpointOnly}
 			byKey[k] = g
 
-			order = append(order, k)
+			groups = append(groups, g)
 		}
 
 		g.slots = append(g.slots, spendSlot{slot: slotOfVout(sp.Vout, pageSize), spend: sp})
 	}
 
-	groups := make([]*parentSpendGroup, 0, len(order))
-
-	sort.Slice(order, func(i, j int) bool {
-		c := bytes.Compare(order[i].hash[:], order[j].hash[:])
+	sort.SliceStable(groups, func(i, j int) bool {
+		c := bytes.Compare(groups[i].hash[:], groups[j].hash[:])
 		if c != 0 {
 			return c < 0
 		}
 
-		return order[i].page < order[j].page
+		return groups[i].page < groups[j].page
 	})
-
-	for _, k := range order {
-		groups = append(groups, byKey[k])
-	}
 
 	return groups
 }
@@ -97,70 +95,76 @@ func guardMask(ig utxo.IgnoreFlags) int16 {
 	return mask
 }
 
+// spendOnQuerier spends every output, and reports a refused one in its Spend.Err. Any other
+// failure stops it at once, because PostgreSQL has aborted the transaction. q must be a
+// transaction: the locks that make a refusal final last until it ends.
 func (s *Store) spendOnQuerier(ctx context.Context, q pgxQuerier, spends []*utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) error {
-	var hashed, outpointOnly []*utxo.Spend
-
 	for _, sp := range spends {
-		if sp.OutpointOnly {
-			outpointOnly = append(outpointOnly, sp)
-		} else {
-			hashed = append(hashed, sp)
-		}
+		sp.Err = nil
+		sp.ConflictingTxID = nil
 	}
 
-	skipIg := ig
-	skipIg.SkipUTXOHashCheck = true
+	var firstRefusal error
 
-	var firstErr error
+	for _, g := range groupSpendsByParentPage(spends, s.pageSize) {
+		groupIg := ig
+		groupIg.SkipUTXOHashCheck = ig.SkipUTXOHashCheck || g.outpointOnly
 
-	for _, part := range []struct {
-		spends []*utxo.Spend
-		ig     utxo.IgnoreFlags
-	}{{hashed, ig}, {outpointOnly, skipIg}} {
-		for _, g := range groupSpendsByParentPage(part.spends, s.pageSize) {
-			if err := s.spendGroup(ctx, q, g, blockHeight, part.ig); err != nil && firstErr == nil {
-				firstErr = err
+		if err := s.spendGroup(ctx, q, g, blockHeight, groupIg); err != nil {
+			return errors.NewUtxoError("packedsql: spend failed", err)
+		}
+
+		for _, sl := range g.slots {
+			if sl.spend.Err != nil && firstRefusal == nil {
+				firstRefusal = sl.spend.Err
 			}
 		}
 	}
 
-	if firstErr != nil {
-		return errors.NewUtxoError("packedsql: spend failed", firstErr)
+	if firstRefusal != nil {
+		return errors.NewUtxoError("packedsql: spend failed", firstRefusal)
 	}
 
 	return nil
 }
 
+// spendGroup spends the slots of one row. The page 0 UPDATE locks the master row it changes, and
+// re-checks its guards on the locked row. Everything else (an overflow page, whose guards live on
+// the master row, and the answer to a refused UPDATE) first locks the master row, so a freeze, a
+// lock or another spend of the parent either committed before and is seen, or waits.
 func (s *Store) spendGroup(ctx context.Context, q pgxQuerier, g *parentSpendGroup, blockHeight uint32, ig utxo.IgnoreFlags) error {
-	ok, err := s.trySpendSlots(ctx, q, g, g.slots, blockHeight, ig, false)
-	if err != nil {
+	if g.page == 0 {
+		if ok, err := s.trySpendSlots(ctx, q, g, g.slots, blockHeight, ig, false); err != nil || ok {
+			return err
+		}
+	}
+
+	if err := lockMasters(ctx, q, [][]byte{g.hash[:]}); err != nil {
 		return err
 	}
 
-	if ok {
-		return nil
+	if g.page > 0 {
+		if ok, err := s.trySpendSlots(ctx, q, g, g.slots, blockHeight, ig, false); err != nil || ok {
+			return err
+		}
 	}
 
-	var firstErr error
-
 	for _, sl := range g.slots {
-		ok, err = s.trySpendSlots(ctx, q, g, []spendSlot{sl}, blockHeight, ig, false)
+		ok, err := s.trySpendSlots(ctx, q, g, []spendSlot{sl}, blockHeight, ig, false)
 		if err != nil {
 			return err
 		}
 
-		if !ok {
-			if cErr := s.classifySlot(ctx, q, g, sl, blockHeight, ig); cErr != nil {
-				sl.spend.Err = cErr
+		if ok {
+			continue
+		}
 
-				if firstErr == nil {
-					firstErr = cErr
-				}
-			}
+		if sl.spend.Err, err = s.classifySlot(ctx, q, g, sl, blockHeight, ig); err != nil {
+			return err
 		}
 	}
 
-	return firstErr
+	return nil
 }
 
 // buildSpendSQL builds the conditional spend UPDATE for a group of slots on a single row.
@@ -355,13 +359,18 @@ WHERE m.hash = $1`,
 	return nil
 }
 
-func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGroup, sl spendSlot, blockHeight uint32, ig utxo.IgnoreFlags) error {
+// classifySlot answers a slot the conditional UPDATE did not spend: nil when the slot already
+// records this spend, or when it is spent here past an override that allows it, and otherwise why
+// it is refused. The caller holds the lock on the parent's master row. err is a failure to answer.
+//
+// A slot that already records this spend is a success whatever the parent's flags say. The spends
+// of a transaction commit together, so they were all made, and nothing changes.
+func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGroup, sl spendSlot, blockHeight uint32, ig utxo.IgnoreFlags) (refused, err error) {
 	var (
 		flags                  int16
 		coinbaseSpendingHeight int64
 		storedHash             []byte
 		storedSpend            []byte
-		err                    error
 	)
 
 	hashFrom := int(sl.slot)*slotHashSize + 1
@@ -382,37 +391,43 @@ func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGr
 
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return errors.NewTxNotFoundError("packedsql: transaction %s not found", g.hash)
+			return errors.NewTxNotFoundError("packedsql: transaction %s not found", g.hash), nil
 		}
 
-		return errors.NewStorageError("packedsql: spend classification failed for %s", g.hash, err)
+		return nil, errors.NewStorageError("packedsql: spend classification failed for %s", g.hash, err)
+	}
+
+	if bytes.Equal(storedSpend, packSpendingData(sl.spend.SpendingData)) {
+		return nil, nil
 	}
 
 	if flags&flagConflicting != 0 && !ig.IgnoreConflicting {
-		return errors.NewTxConflictingError("packedsql: transaction %s is conflicting", g.hash)
+		return errors.NewTxConflictingError("packedsql: transaction %s is conflicting", g.hash), nil
 	}
 
 	if flags&flagLocked != 0 && !ig.IgnoreLocked {
-		return errors.NewTxLockedError("packedsql: transaction %s is locked", g.hash)
+		return errors.NewTxLockedError("packedsql: transaction %s is locked", g.hash), nil
 	}
 
 	if flags&flagFrozen != 0 {
-		return errors.NewUtxoFrozenError("packedsql: utxo %s:%d is frozen", g.hash, sl.spend.Vout)
+		return errors.NewUtxoFrozenError("packedsql: utxo %s:%d is frozen", g.hash, sl.spend.Vout), nil
 	}
 
 	if flags&flagHasOverrides != 0 {
-		return s.spendWithOverrides(ctx, q, g, sl, blockHeight, ig)
+		var reassigned bool
+
+		if reassigned, refused, err = s.checkOverride(ctx, q, sl.spend, blockHeight, ig); refused != nil || err != nil {
+			return refused, err
+		}
+
+		if reassigned {
+			ig.SkipUTXOHashCheck = true
+		}
 	}
 
 	if flags&flagCoinbase != 0 && coinbaseSpendingHeight > int64(blockHeight) {
 		return errors.NewTxCoinbaseImmatureError("packedsql: coinbase %s not spendable until height %d (spending at %d)",
-			g.hash, coinbaseSpendingHeight, blockHeight)
-	}
-
-	expected := packSpendingData(sl.spend.SpendingData)
-
-	if bytes.Equal(storedSpend, expected) {
-		return nil
+			g.hash, coinbaseSpendingHeight, blockHeight), nil
 	}
 
 	if existing := unpackSpendingData(storedSpend); existing != nil {
@@ -423,111 +438,67 @@ func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGr
 			uh = *sl.spend.UTXOHash
 		}
 
-		return errors.NewUtxoSpentError(*sl.spend.TxID, sl.spend.Vout, uh, existing)
+		return errors.NewUtxoSpentError(*sl.spend.TxID, sl.spend.Vout, uh, existing), nil
 	}
 
 	// A zeroed hash slot means the output was never stored as a UTXO, so there is nothing
 	// to spend. On the hash-checking path this surfaces as a mismatch below; on the
 	// outpoint-only path there is no hash to compare against, so report it explicitly.
 	if ig.SkipUTXOHashCheck && isZeroBytes(storedHash) {
-		return errors.NewTxNotFoundError("packedsql: utxo %s:%d does not exist, output is not spendable", g.hash, sl.spend.Vout)
+		return errors.NewTxNotFoundError("packedsql: utxo %s:%d does not exist, output is not spendable", g.hash, sl.spend.Vout), nil
 	}
 
-	if !ig.SkipUTXOHashCheck && sl.spend.UTXOHash != nil && !bytes.Equal(storedHash, sl.spend.UTXOHash[:]) {
-		return errors.NewUtxoHashMismatchError("packedsql: utxo hash mismatch for %s:%d", g.hash, sl.spend.Vout)
+	if !ig.SkipUTXOHashCheck && (sl.spend.UTXOHash == nil || !bytes.Equal(storedHash, sl.spend.UTXOHash[:])) {
+		return errors.NewUtxoHashMismatchError("packedsql: utxo hash mismatch for %s:%d", g.hash, sl.spend.Vout), nil
 	}
 
-	return errors.NewUtxoError("packedsql: spend of %s:%d failed for an unknown reason", g.hash, sl.spend.Vout)
+	if flags&flagHasOverrides != 0 {
+		ok, tryErr := s.trySpendSlots(ctx, q, g, []spendSlot{sl}, blockHeight, ig, true)
+		if ok || tryErr != nil {
+			return nil, tryErr
+		}
+	}
+
+	return errors.NewUtxoError("packedsql: spend of %s:%d failed for an unknown reason", g.hash, sl.spend.Vout), nil
 }
 
-func (s *Store) spendWithOverrides(ctx context.Context, q pgxQuerier, g *parentSpendGroup, sl spendSlot, blockHeight uint32, ig utxo.IgnoreFlags) error {
-	vout := int(g.page)*int(s.pageSize) + int(sl.slot)
-
+// checkOverride reads the output's override row, if it has one. reassigned reports that the output
+// was reassigned to the UTXO hash the spend names, so the hash in the slot no longer applies.
+func (s *Store) checkOverride(ctx context.Context, q pgxQuerier, sp *utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) (reassigned bool, refused, err error) {
 	var (
 		frozen         bool
 		spendableIn    *int64
 		reassignedHash []byte
 	)
 
-	err := q.QueryRow(ctx,
+	err = q.QueryRow(ctx,
 		`SELECT frozen, spendable_in, reassigned_hash FROM utxo_overrides WHERE hash = $1 AND vout = $2`,
-		g.hash[:], vout).Scan(&frozen, &spendableIn, &reassignedHash)
-
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return errors.NewStorageError("packedsql: override lookup failed for %s:%d", g.hash, vout, err)
-	}
-
-	if err == nil {
-		if frozen {
-			return errors.NewUtxoFrozenError("packedsql: utxo %s:%d is frozen", g.hash, vout)
-		}
-
-		if spendableIn != nil && *spendableIn > int64(blockHeight) {
-			return errors.NewUtxoFrozenError("packedsql: utxo %s:%d is not spendable until height %d", g.hash, vout, *spendableIn)
-		}
-
-		if reassignedHash != nil && sl.spend.UTXOHash != nil && !ig.SkipUTXOHashCheck {
-			if !bytes.Equal(reassignedHash, sl.spend.UTXOHash[:]) {
-				return errors.NewUtxoHashMismatchError("packedsql: reassigned utxo hash mismatch for %s:%d", g.hash, vout)
-			}
-
-			ig.SkipUTXOHashCheck = true
-		}
-	}
-
-	ok, err := s.trySpendSlots(ctx, q, g, []spendSlot{sl}, blockHeight, ig, true)
+		sp.TxID[:], sp.Vout).Scan(&frozen, &spendableIn, &reassignedHash)
 	if err != nil {
-		return err
-	}
-
-	if ok {
-		return nil
-	}
-
-	expected := packSpendingData(sl.spend.SpendingData)
-
-	var (
-		storedSpend            []byte
-		masterFlags            int16
-		coinbaseSpendingHeight int64
-	)
-
-	spendFrom := int(sl.slot)*slotSpendSize + 1
-
-	if g.page == 0 {
-		err = q.QueryRow(ctx, `SELECT substring(spends FROM $2 FOR 36), flags, coinbase_spending_height FROM packed_txs WHERE hash = $1`,
-			g.hash[:], spendFrom).Scan(&storedSpend, &masterFlags, &coinbaseSpendingHeight)
-	} else {
-		err = q.QueryRow(ctx, `SELECT substring(p.spends FROM $3 FOR 36), m.flags, m.coinbase_spending_height
-			 FROM packed_tx_pages p JOIN packed_txs m ON m.hash = p.hash WHERE p.hash = $1 AND p.page = $2`,
-			g.hash[:], g.page, spendFrom).Scan(&storedSpend, &masterFlags, &coinbaseSpendingHeight)
-	}
-
-	if err != nil {
-		return errors.NewStorageError("packedsql: override spend re-read failed for %s:%d", g.hash, vout, err)
-	}
-
-	if masterFlags&flagCoinbase != 0 && coinbaseSpendingHeight > int64(blockHeight) {
-		return errors.NewTxCoinbaseImmatureError("packedsql: coinbase %s not spendable until height %d (spending at %d)",
-			g.hash, coinbaseSpendingHeight, blockHeight)
-	}
-
-	if bytes.Equal(storedSpend, expected) {
-		return nil
-	}
-
-	if existing := unpackSpendingData(storedSpend); existing != nil {
-		sl.spend.ConflictingTxID = existing.TxID
-
-		var uh chainhash.Hash
-		if sl.spend.UTXOHash != nil {
-			uh = *sl.spend.UTXOHash
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil, nil
 		}
 
-		return errors.NewUtxoSpentError(*sl.spend.TxID, sl.spend.Vout, uh, existing)
+		return false, nil, errors.NewStorageError("packedsql: override lookup failed for %s:%d", sp.TxID, sp.Vout, err)
 	}
 
-	return errors.NewUtxoHashMismatchError("packedsql: utxo hash mismatch for %s:%d", g.hash, vout)
+	if frozen {
+		return false, errors.NewUtxoFrozenError("packedsql: utxo %s:%d is frozen", sp.TxID, sp.Vout), nil
+	}
+
+	if spendableIn != nil && *spendableIn > int64(blockHeight) {
+		return false, errors.NewUtxoFrozenError("packedsql: utxo %s:%d is not spendable until height %d", sp.TxID, sp.Vout, *spendableIn), nil
+	}
+
+	if reassignedHash == nil || sp.UTXOHash == nil || ig.SkipUTXOHashCheck {
+		return false, nil, nil
+	}
+
+	if !bytes.Equal(reassignedHash, sp.UTXOHash[:]) {
+		return false, errors.NewUtxoHashMismatchError("packedsql: reassigned utxo hash mismatch for %s:%d", sp.TxID, sp.Vout), nil
+	}
+
+	return true, nil, nil
 }
 
 func isZeroBytes(b []byte) bool {

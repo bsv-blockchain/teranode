@@ -2,7 +2,6 @@ package packedsql
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -122,54 +121,101 @@ func TestFreezeSpentUTXOWithoutHashReturnsSpentError(t *testing.T) {
 	require.True(t, errors.Is(err, errors.ErrSpent), "got %v", err)
 }
 
-func TestFreezeRacingSpendNeverLeavesFrozenOverSpender(t *testing.T) {
+// TestFreezeAndSpendOfOneOutputSerialise holds one side open at the database until the other waits
+// for its row lock. The side that commits first wins and the other is refused, whether the slot is
+// on the master row or on an overflow page, and whether or not the parent already has an override.
+func TestFreezeAndSpendOfOneOutputSerialise(t *testing.T) {
 	store := newTestStore(t)
+	ctx := context.Background()
 
-	for i := 0; i < 8; i++ {
-		parent := newExtendedTx(t, 1, 720_000+uint64(i)*1000)
-		_, err := createTx(context.Background(), store, parent, 100)
-		require.NoError(t, err)
+	cases := []struct {
+		name        string
+		overflow    bool
+		hasOverride bool
+	}{
+		{name: "page 0"},
+		{name: "overflow page", overflow: true},
+		{name: "page 0, parent has an override", hasOverride: true},
+		{name: "overflow page, parent has an override", overflow: true, hasOverride: true},
+	}
 
-		uh, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
-		require.NoError(t, err)
-
-		var wg sync.WaitGroup
-
-		var spendErr, freezeErr error
-
-		wg.Add(2)
-
-		go func() {
-			defer wg.Done()
-
-			spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
-			if err != nil {
-				spendErr = err
-				return
+	for i, tc := range cases {
+		for _, freezeFirst := range []bool{true, false} {
+			name := tc.name + ", spend commits first"
+			if freezeFirst {
+				name = tc.name + ", freeze commits first"
 			}
 
-			spendErr = spends[0].Err
-		}()
+			t.Run(name, func(t *testing.T) {
+				seed := 720_000 + uint64(i)*2000 //nolint:gosec
+				if freezeFirst {
+					seed += 1000
+				}
 
-		go func() {
-			defer wg.Done()
+				parent := newExtendedTx(t, int(store.pageSize)+2, seed)
 
-			freezeErr = store.FreezeUTXOs(context.Background(),
-				[]*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: uh}}, store.settings)
-		}()
+				_, err := createTx(ctx, store, parent, 100)
+				require.NoError(t, err)
 
-		wg.Wait()
+				freezeOf := func(vout uint32) []*utxo.Spend {
+					uh, hashErr := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+					require.NoError(t, hashErr)
 
-		require.True(t, (spendErr == nil) != (freezeErr == nil),
-			"exactly one of spend and freeze must win: spend=%v freeze=%v", spendErr, freezeErr)
+					return []*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: vout, UTXOHash: uh}}
+				}
 
-		resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: uh})
-		require.NoError(t, err)
+				vout := uint32(0)
+				if tc.overflow {
+					vout = store.pageSize + 1
+				}
 
-		if spendErr == nil {
-			require.Equal(t, int(utxo.Status_SPENT), resp.Status)
-		} else {
-			require.Equal(t, int(utxo.Status_FROZEN), resp.Status)
+				if tc.hasOverride {
+					require.NoError(t, store.FreezeUTXOs(ctx, freezeOf(1), store.settings))
+				}
+
+				child := newSpendingTx(t, parent, vout)
+				target := freezeOf(vout)
+
+				holder, err := store.pool.Begin(ctx)
+				require.NoError(t, err)
+
+				defer func() { _ = holder.Rollback(ctx) }()
+
+				waiter := make(chan error, 1)
+
+				if freezeFirst {
+					require.NoError(t, store.freezeIn(ctx, holder, target))
+
+					go func() {
+						_, _, spendErr := store.SpendAndCreate(ctx, child, 101)
+						waiter <- spendErr
+					}()
+				} else {
+					spends, spendsErr := utxo.GetSpends(child)
+					require.NoError(t, spendsErr)
+					require.NoError(t, store.spendOnQuerier(ctx, holder, spends, 101, utxo.IgnoreFlags{}))
+
+					go func() { waiter <- store.FreezeUTXOs(ctx, target, store.settings) }()
+				}
+
+				waitForLockWait(t, store, "packed_tx")
+				require.NoError(t, holder.Commit(ctx))
+
+				resp, wantErr, wantStatus := (*utxo.SpendResponse)(nil), errors.ErrSpent, utxo.Status_SPENT
+				if freezeFirst {
+					wantErr, wantStatus = errors.ErrFrozen, utxo.Status_FROZEN
+				}
+
+				require.ErrorIs(t, awaitErr(t, waiter), wantErr)
+
+				resp, err = store.GetSpend(ctx, target[0])
+				require.NoError(t, err)
+				require.Equal(t, int(wantStatus), resp.Status)
+
+				if freezeFirst {
+					require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, vout), "a frozen output is not spent")
+				}
+			})
 		}
 	}
 }

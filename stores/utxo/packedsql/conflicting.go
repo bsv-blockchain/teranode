@@ -63,25 +63,58 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, v
 		newDAH = &dah
 	}
 
-	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
-	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
+	var (
+		affectedParentSpends []*utxo.Spend
+		spendingTxHashes     []chainhash.Hash
+	)
 
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	err := s.inTx(ctx, "SetConflicting", func(dbTx pgx.Tx) error {
+		var err error
+
+		affectedParentSpends, spendingTxHashes, err = s.setConflictingIn(ctx, dbTx, txHashes, value, newDAH)
+
+		return err
+	})
 	if err != nil {
-		return nil, nil, errors.NewStorageError("packedsql: failed to begin SetConflicting transaction", err)
+		return nil, nil, err
 	}
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
+	return affectedParentSpends, spendingTxHashes, nil
+}
+
+// setConflictingIn reads everything it answers with under the locks on the transactions' own rows
+// and on their parents, so a spend that commits first is in the answer, and one that comes later
+// sees the flag. The first read finds the parents: the inputs of a stored transaction never change.
+func (s *Store) setConflictingIn(ctx context.Context, dbTx pgx.Tx, txHashes []chainhash.Hash, value bool, newDAH *int64) ([]*utxo.Spend, []chainhash.Hash, error) {
+	toLock := hashBytesOf(txHashes)
 
 	for i := range txHashes {
-		txHash := txHashes[i]
-
-		md, err := s.Get(ctx, &txHash, fields.Tx, fields.Utxos)
+		md, err := s.getOn(ctx, dbTx, &txHashes[i], []fields.FieldName{fields.Tx})
 		if err != nil {
 			return nil, nil, err
 		}
 
-		if err = s.decorateMissingParents(ctx, md.Tx); err != nil {
+		for _, input := range md.Tx.Inputs {
+			toLock = append(toLock, input.PreviousTxIDChainHash()[:])
+		}
+	}
+
+	if err := lockMasters(ctx, dbTx, toLock); err != nil {
+		return nil, nil, err
+	}
+
+	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
+	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
+
+	for i := range txHashes {
+		txHash := txHashes[i]
+
+		md, err := s.getOn(ctx, dbTx, &txHash, []fields.FieldName{fields.Tx, fields.Utxos})
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if err = s.decorateMissingParents(ctx, dbTx, md.Tx); err != nil {
 			return nil, nil, err
 		}
 
@@ -129,10 +162,6 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, v
 		}
 	}
 
-	if err = dbTx.Commit(ctx); err != nil {
-		return nil, nil, errors.NewStorageError("packedsql: failed to commit SetConflicting transaction", err)
-	}
-
 	return affectedParentSpends, spendingTxHashes, nil
 }
 
@@ -149,14 +178,14 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 		return nil, errors.NewTxNotFoundError("packedsql: no transaction %s", txHash)
 	}
 
-	if err = s.decorateMissingParents(ctx, md.Tx); err != nil {
+	if err = s.decorateMissingParents(ctx, s.pool, md.Tx); err != nil {
 		return nil, err
 	}
 
 	return utxo.SpendsForTx(md.Tx)
 }
 
-func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
+func (s *Store) decorateMissingParents(ctx context.Context, q pgxQuerier, tx *bt.Tx) error {
 	stripped := false
 
 	for _, input := range tx.Inputs {
@@ -170,7 +199,7 @@ func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
 		return nil
 	}
 
-	return s.PreviousOutputsDecorate(ctx, tx)
+	return s.previousOutputsOn(ctx, q, 1, []*bt.Tx{tx})
 }
 
 func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
@@ -178,30 +207,31 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 		return nil
 	}
 
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin RemoveFromConflictingChildren transaction", err)
-	}
+	parents := make([][]byte, len(removals))
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	for _, r := range removals {
+	for i, r := range removals {
 		if r.ParentHash == nil || r.ChildHash == nil {
 			return errors.NewInvalidArgumentError("packedsql: parent and child hash must be non-nil")
 		}
 
-		if _, err = dbTx.Exec(ctx,
-			`DELETE FROM conflicting_children WHERE hash = $1 AND child_hash = $2`,
-			r.ParentHash[:], r.ChildHash[:]); err != nil {
-			return errors.NewStorageError("packedsql: failed to remove conflicting child", err)
+		parents[i] = r.ParentHash[:]
+	}
+
+	return s.inTx(ctx, "RemoveFromConflictingChildren", func(dbTx pgx.Tx) error {
+		if err := lockMasters(ctx, dbTx, parents); err != nil {
+			return err
 		}
-	}
 
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit RemoveFromConflictingChildren transaction", err)
-	}
+		for _, r := range removals {
+			if _, err := dbTx.Exec(ctx,
+				`DELETE FROM conflicting_children WHERE hash = $1 AND child_hash = $2`,
+				r.ParentHash[:], r.ChildHash[:]); err != nil {
+				return errors.NewStorageError("packedsql: failed to remove conflicting child", err)
+			}
+		}
 
-	return nil
+		return nil
+	})
 }
 
 const unlockDAHSQL = `delete_at_height = CASE
@@ -227,29 +257,41 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 		return nil
 	}
 
-	hashBytes := make([][]byte, len(txHashes))
-	for i := range txHashes {
-		hashBytes[i] = txHashes[i][:]
-	}
+	hashBytes := hashBytesOf(txHashes)
 
-	if value {
-		if _, err := s.pool.Exec(ctx,
-			`UPDATE packed_txs SET flags = flags | 8, conflict_owner = NULL, delete_at_height = NULL WHERE hash = ANY($1::bytea[])`,
-			hashBytes); err != nil {
-			return errors.NewStorageError("packedsql: failed to set locked flag", err)
+	return s.inTx(ctx, "SetLocked", func(dbTx pgx.Tx) error {
+		if err := lockMasters(ctx, dbTx, hashBytes); err != nil {
+			return err
+		}
+
+		if value {
+			if _, err := dbTx.Exec(ctx,
+				`UPDATE packed_txs SET flags = flags | 8, conflict_owner = NULL, delete_at_height = NULL WHERE hash = ANY($1::bytea[])`,
+				hashBytes); err != nil {
+				return errors.NewStorageError("packedsql: failed to set locked flag", err)
+			}
+
+			return nil
+		}
+
+		if _, err := dbTx.Exec(ctx,
+			`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+unlockDAHSQL+`
+			 WHERE hash = ANY($1::bytea[])`,
+			hashBytes, s.unlockDAH()); err != nil {
+			return errors.NewStorageError("packedsql: failed to clear locked flag", err)
 		}
 
 		return nil
+	})
+}
+
+func hashBytesOf(hashes []chainhash.Hash) [][]byte {
+	out := make([][]byte, len(hashes))
+	for i := range hashes {
+		out[i] = hashes[i][:]
 	}
 
-	if _, err := s.pool.Exec(ctx,
-		`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+unlockDAHSQL+`
-		 WHERE hash = ANY($1::bytea[])`,
-		hashBytes, s.unlockDAH()); err != nil {
-		return errors.NewStorageError("packedsql: failed to clear locked flag", err)
-	}
-
-	return nil
+	return out
 }
 
 // LockUnmined locks the listed transactions that are not mined on the longest chain. One UPDATE
@@ -260,10 +302,7 @@ func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]c
 		return nil, nil, nil
 	}
 
-	hashBytes := make([][]byte, len(txHashes))
-	for i := range txHashes {
-		hashBytes[i] = txHashes[i][:]
-	}
+	hashBytes := hashBytesOf(txHashes)
 
 	var locked, forkMined []chainhash.Hash
 
@@ -320,43 +359,43 @@ func (s *Store) RemoveBlockIDs(ctx context.Context, removals []utxo.BlockIDsRemo
 		return nil
 	}
 
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin RemoveBlockIDs transaction", err)
-	}
+	hashBytes := make([][]byte, len(removals))
 
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	for _, r := range removals {
+	for i, r := range removals {
 		if r.TxHash == nil {
 			return errors.NewInvalidArgumentError("packedsql: txHash must be non-nil")
 		}
 
-		var blockRefs []byte
+		hashBytes[i] = r.TxHash[:]
+	}
 
-		err = dbTx.QueryRow(ctx,
-			`SELECT block_refs FROM packed_txs WHERE hash = $1 FOR UPDATE`, r.TxHash[:]).Scan(&blockRefs)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
+	return s.inTx(ctx, "RemoveBlockIDs", func(dbTx pgx.Tx) error {
+		if err := lockMasters(ctx, dbTx, hashBytes); err != nil {
+			return err
+		}
+
+		for _, r := range removals {
+			var blockRefs []byte
+
+			if err := dbTx.QueryRow(ctx,
+				`SELECT block_refs FROM packed_txs WHERE hash = $1`, r.TxHash[:]).Scan(&blockRefs); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					continue
+				}
+
+				return errors.NewStorageError("packedsql: RemoveBlockIDs lookup failed for %s", r.TxHash, err)
 			}
 
-			return errors.NewStorageError("packedsql: RemoveBlockIDs lookup failed for %s", r.TxHash, err)
+			for _, blockID := range r.BlockIDs {
+				blockRefs = removeBlockRef(blockRefs, blockID)
+			}
+
+			if _, err := dbTx.Exec(ctx,
+				`UPDATE packed_txs SET block_refs = $2 WHERE hash = $1`, r.TxHash[:], blockRefs); err != nil {
+				return errors.NewStorageError("packedsql: RemoveBlockIDs update failed for %s", r.TxHash, err)
+			}
 		}
 
-		for _, blockID := range r.BlockIDs {
-			blockRefs = removeBlockRef(blockRefs, blockID)
-		}
-
-		if _, err = dbTx.Exec(ctx,
-			`UPDATE packed_txs SET block_refs = $2 WHERE hash = $1`, r.TxHash[:], blockRefs); err != nil {
-			return errors.NewStorageError("packedsql: RemoveBlockIDs update failed for %s", r.TxHash, err)
-		}
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit RemoveBlockIDs transaction", err)
-	}
-
-	return nil
+		return nil
+	})
 }
