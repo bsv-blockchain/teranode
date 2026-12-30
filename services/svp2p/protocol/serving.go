@@ -334,8 +334,8 @@ const (
 	getDataFilteredBlock
 
 	// getDataUnsupported is an inv type this port does not implement and which
-	// is NOT a block type — MSG_CMPCT_BLOCK and MSG_DATAREF_TX included, since
-	// go-wire decodes neither into a named constant.
+	// is NOT a block type, such as MSG_DATAREF_TX. MSG_CMPCT_BLOCK is not one:
+	// it is answered as getDataBlock (see blockType).
 	getDataUnsupported
 )
 
