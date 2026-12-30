@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/services/svp2p/bridge/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -1582,12 +1583,15 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 		name        string
 		preExisting bool
 		priorID     uint32
+		step        settings.LaneMigration
 		wantIDs     []uint32
 		wantIdxs    []int
 	}{
 		{name: "created", wantIDs: []uint32{42}, wantIdxs: []int{3}},
 		{name: "merged into existing record", preExisting: true, wantIDs: []uint32{42}, wantIdxs: []int{3}},
 		{name: "merged alongside an uncommitted id", preExisting: true, priorID: 7, wantIDs: []uint32{7, 42}, wantIdxs: []int{0, 3}},
+		{name: "merged at shadow", preExisting: true, priorID: 7, step: settings.LaneMigrationShadow, wantIDs: []uint32{7, 42}, wantIdxs: []int{0, 3}},
+		{name: "not merged at lanes, where the mined write has stopped", preExisting: true, priorID: 7, step: settings.LaneMigrationLanes, wantIDs: []uint32{7}, wantIdxs: []int{0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -1615,6 +1619,8 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 				}
 				require.NoError(t, err)
 			}
+
+			tSettings.UtxoStore.LaneMigration = tc.step
 
 			sm := &svp2pBridge{settings: tSettings, logger: logger, utxoStore: utxoStore}
 

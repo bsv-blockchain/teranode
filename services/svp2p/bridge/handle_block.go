@@ -1178,6 +1178,12 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// Chunked via the shared helper (issue 936): a single SetMinedMulti call with every
 	// existing tx in the block overruns the aerospike client connection pool on fat
 	// blocks (e.g. mainnet 755880 = 2.87M txs).
+	// At utxostore_laneMigration lanes this stamp stops with the mined write, as in
+	// quick validation: the block's lane rows say where it mined them.
+	if sm.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
 	subtreeIdxs := make([]int, 0, len(existingTxHashes))
 	for idx := range existingTxHashes {
 		subtreeIdxs = append(subtreeIdxs, idx)
