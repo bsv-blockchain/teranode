@@ -405,7 +405,7 @@ What is exempt:
 - `cmd` is exempt from the `context` rule only.
 - `assert.AnError`, `assert.CollectT`, `assert.ObjectsAreEqual` and `assert.ObjectsAreEqualValues` are allowed, because `require` has no version of them.
 
-The rules apply to lines a change adds or edits. Existing uses are left alone, but if you edit or move an old line that uses one of these calls, it is flagged. The first rule cannot tell a read from a write, so reads are flagged too.
+The rules apply to lines a change adds or edits. Existing uses are left alone, but if you edit or move an old line that uses one of these calls, it is flagged. The first rule cannot tell a read from a write, so reads are flagged too. It sees only calls made directly on a `usql.DB`. A call through an interface, such as `execQuerier` in `stores/blockchain/sql`, or through a struct that embeds `usql.DB`, is not flagged.
 
 If a use is valid, put `//nolint:forbidigo // <reason>` on that line.
 
