@@ -28,10 +28,11 @@ const (
 	RowTagRoaring64 RowTag = 1
 
 	// RowTagSeededRange is a range row the seeder wrote for a block below a UTXO snapshot's tip:
-	// its block took every position from First to Last, and it has no hole data. It lists only
-	// the block's transactions other than its coinbase that the snapshot holds, those with an
-	// unspent output at the snapshot's tip, so it can hold fewer members than the block has
-	// transactions.
+	// its block took every position from First to Last, and it has no hole data. In the seed's
+	// lane it lists only the block's transactions other than its coinbase that the snapshot
+	// holds, those with an unspent output at the snapshot's tip, so it can hold fewer members than
+	// the block has transactions. The seeder gives the block's coinbase its own row in the coinbase
+	// lane (CoinbaseLane) with this tag too, whether or not the snapshot holds the coinbase.
 	RowTagSeededRange RowTag = 2
 )
 
@@ -321,10 +322,15 @@ const (
 	arrayContainerMax          = 4096
 	bitmapContainerBytes       = 8192
 
-	// maxCanonicalRuns is the most runs a run-optimized container holds: a run container takes 2
-	// bytes plus 4 per run, and with more than 2,047 runs a bitmap container's 8,192 bytes is
-	// smaller, so RunOptimize stores it as a bitmap instead.
-	maxCanonicalRuns = (bitmapContainerBytes - 2) / 4
+	// bitmapContainerOverhead is what Roaring adds to bitmapContainerBytes when it compares a run
+	// container's size against a bitmap container's: the in-memory size of its bitmap container
+	// struct on a 64-bit build, not part of the serialized format.
+	bitmapContainerOverhead = 32
+
+	// maxCanonicalRuns is the most runs a run-optimized container holds: Roaring keeps a run
+	// container only while its 2 bytes plus 4 per run are strictly fewer than bitmapContainerBytes
+	// plus bitmapContainerOverhead. A test pins this limit against the library.
+	maxCanonicalRuns = (bitmapContainerBytes + bitmapContainerOverhead - 2 - 1) / 4
 )
 
 // checkContainers walks the serialized form of a 64-bit Roaring bitmap and checks, in one pass
@@ -333,7 +339,7 @@ const (
 // cardinality equal to its bits set, and runs in range, in rising order, neither overlapping nor
 // touching. It also refuses a run container of more than maxCanonicalRuns runs. Validate compares
 // every pair of runs in a run container, so a block whose scattered takes fill its containers with
-// close to 2,047 runs cost it most of a second; with the runs in order, each run against the next
+// close to 2,055 runs cost it most of a second; with the runs in order, each run against the next
 // is the same check. A buffer it cannot walk is refused too; ReadPortableFrom has already accepted
 // the buffer, so that means it is not the format checkContainers reads.
 func checkContainers(data []byte) error {

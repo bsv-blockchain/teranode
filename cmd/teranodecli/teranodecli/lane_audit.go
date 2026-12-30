@@ -65,8 +65,9 @@ It walks the main chain from the best block down to --from-height by parent hash
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
 against the block its position names only, so a duplicate coinbase (BIP30) is not a fault. A
 coinbase in another lane, a record that names only block ID 0 (seeded) and an unmined record are
-counted but not checked, because no row lists them. Block ID 0 is never checked; a record that also
-names a walked main-chain block is checked against that block. On utxoset, a transaction's identity
+counted but not checked, because no row lists them, except a seeded coinbase in lane 254: it is checked
+against the main-chain block at its height, or counted as below the walk under --from-height. A
+record that also names a walked main-chain block is checked against that block. On utxoset, a transaction's identity
 row in tx_ident names no block, so it is checked against the blocks its tx_mined rows name. With
 --from-height set, blocks without rows below the first walked block with rows are counted apart, since a block below the
 walk may have rows.

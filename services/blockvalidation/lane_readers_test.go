@@ -397,6 +397,28 @@ func laneReaderAnswerAll(t *testing.T, reader string) float64 {
 	return sum
 }
 
+// laneReaderAnswersEverywhere is teranode_lane_reader_answers_total over every reader, kind and via.
+func laneReaderAnswersEverywhere(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, f := range families {
+		if f.GetName() != "teranode_lane_reader_answers_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			sum += m.GetCounter().GetValue()
+		}
+	}
+
+	return sum
+}
+
 // gatedHeaderSource holds every header read until release is closed.
 type gatedHeaderSource struct {
 	lanereader.Source
