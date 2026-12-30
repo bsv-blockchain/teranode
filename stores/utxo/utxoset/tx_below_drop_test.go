@@ -631,6 +631,11 @@ func TestBelowPartitionReopensOnAnError(t *testing.T) {
 			}
 		}},
 		{name: "the refusal of the blocks fails", wantError: "no refusal", arrange: refusalFails},
+		{name: "the detach fails", wantError: "detach partition tx_below_l5_p0", arrange: func(t *testing.T, d *belowDrop) {
+			// DETACH CONCURRENTLY is refused while the table has a default partition.
+			_, err := d.s.pool.Exec(d.ctx, `CREATE TABLE tx_below_default PARTITION OF tx_below DEFAULT`)
+			require.NoError(t, err)
+		}},
 		{name: "the floors fail with the partition found closed", wantError: "no floors", arrange: func(t *testing.T, d *belowDrop) {
 			leftClosed(t, d)
 			floorsFail(d)
@@ -672,16 +677,26 @@ func TestBelowPartitionReopensOnAnError(t *testing.T) {
 	}
 }
 
-// A reopen whose lock is busy tries again until its bound, and past the bound the pass fails.
+// A reopen whose lock is busy tries again until its bound, and past the bound the pass fails. The
+// cancellation of the pass does not end the wait.
 func TestBelowPartitionReopenWaitsForItsLock(t *testing.T) {
+	waiting := `SELECT count(*) FROM pg_locks WHERE relation = 'tx_below_l5_p0'::regclass
+		AND mode = 'AccessExclusiveLock' AND NOT granted`
+
 	for _, tc := range []struct {
 		name  string
 		held  time.Duration
 		bound time.Duration
 		fails bool
+		// cancelled cancels the pass while the reopen waits, and foundClosed starts the pass on a
+		// partition an earlier one left closed.
+		cancelled, foundClosed bool
 	}{
 		{name: "a lock held briefly", held: 1500 * time.Millisecond, bound: 20 * time.Second},
 		{name: "a lock held past the bound", bound: 1500 * time.Millisecond, fails: true},
+		{name: "the pass cancelled while the recheck's keep waits", bound: 20 * time.Second, cancelled: true},
+		{name: "the pass cancelled while the keep of a partition found closed waits", bound: 20 * time.Second,
+			cancelled: true, foundClosed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := belowReopenTimeout
@@ -692,35 +707,89 @@ func TestBelowPartitionReopenWaitsForItsLock(t *testing.T) {
 			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
 			require.NoError(t, d.pass(belowFirstPass))
 
-			reader, err := d.s.pool.Begin(d.ctx)
+			writer, err := d.s.pool.Begin(d.ctx)
 			require.NoError(t, err)
 
 			released := make(chan struct{})
 			release := sync.OnceFunc(func() {
-				_ = reader.Rollback(d.ctx)
+				_ = writer.Rollback(d.ctx)
 				close(released)
 			})
 			t.Cleanup(release)
 
-			// The reader comes once the partition is closed, and the floor then short keeps it.
-			belowDropFault = func(step, _ string) error {
-				if step != "recheck" {
-					return nil
-				}
+			// The writer comes once the partition is closed, and the floor then short keeps it.
+			keepHeld := func() {
+				_, err := writer.Exec(d.ctx, `LOCK TABLE tx_below_l5_p0 IN ROW EXCLUSIVE MODE`)
+				require.NoError(t, err)
 
-				var n int
-				require.NoError(t, reader.QueryRow(d.ctx, `SELECT count(*) FROM tx_below_l5_p0`).Scan(&n))
 				d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 4, belowAnchor)}
 
 				if tc.held > 0 {
 					time.AfterFunc(tc.held, release)
 				}
-
-				return nil
 			}
 
+			height := belowFirstPass + d.s.belowDropWait()
+
+			if tc.foundClosed {
+				belowDropFault = func(step, _ string) error {
+					if step == "recheck" {
+						return errors.NewProcessingError("killed")
+					}
+
+					return nil
+				}
+
+				require.ErrorContains(t, d.pass(height), "killed")
+				require.True(t, d.closed(t))
+
+				belowDropFault = nil
+				height++
+
+				keepHeld()
+			} else {
+				belowDropFault = func(step, _ string) error {
+					if step == "recheck" {
+						keepHeld()
+					}
+
+					return nil
+				}
+			}
+
+			svc, err := d.s.GetPrunerService()
+			require.NoError(t, err)
+
+			ctx, cancel := context.WithCancel(d.ctx)
+			defer cancel()
+
+			canceller := make(chan struct{})
+
+			go func() {
+				defer close(canceller)
+
+				if !tc.cancelled {
+					return
+				}
+
+				// The lock outlives the cancel.
+				for ctx.Err() == nil {
+					var n int
+					if d.s.pool.QueryRow(d.ctx, waiting).Scan(&n) == nil && n > 0 {
+						cancel()
+						time.Sleep(time.Second)
+						release()
+					}
+
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+
 			failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("below"))
-			err = d.pass(belowFirstPass + d.s.belowDropWait())
+			_, err = svc.Prune(ctx, height, belowPassHash.String())
+
+			cancel()
+			<-canceller
 
 			if tc.fails {
 				require.ErrorContains(t, err, "tx_below_l5_p0")
@@ -730,9 +799,77 @@ func TestBelowPartitionReopenWaitsForItsLock(t *testing.T) {
 				return
 			}
 
-			require.NoError(t, err)
+			// A cancelled pass fails in the steps after the drop, and not in the drop.
+			if !tc.cancelled {
+				require.NoError(t, err)
+			}
+
 			<-released
 			d.requireOpen(t)
+			require.Equal(t, failed, testutil.ToFloat64(pruneStepErrors.WithLabelValues("below")), "no error of the drop")
+		})
+	}
+}
+
+// A detach that does not finish leaves a partition it never began open again, and one it left pending
+// closed. A later pass finishes either.
+func TestBelowPartitionUnfinishedDetach(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// mode is another session's lock on tx_below: the detach cannot start under the first, and
+		// cannot finish under the second.
+		mode    string
+		pending bool
+	}{
+		{name: "the detach gets no lock", mode: "SHARE UPDATE EXCLUSIVE"},
+		{name: "the detach is left pending", mode: "ACCESS SHARE", pending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newBelowDrop(t)
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+			require.NoError(t, d.pass(belowFirstPass))
+
+			holder, err := d.s.pool.Begin(d.ctx)
+			require.NoError(t, err)
+
+			release := sync.OnceFunc(func() { _ = holder.Rollback(d.ctx) })
+			t.Cleanup(release)
+
+			belowDropFault = func(step, _ string) error {
+				if step != "detach" {
+					return nil
+				}
+
+				_, err := holder.Exec(d.ctx, "LOCK TABLE ONLY tx_below IN "+tc.mode+" MODE")
+				require.NoError(t, err)
+
+				// Past the detach's deadline, while a reopen still waits.
+				if !tc.pending {
+					time.AfterFunc(detachTimeout+2*time.Second, release)
+				}
+
+				return nil
+			}
+
+			height := belowFirstPass + d.s.belowDropWait()
+			require.NoError(t, d.pass(height))
+
+			belowDropFault = nil
+
+			var attached, pending bool
+			require.NoError(t, d.s.pool.QueryRow(d.ctx, partitionStateSQL, "tx_below", "tx_below_l5_p0").Scan(&attached, &pending))
+			require.True(t, attached, "the partition is not detached")
+			require.Equal(t, tc.pending, pending, "pending detach")
+
+			if tc.pending {
+				require.True(t, d.closed(t), "a pending partition stays closed")
+			} else {
+				d.requireOpen(t)
+			}
+
+			release()
+			require.NoError(t, d.pass(height+1))
+			d.requireDropped(t)
 		})
 	}
 }

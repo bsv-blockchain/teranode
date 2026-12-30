@@ -313,6 +313,7 @@ var notPlannedStatements = map[string]string{
 	"belowWidthSQL":          "reads the one-row width record at startup",
 	"belowPresentSQL":        "reads the catalog once at startup",
 	"belowRecordWidthSQL":    "writes the one-row width record at startup",
+	"belowLockParentSQL":     "takes a table lock",
 	"widthsPresentSQL":       "reads the catalog once at startup",
 	"readWidthsSQL":          "reads the one-row width record at startup",
 	"writeWidthsSQL":         "writes the one-row width record at startup",

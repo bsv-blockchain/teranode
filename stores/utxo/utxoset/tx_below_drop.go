@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // LaneFloorSource reads the stored lane floors. blockchain.ClientI satisfies it.
@@ -20,11 +21,11 @@ type LaneFloorSource = pruner.LaneFloorSource
 // a pass without one reports an error and drops none. Call it before the pruner runs.
 func (s *Store) SetLaneFloorSource(source LaneFloorSource) { s.laneFloors = source }
 
-// belowLockTimeout is how long closing or reopening a partition waits for its lock. Every statement
+// belowLockTimeout is how long closing or reopening a partition waits for each lock. Every statement
 // on the parent that reaches the partition queues behind the request while it waits.
 const belowLockTimeout = "500ms"
 
-// belowReopenTimeout bounds how long reopening a partition tries for its lock, and
+// belowReopenTimeout bounds how long reopening a partition tries for its locks, and
 // belowReopenPause is between tries. A variable so a test can shorten the bound.
 var belowReopenTimeout = 10 * time.Second
 
@@ -36,6 +37,10 @@ const (
 	belowPassLockKey1, belowPassLockKey2 = 0x75747873, 0x62656c6f
 	belowPassPause                       = 100 * time.Millisecond
 )
+
+// belowPassReleaseTimeout bounds the unlock of a pass's lock and the close of its connection, so a
+// connection that stops answering does not hang the pass.
+const belowPassReleaseTimeout = 5 * time.Second
 
 // belowDropFault is a test hook called before the highest position of a partition the floor rests
 // inside is first read ("scan"), before a partition is closed ("close"), before the closed partition
@@ -77,6 +82,10 @@ SELECT c.relname,
  WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_below'::regclass)
    AND c.relkind = 'r'
    AND c.relname ~ '^tx_below_l[0-9]+_p[0-9]+$'`
+
+// belowLockParentSQL holds off a detach of a partition of tx_below until the transaction ends. Reads
+// and writes go on beside it.
+const belowLockParentSQL = `LOCK TABLE ONLY tx_below IN SHARE UPDATE EXCLUSIVE MODE`
 
 // belowSettleSQL records the floor position a partition is judged at, and the height its wait runs
 // from.
@@ -159,10 +168,11 @@ func belowJudgedAt(p belowPartition, floor lane.StoredFloor, from, width uint64)
 }
 
 // belowDropStats is what one partition's drop did, for its log line. crashed says the test hook
-// stopped it, which leaves the partition as a crash would.
+// stopped it, which leaves the partition as a crash would. closed says the partition may be closed
+// and still attached.
 type belowDropStats struct {
 	check, closing, recheck, detach, drop time.Duration
-	scanned, crashed                      bool
+	scanned, crashed, closed              bool
 	positions, ranges                     int
 }
 
@@ -177,13 +187,13 @@ type belowDropStats struct {
 // that found that position, (2) when the floor rests inside it, every row of it is below the floor,
 // and (3) no row of it holds a position the floor lists. A row in the way restarts the wait, so a
 // partition held back is read once a wait. The partition is then closed to new rows, and the
-// position, (2) and (3) are judged again on floors read after the close, which reopens it if any
-// fails. Otherwise blocks up to that floor's anchor are refused from then on, and the partition is
-// detached and dropped.
+// position, (2) and (3) are judged again on floors read after the close. If any fails it is kept,
+// and otherwise blocks up to that floor's anchor are refused from then on, and it is detached and
+// dropped.
 //
-// A closed partition refuses writes and the next pass waits for a new block. So an error before a
-// partition's detach reopens it, an error reading what the pass judges by reopens every partition
-// found closed, and an error at one partition reopens those found closed later in the list.
+// A closed partition refuses writes and the next pass waits for a new block. So a pass that leaves
+// one attached, on an error, a keep or an unfinished detach, reopens it, and a failing pass reopens
+// the closed ones it did not reach. One pending detach stays closed: nothing judges its rows again.
 //
 // One pass at a time runs on a database, and a second waits for it: it could otherwise reopen a
 // partition the first is about to detach.
@@ -249,7 +259,7 @@ func (s *Store) lockBelowPass(ctx context.Context) (func(), error) {
 		var locked bool
 		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, $2)`, int32(belowPassLockKey1), int32(belowPassLockKey2)).Scan(&locked); err != nil {
 			// The lock may have been granted, and closing the connection releases it.
-			_ = conn.Hijack().Close(context.Background())
+			closeBelowPassConn(conn)
 
 			return nil, errors.NewStorageError("[utxoset] take the tx_below pass lock", err)
 		}
@@ -270,12 +280,15 @@ func (s *Store) lockBelowPass(ctx context.Context) (func(), error) {
 	// The connection is closed rather than returned when the unlock does not answer true, because a
 	// pooled connection still holding the lock would stop every later pass.
 	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), belowPassReleaseTimeout)
+		defer cancel()
+
 		var released bool
 
-		err := conn.QueryRow(context.Background(), `SELECT pg_advisory_unlock($1, $2)`,
+		err := conn.QueryRow(ctx, `SELECT pg_advisory_unlock($1, $2)`,
 			int32(belowPassLockKey1), int32(belowPassLockKey2)).Scan(&released)
 		if err != nil || !released {
-			_ = conn.Hijack().Close(context.Background())
+			closeBelowPassConn(conn)
 
 			s.logger.Warnf("[utxoset] tx_below pass lock not released, its connection is closed instead: released %t, error %v", released, err)
 
@@ -284,6 +297,14 @@ func (s *Store) lockBelowPass(ctx context.Context) (func(), error) {
 
 		conn.Release()
 	}, nil
+}
+
+// closeBelowPassConn closes a pass lock's connection instead of returning it to the pool.
+func closeBelowPassConn(conn *pgxpool.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), belowPassReleaseTimeout)
+	defer cancel()
+
+	_ = conn.Hijack().Close(ctx)
 }
 
 // readBelowPass reads what a pass judges every partition by: the pass's block, the floors on its
@@ -433,46 +454,51 @@ func (s *Store) listBelowPartitions(ctx context.Context) ([]belowTable, error) {
 	return tables, nil
 }
 
-// dropBelowPartition drops one partition if the rules allow, and reports whether it did. Before the
+// dropBelowPartition runs dropBelowSteps and reopens the partition if they may have left it closed
+// and attached, however they ended short of a crash. An error of theirs is returned before one of the
+// reopen, which is then logged.
+func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor lane.StoredFloor,
+	recorded belowRecorded, height uint32, blockHash *chainhash.Hash, stats *belowDropStats) (bool, error) {
+	gone, err := s.dropBelowSteps(ctx, table, floor, recorded, height, blockHash, stats)
+
+	switch {
+	case !stats.closed || stats.crashed:
+		return gone, err
+	case err != nil:
+		return gone, s.reopenAfter(ctx, table.belowPartition, err)
+	default:
+		return gone, s.reopenBelow(ctx, table.belowPartition)
+	}
+}
+
+// dropBelowSteps drops one partition if the rules allow, and reports whether it did. Before the
 // detach it raises the refused height to the anchor of the floor the recheck used: each block up to
 // there is stored, and from the detach on no reader finds the partition's rows. A partition already
 // detached, or pending detach, passed the rules and raised the height in a pass that did not finish,
 // and is finished without judging it again, with a floor or without one. A pass stopped between the
-// raise and the detach leaves the height raised and the partition attached, to be judged again, which
-// may reopen it.
-func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor lane.StoredFloor,
+// raise and the detach leaves the height raised and the partition attached, to be judged again.
+//
+// It keeps stats.closed true while the partition may be closed and attached.
+func (s *Store) dropBelowSteps(ctx context.Context, table belowTable, floor lane.StoredFloor,
 	recorded belowRecorded, height uint32, blockHash *chainhash.Hash, stats *belowDropStats) (bool, error) {
 	p := table.belowPartition
 
 	if table.attached && !table.detachPending {
 		started := time.Now()
-		isClosed := table.closed
-
-		// failed is the answer for an error before the detach.
-		failed := func(err error) (bool, error) {
-			if isClosed && !stats.crashed {
-				err = s.reopenAfter(ctx, p, err)
-			}
-
-			return false, err
-		}
+		stats.closed = table.closed
 
 		keep, err := s.belowKeptForNow(ctx, p, floor, recorded, height, stats)
 		if err != nil {
-			return failed(err)
+			return false, err
 		}
 
 		stats.check = time.Since(started)
 
 		if keep {
-			if isClosed {
-				return false, s.reopenBelow(ctx, p)
-			}
-
 			return false, nil
 		}
 
-		if !isClosed {
+		if !stats.closed {
 			if err := s.belowFault("close", p, stats); err != nil {
 				return false, err
 			}
@@ -480,18 +506,13 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 			started = time.Now()
 
 			closed, err := s.closeBelow(ctx, p)
-			if err != nil {
-				// The close may have committed all the same, its answer lost.
-				isClosed = true
+			// An error does not say the close did not commit: its answer may be lost.
+			stats.closed = closed || err != nil
 
-				return failed(err)
+			if err != nil || !closed {
+				return false, err
 			}
 
-			if !closed {
-				return false, nil
-			}
-
-			isClosed = true
 			stats.closing = time.Since(started)
 		}
 
@@ -504,7 +525,7 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 		// Nothing lands in the partition from here, so a second look holds until it is gone.
 		floors, err := s.belowFloors(ctx, height, blockHash)
 		if err != nil {
-			return failed(err)
+			return false, err
 		}
 
 		floor = floors[p.lane]
@@ -513,23 +534,19 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 		at, partly, ok := belowJudgedAt(p, floor, recorded.from(p, s.belowWidth), s.belowWidth)
 		if keep = !ok || at != recorded.settled[p].floor; !keep {
 			if keep, err = s.belowHolds(ctx, p, floor, partly, stats); err != nil {
-				return failed(err)
+				return false, err
 			}
 		}
 
 		stats.recheck = time.Since(started)
 
 		if keep {
-			if err := s.forgetBelowSettled(ctx, p, recorded); err != nil {
-				return failed(err)
-			}
-
-			return false, s.reopenBelow(ctx, p)
+			return false, s.forgetBelowSettled(ctx, p, recorded)
 		}
 
 		// On its own and before the detach, so a detach or a drop left unfinished refuses them too.
 		if _, err := s.pool.Exec(ctx, belowRefuseSQL, int32(floor.AnchorHeight)); err != nil { //nolint:gosec // a block height
-			return failed(errors.NewStorageError("[utxoset] refuse the blocks up to the anchor of the drop of partition %s", p.name(), err))
+			return false, errors.NewStorageError("[utxoset] refuse the blocks up to the anchor of the drop of partition %s", p.name(), err)
 		}
 
 		if err := s.belowFault("detach", p, stats); err != nil {
@@ -544,6 +561,7 @@ func (s *Store) dropBelowPartition(ctx context.Context, table belowTable, floor 
 		return false, err
 	}
 
+	stats.closed = false
 	stats.detach = time.Since(started)
 
 	if s.dropHook != nil {
@@ -785,15 +803,15 @@ func (s *Store) closeBelow(ctx context.Context, p belowPartition) (bool, error) 
 	return s.alterBelow(ctx, p, fmt.Sprintf("ALTER TABLE %[1]s ADD CONSTRAINT %[1]s_closed CHECK (false) NOT VALID", p.name()))
 }
 
-// reopenBelow takes the constraint off again, trying while its lock is not granted, for at most
-// belowReopenTimeout.
+// reopenBelow takes the constraint off a partition that is still attached, trying while a lock is
+// not granted, for at most belowReopenTimeout. The cancellation of ctx does not reach it.
 func (s *Store) reopenBelow(ctx context.Context, p belowPartition) error {
-	ctx, cancel := context.WithTimeout(ctx, belowReopenTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), belowReopenTimeout)
 	defer cancel()
 
 	for {
-		open, err := s.alterBelow(ctx, p, fmt.Sprintf("ALTER TABLE %[1]s DROP CONSTRAINT IF EXISTS %[1]s_closed", p.name()))
-		if err != nil || open {
+		done, err := s.tryReopenBelow(ctx, p)
+		if err != nil || done {
 			return err
 		}
 
@@ -803,6 +821,55 @@ func (s *Store) reopenBelow(ctx context.Context, p belowPartition) error {
 		case <-time.After(belowReopenPause):
 		}
 	}
+}
+
+// tryReopenBelow reports false when a lock was not granted in time. The lock on tx_below holds off a
+// detach while the partition's state is read and acted on. One pending detach or detached keeps its
+// constraint, since nothing judges its rows again. It locks the parent first, as a detach does.
+func (s *Store) tryReopenBelow(ctx context.Context, p belowPartition) (bool, error) {
+	failed := func(err error) (bool, error) {
+		if isLockTimeout(err) {
+			return false, nil
+		}
+
+		return false, errors.NewStorageError("[utxoset] reopen partition %s", p.name(), err)
+	}
+
+	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return failed(err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	if _, err := dbTx.Exec(ctx, "SET LOCAL lock_timeout = '"+belowLockTimeout+"'; "+belowLockParentSQL); err != nil {
+		return failed(err)
+	}
+
+	var attached, detachPending bool
+
+	err = dbTx.QueryRow(ctx, partitionStateSQL, "tx_below", p.name()).Scan(&attached, &detachPending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return true, nil // dropped
+	}
+
+	if err != nil {
+		return failed(err)
+	}
+
+	if !attached || detachPending {
+		return true, nil
+	}
+
+	if _, err := dbTx.Exec(ctx, fmt.Sprintf("ALTER TABLE %[1]s DROP CONSTRAINT IF EXISTS %[1]s_closed", p.name())); err != nil {
+		return failed(err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return failed(err)
+	}
+
+	return true, nil
 }
 
 // reopenClosed reopens the partitions of tables listed closed and still attached, for a pass that is
@@ -817,10 +884,9 @@ func (s *Store) reopenClosed(ctx context.Context, tables []belowTable, cause err
 	return cause
 }
 
-// reopenAfter reopens a closed partition for a pass that is failing with cause, on a context the
-// pass's cancellation does not reach, and returns cause.
+// reopenAfter reopens a closed partition for a pass that is failing with cause, and returns cause.
 func (s *Store) reopenAfter(ctx context.Context, p belowPartition, cause error) error {
-	if err := s.reopenBelow(context.WithoutCancel(ctx), p); err != nil {
+	if err := s.reopenBelow(ctx, p); err != nil {
 		s.logger.Warnf("[utxoset] partition %s stays closed after a failed pass: %v", p.name(), err)
 	}
 
