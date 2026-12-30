@@ -14,24 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSpendRoutingIsStableByHash(t *testing.T) {
-	const workers = 8
-
-	hash := make([]byte, 32)
-	for i := range hash {
-		hash[i] = byte(i * 7)
-	}
-
-	first := spendWorkerIndex(hash, workers)
-
-	for i := 0; i < 100; i++ {
-		require.Equal(t, first, spendWorkerIndex(hash, workers))
-	}
-
-	require.GreaterOrEqual(t, first, 0)
-	require.Less(t, first, workers)
-}
-
 func BenchmarkSuite(b *testing.B) {
 	store := newTestStore(b)
 	tests.Benchmark(b, store)
@@ -65,7 +47,7 @@ func BenchmarkCreateAndSpend(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		parent := newExtendedTx(b, 2, 1_000_000+uint64(i))
 
-		if _, err := store.Create(ctx, parent, 100); err != nil {
+		if _, err := createTx(ctx, store, parent, 100); err != nil {
 			b.Fatal(err)
 		}
 

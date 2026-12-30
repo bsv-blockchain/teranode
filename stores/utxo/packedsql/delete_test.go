@@ -24,7 +24,7 @@ func TestDeleteRemovesEverything(t *testing.T) {
 	store := newTestStore(t)
 
 	tx := newExtendedTx(t, int(store.pageSize)+1, 800_000)
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	utxoHash0, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), tx.Outputs[0], 0)

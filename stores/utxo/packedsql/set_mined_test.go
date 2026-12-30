@@ -16,9 +16,9 @@ func TestSetMinedMulti(t *testing.T) {
 	tx1 := newExtendedTx(t, 1, 400_000)
 	tx2 := newExtendedTx(t, 1, 401_000)
 
-	_, err := store.Create(context.Background(), tx1, 100)
+	_, err := createTx(context.Background(), store, tx1, 100)
 	require.NoError(t, err)
-	_, err = store.Create(context.Background(), tx2, 100)
+	_, err = createTx(context.Background(), store, tx2, 100)
 	require.NoError(t, err)
 
 	hashes := []*chainhash.Hash{tx1.TxIDChainHash(), tx2.TxIDChainHash()}
@@ -48,10 +48,10 @@ func TestSetMinedStampsDAHForFullySpent(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 410_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.NoError(t, err)
 
 	_, err = store.SetMinedMulti(context.Background(), []*chainhash.Hash{parent.TxIDChainHash()},
@@ -71,7 +71,7 @@ func TestUnsetMined(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 420_000)
 
-	_, err := store.Create(context.Background(), tx, 100,
+	_, err := createTx(context.Background(), store, tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 100, SubtreeIdx: 0, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -115,7 +115,7 @@ func TestMarkTransactionsOnLongestChain(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 440_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	require.NoError(t, store.MarkTransactionsOnLongestChain(context.Background(),
@@ -165,7 +165,7 @@ func TestUnsetMinedKeepsExistingUnminedSince(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 450_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	before, _ := minedStateOf(t, store, tx)
@@ -186,11 +186,11 @@ func TestSetMinedOffChainKeepsDAHWhileStillMined(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 460_000)
 
-	_, err := store.Create(context.Background(), tx, 100,
+	_, err := createTx(context.Background(), store, tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, tx, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, tx, 0), 101)
 	require.NoError(t, err)
 
 	_, dahBefore := minedStateOf(t, store, tx)
@@ -222,11 +222,11 @@ func TestMarkOnLongestChainRestampsDAHOfFullySpentTx(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 470_000)
 
-	_, err := store.Create(context.Background(), tx, 100,
+	_, err := createTx(context.Background(), store, tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, tx, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, tx, 0), 101)
 	require.NoError(t, err)
 
 	hashes := []chainhash.Hash{*tx.TxIDChainHash()}

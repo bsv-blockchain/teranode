@@ -10,7 +10,6 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
-	"github.com/jackc/pgx/v5"
 )
 
 type masterRow struct {
@@ -58,32 +57,6 @@ ON CONFLICT (hash) DO NOTHING`
 const insertPageSQL = `INSERT INTO packed_tx_pages (hash, page, spendable_count, spent_count, spends, utxo_hashes)
 VALUES ($1,$2,$3,0,$4,$5)
 ON CONFLICT (hash, page) DO NOTHING`
-
-func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
-	options := &utxo.CreateOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
-	rows, md, err := s.buildTxRows(tx, blockHeight, options)
-	if err != nil {
-		return nil, err
-	}
-
-	if s.createBatcher != nil {
-		if err = s.createViaBatcher(ctx, rows); err != nil {
-			return nil, err
-		}
-
-		return md, nil
-	}
-
-	if err = s.insertTxRows(ctx, rows); err != nil {
-		return nil, err
-	}
-
-	return md, nil
-}
 
 func recordHash(tx *bt.Tx, options *utxo.CreateOptions) *chainhash.Hash {
 	if options.TxID != nil {
@@ -287,29 +260,6 @@ func packOutputs(tx *bt.Tx) []byte {
 	}
 
 	return packOffsetBlob(items)
-}
-
-func (s *Store) insertTxRows(ctx context.Context, rows *txRows) error {
-	if len(rows.pages) == 0 {
-		return s.insertTxRowsOn(ctx, s.pool, rows)
-	}
-
-	dbTx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return errors.NewStorageError("packedsql: failed to begin create transaction", err)
-	}
-
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	if err = s.insertTxRowsOn(ctx, dbTx, rows); err != nil {
-		return err
-	}
-
-	if err = dbTx.Commit(ctx); err != nil {
-		return errors.NewStorageError("packedsql: failed to commit create transaction", err)
-	}
-
-	return nil
 }
 
 func (s *Store) insertTxRowsOn(ctx context.Context, q pgxQuerier, rows *txRows) error {

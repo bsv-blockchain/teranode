@@ -15,7 +15,7 @@ func TestFreezeBlocksSpend(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 2, 700_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	utxoHash1, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[1], 1)
@@ -25,11 +25,11 @@ func TestFreezeBlocksSpend(t *testing.T) {
 
 	require.NoError(t, store.FreezeUTXOs(context.Background(), []*utxo.Spend{frozen}, store.settings))
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 1), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 1), 101)
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrFrozen), "got %v", spends[0].Err)
 
-	spends, err = store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	spends, err = spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 
@@ -42,7 +42,7 @@ func TestUnfreezeRestoresSpend(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 710_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	utxoHash0, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
@@ -61,7 +61,7 @@ func TestUnfreezeRestoresSpend(t *testing.T) {
 		`SELECT flags FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&flags))
 	require.Zero(t, flags&flagHasOverrides)
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -70,7 +70,7 @@ func TestReassign(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 720_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	utxoHash0, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
@@ -91,7 +91,7 @@ func TestReassign(t *testing.T) {
 	require.NoError(t, store.FreezeUTXOs(context.Background(), []*utxo.Spend{oldSpend}, store.settings))
 	require.NoError(t, store.ReAssignUTXO(context.Background(), oldSpend, newSpend, store.settings))
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.Error(t, err)
 	require.Error(t, spends[0].Err)
 
@@ -99,7 +99,7 @@ func TestReassign(t *testing.T) {
 
 	spenderTx := newSpendingTx(t, parent, 0)
 
-	spends, err = store.Spend(context.Background(), spenderTx, spendableAt, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+	spends, err = spendTx(context.Background(), store, spenderTx, spendableAt, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -108,10 +108,10 @@ func TestFreezeSpentUTXOWithoutHashReturnsSpentError(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 710_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 
@@ -127,7 +127,7 @@ func TestFreezeRacingSpendNeverLeavesFrozenOverSpender(t *testing.T) {
 
 	for i := 0; i < 8; i++ {
 		parent := newExtendedTx(t, 1, 720_000+uint64(i)*1000)
-		_, err := store.Create(context.Background(), parent, 100)
+		_, err := createTx(context.Background(), store, parent, 100)
 		require.NoError(t, err)
 
 		uh, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
@@ -142,7 +142,7 @@ func TestFreezeRacingSpendNeverLeavesFrozenOverSpender(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+			spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 			if err != nil {
 				spendErr = err
 				return

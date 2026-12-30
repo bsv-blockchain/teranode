@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -96,60 +95,6 @@ func guardMask(ig utxo.IgnoreFlags) int16 {
 	}
 
 	return mask
-}
-
-func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
-	if blockHeight == 0 {
-		return nil, errors.NewProcessingError("packedsql: blockHeight must be greater than zero")
-	}
-
-	var ig utxo.IgnoreFlags
-	if len(ignoreFlags) > 0 {
-		ig = ignoreFlags[0]
-	}
-
-	var (
-		spends []*utxo.Spend
-		err    error
-	)
-
-	if ig.SkipUTXOHashCheck {
-		spends, err = utxo.GetSpendsOutpointOnly(tx)
-	} else {
-		spends, err = utxo.GetSpends(tx)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if len(spends) == 0 {
-		return nil, errors.NewProcessingError("packedsql: no spends provided")
-	}
-
-	if len(s.spendChans) > 0 {
-		err = s.spendViaWorkers(ctx, groupSpendsByParentPage(spends, s.pageSize), blockHeight, ig)
-	} else {
-		err = s.spendOnQuerier(ctx, s.pool, spends, blockHeight, ig)
-	}
-
-	if err != nil && needsRollback(spends) {
-		succeeded := make([]*utxo.Spend, 0, len(spends))
-
-		for _, sp := range spends {
-			if sp.Err == nil {
-				succeeded = append(succeeded, sp)
-			}
-		}
-
-		if len(succeeded) > 0 {
-			if rbErr := s.Unspend(ctx, succeeded); rbErr != nil {
-				s.logger.Errorf("packedsql: failed to roll back %d spends after spend failure: %v", len(succeeded), rbErr)
-			}
-		}
-	}
-
-	return spends, err
 }
 
 func (s *Store) spendOnQuerier(ctx context.Context, q pgxQuerier, spends []*utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) error {
@@ -593,21 +538,4 @@ func isZeroBytes(b []byte) bool {
 	}
 
 	return true
-}
-
-func needsRollback(spends []*utxo.Spend) bool {
-	for _, sp := range spends {
-		if sp.Err == nil {
-			continue
-		}
-
-		if errors.Is(sp.Err, errors.ErrSpent) ||
-			errors.Is(sp.Err, errors.ErrTxConflicting) ||
-			errors.Is(sp.Err, errors.ErrFrozen) ||
-			errors.Is(sp.Err, errors.ErrUtxoHashMismatch) {
-			return true
-		}
-	}
-
-	return false
 }

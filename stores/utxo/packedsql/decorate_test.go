@@ -19,9 +19,9 @@ func TestBatchDecorate(t *testing.T) {
 	tx2 := newExtendedTx(t, 2, 121_000)
 	unknown := newExtendedTx(t, 1, 122_000)
 
-	_, err := store.Create(context.Background(), tx1, 100)
+	_, err := createTx(context.Background(), store, tx1, 100)
 	require.NoError(t, err)
-	_, err = store.Create(context.Background(), tx2, 100)
+	_, err = createTx(context.Background(), store, tx2, 100)
 	require.NoError(t, err)
 
 	items := []*utxo.UnresolvedMetaData{
@@ -49,7 +49,7 @@ func TestPreviousOutputsDecorate(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 2, 130_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := bt.NewTx()
@@ -67,7 +67,7 @@ func TestBatchPreviousOutputsDecorateSkipsDecorated(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 140_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	existing := bscript.NewFromBytes([]byte{0x51})
@@ -101,7 +101,7 @@ func TestOutputsColumnPartialRead(t *testing.T) {
 		LockingScript: bscript.NewFromBytes(bigScript),
 	})
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	var attstorage string
@@ -132,11 +132,11 @@ func TestPreviousOutputsDecorateHugeVoutIsNotFound(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 2, 130_000)
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	sibling := newExtendedTx(t, 1, 131_000)
-	_, err = store.Create(ctx, sibling, 100)
+	_, err = createTx(ctx, store, sibling, 100)
 	require.NoError(t, err)
 
 	hugeVout := newSpendingTx(t, parent, 0)

@@ -17,7 +17,7 @@ func TestGetRoundTrip(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 2, 80_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	md, err := store.Get(context.Background(), tx.TxIDChainHash())
@@ -36,7 +36,7 @@ func TestGetFieldsSubset(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 90_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	md, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Fee, fields.LockTime)
@@ -58,7 +58,7 @@ func TestGetMetaFillsData(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 105_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	var data meta.Data
@@ -73,7 +73,7 @@ func TestGetSpendStates(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 2, 110_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), tx.Outputs[1], 1)
@@ -110,7 +110,7 @@ func TestGetSpendNonexistentVoutIsNotFound(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 2, 95_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 40})
@@ -120,4 +120,30 @@ func TestGetSpendNonexistentVoutIsNotFound(t *testing.T) {
 	resp, err = store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: store.pageSize + 5})
 	require.NoError(t, err)
 	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
+}
+
+func TestGetUtxosOnFrozenMultiPageTx(t *testing.T) {
+	store := newTestStore(t)
+
+	parent := newExtendedTx(t, int(store.pageSize)+2, 920_000)
+	_, err := createTx(context.Background(), store, parent, 100)
+	require.NoError(t, err)
+
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
+	require.NoError(t, err)
+	require.NoError(t, spends[0].Err)
+
+	utxoHash1, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[1], 1)
+	require.NoError(t, err)
+
+	require.NoError(t, store.FreezeUTXOs(context.Background(),
+		[]*utxo.Spend{{TxID: parent.TxIDChainHash(), Vout: 1, UTXOHash: utxoHash1}}, store.settings))
+
+	md, err := store.Get(context.Background(), parent.TxIDChainHash(), fields.Utxos)
+	require.NoError(t, err)
+	require.Len(t, md.SpendingDatas, int(store.pageSize)+2)
+	require.NotNil(t, md.SpendingDatas[0])
+	require.NotNil(t, md.SpendingDatas[1])
+	require.Nil(t, md.SpendingDatas[2])
+	require.Nil(t, md.SpendingDatas[int(store.pageSize)+1])
 }

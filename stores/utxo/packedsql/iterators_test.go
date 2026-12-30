@@ -38,14 +38,14 @@ func TestUnminedIterator(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		tx := newExtendedTx(t, 1, 500_000+uint64(i)*1000)
-		_, err := store.Create(context.Background(), tx, 100+uint32(i))
+		_, err := createTx(context.Background(), store, tx, 100+uint32(i))
 		require.NoError(t, err)
 
 		unmined[*tx.TxIDChainHash()] = true
 	}
 
 	mined := newExtendedTx(t, 1, 505_000)
-	_, err := store.Create(context.Background(), mined, 100,
+	_, err := createTx(context.Background(), store, mined, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -71,11 +71,11 @@ func TestPrunableIteratorFilters(t *testing.T) {
 	store := newTestStore(t)
 
 	oldTx := newExtendedTx(t, 1, 510_000)
-	_, err := store.Create(context.Background(), oldTx, 50)
+	_, err := createTx(context.Background(), store, oldTx, 50)
 	require.NoError(t, err)
 
 	newTx := newExtendedTx(t, 1, 511_000)
-	_, err = store.Create(context.Background(), newTx, 200)
+	_, err = createTx(context.Background(), store, newTx, 200)
 	require.NoError(t, err)
 
 	it, err := store.GetPrunableUnminedTxIterator(100)
@@ -90,11 +90,11 @@ func TestConflictingIterator(t *testing.T) {
 	store := newTestStore(t)
 
 	conflicting := newExtendedTx(t, 1, 520_000)
-	_, err := store.Create(context.Background(), conflicting, 100, utxo.WithConflicting(true))
+	_, err := createTx(context.Background(), store, conflicting, 100, utxo.WithConflicting(true))
 	require.NoError(t, err)
 
 	normal := newExtendedTx(t, 1, 521_000)
-	_, err = store.Create(context.Background(), normal, 100)
+	_, err = createTx(context.Background(), store, normal, 100)
 	require.NoError(t, err)
 
 	it, err := store.GetConflictingTxIterator()
@@ -109,7 +109,7 @@ func TestConsistencyScan(t *testing.T) {
 	store := newTestStore(t)
 
 	inconsistent := newExtendedTx(t, 1, 530_000)
-	_, err := store.Create(context.Background(), inconsistent, 100)
+	_, err := createTx(context.Background(), store, inconsistent, 100)
 	require.NoError(t, err)
 
 	_, err = store.pool.Exec(context.Background(),
@@ -119,7 +119,7 @@ func TestConsistencyScan(t *testing.T) {
 	require.NoError(t, err)
 
 	clean := newExtendedTx(t, 1, 531_000)
-	_, err = store.Create(context.Background(), clean, 100)
+	_, err = createTx(context.Background(), store, clean, 100)
 	require.NoError(t, err)
 
 	it, err := store.ScanInconsistentUnminedTxs()
@@ -149,11 +149,11 @@ func TestQueryOldUnmined(t *testing.T) {
 	store := newTestStore(t)
 
 	oldTx := newExtendedTx(t, 1, 540_000)
-	_, err := store.Create(context.Background(), oldTx, 50)
+	_, err := createTx(context.Background(), store, oldTx, 50)
 	require.NoError(t, err)
 
 	newTx := newExtendedTx(t, 1, 541_000)
-	_, err = store.Create(context.Background(), newTx, 200)
+	_, err = createTx(context.Background(), store, newTx, 200)
 	require.NoError(t, err)
 
 	hashes, err := store.QueryOldUnminedTransactions(context.Background(), 100)
@@ -166,11 +166,11 @@ func TestPreserveAndExpire(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 550_000)
 
-	_, err := store.Create(context.Background(), parent, 100,
+	_, err := createTx(context.Background(), store, parent, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.NoError(t, err)
 
 	var dah *int64
@@ -190,7 +190,7 @@ func TestPreserveAndExpire(t *testing.T) {
 	require.Equal(t, int64(500), *preserveUntil)
 
 	notEligible := newExtendedTx(t, 1, 551_000)
-	_, err = store.Create(context.Background(), notEligible, 100)
+	_, err = createTx(context.Background(), store, notEligible, 100)
 	require.NoError(t, err)
 
 	require.NoError(t, store.PreserveTransactions(context.Background(),

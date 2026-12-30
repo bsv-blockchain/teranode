@@ -16,7 +16,7 @@ func TestSetConflictingTrue(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 600_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0)
@@ -69,11 +69,11 @@ func TestConflictingTxHashes(t *testing.T) {
 	require.Empty(t, hashes)
 
 	parent := newExtendedTx(t, 2, 610_000)
-	_, err = store.Create(ctx, parent, 100)
+	_, err = createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	conflicting := newSpendingTx(t, parent, 0)
-	_, err = store.Create(ctx, conflicting, 101, utxo.WithConflicting(true))
+	_, err = createTx(ctx, store, conflicting, 101, utxo.WithConflicting(true))
 	require.NoError(t, err)
 
 	clean := newSpendingTx(t, parent, 1)
@@ -103,7 +103,7 @@ func TestGetCounterConflicting(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 610_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	childA := newSpendingTx(t, parent, 0)
@@ -112,7 +112,7 @@ func TestGetCounterConflicting(t *testing.T) {
 
 	childB := newSpendingTx(t, parent, 0)
 	childB.Outputs[0].Satoshis = 999
-	_, err = store.Create(context.Background(), childB, 101, utxo.WithConflicting(true))
+	_, err = createTx(context.Background(), store, childB, 101, utxo.WithConflicting(true))
 	require.NoError(t, err)
 
 	_, _, err = store.SetConflicting(context.Background(), []chainhash.Hash{*childB.TxIDChainHash()}, true)
@@ -127,7 +127,7 @@ func TestRemoveFromConflictingChildren(t *testing.T) {
 	store := newTestStore(t)
 
 	parent := newExtendedTx(t, 1, 620_000)
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0)
@@ -153,7 +153,7 @@ func TestSetLockedBothWays(t *testing.T) {
 	store := newTestStore(t)
 
 	tx := newExtendedTx(t, 1, 630_000)
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	require.NoError(t, store.SetLocked(context.Background(), []chainhash.Hash{*tx.TxIDChainHash()}, true))
@@ -174,7 +174,7 @@ func TestRemoveBlockIDs(t *testing.T) {
 	store := newTestStore(t)
 
 	tx := newExtendedTx(t, 1, 640_000)
-	_, err := store.Create(context.Background(), tx, 100,
+	_, err := createTx(context.Background(), store, tx, 100,
 		utxo.WithMinedBlockInfo(
 			utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true},
 			utxo.MinedBlockInfo{BlockID: 2, BlockHeight: 101, OnLongestChain: true}))
@@ -238,7 +238,7 @@ func TestConflictLockOwnership(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 1, 620_000)
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	parents := []chainhash.Hash{*parent.TxIDChainHash()}
@@ -319,7 +319,7 @@ func TestSpendsMadeBy(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 2, 630_000)
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0, 1)
@@ -359,7 +359,7 @@ func TestSpendsMadeByStrippedInputs(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 1, 640_000)
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0)

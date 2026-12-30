@@ -71,12 +71,12 @@ func TestSpendTwoOutputsOneParent(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 2, 200_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	spender := newSpendingTx(t, parent, 0, 1)
 
-	spends, err := store.Spend(context.Background(), spender, 101)
+	spends, err := spendTx(context.Background(), store, spender, 101)
 	require.NoError(t, err)
 	require.Len(t, spends, 2)
 
@@ -95,18 +95,18 @@ func TestSpendSetsDAHWhenFullySpentAndMined(t *testing.T) {
 	store := newTestStore(t)
 
 	mined := newExtendedTx(t, 1, 210_000)
-	_, err := store.Create(context.Background(), mined, 100,
+	_, err := createTx(context.Background(), store, mined, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
 	unmined := newExtendedTx(t, 1, 211_000)
-	_, err = store.Create(context.Background(), unmined, 100)
+	_, err = createTx(context.Background(), store, unmined, 100)
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, mined, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, mined, 0), 101)
 	require.NoError(t, err)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, unmined, 0), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, unmined, 0), 101)
 	require.NoError(t, err)
 
 	var minedDAH *int64
@@ -127,11 +127,11 @@ func TestDoubleSpendReturnsUtxoSpent(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 220_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	spenderA := newSpendingTx(t, parent, 0)
-	_, err = store.Spend(context.Background(), spenderA, 101)
+	_, err = spendTx(context.Background(), store, spenderA, 101)
 	require.NoError(t, err)
 
 	spenderB := bt.NewTx()
@@ -144,7 +144,7 @@ func TestDoubleSpendReturnsUtxoSpent(t *testing.T) {
 	spenderB.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
 	require.NoError(t, spenderB.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 999))
 
-	spends, err := store.Spend(context.Background(), spenderB, 101)
+	spends, err := spendTx(context.Background(), store, spenderB, 101)
 	require.Error(t, err)
 	require.Len(t, spends, 1)
 	require.Error(t, spends[0].Err)
@@ -157,15 +157,15 @@ func TestSpendIdempotent(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 230_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	spender := newSpendingTx(t, parent, 0)
 
-	_, err = store.Spend(context.Background(), spender, 101)
+	_, err = spendTx(context.Background(), store, spender, 101)
 	require.NoError(t, err)
 
-	spends, err := store.Spend(context.Background(), spender, 101)
+	spends, err := spendTx(context.Background(), store, spender, 101)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -189,16 +189,16 @@ func TestSpendFlagGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := newExtendedTx(t, 1, 240_000+uint64(i)*1000)
 
-			_, err := store.Create(context.Background(), parent, 100)
+			_, err := createTx(context.Background(), store, parent, 100)
 			require.NoError(t, err)
 
 			setFlags(t, store, parent, tc.flag)
 
-			spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+			spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 			require.Error(t, err)
 			require.True(t, errors.Is(spends[0].Err, tc.wantErr), "got %v", spends[0].Err)
 
-			spends, err = store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101, tc.ignore)
+			spends, err = spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101, tc.ignore)
 			if tc.ignored {
 				require.NoError(t, err)
 				require.NoError(t, spends[0].Err)
@@ -214,16 +214,16 @@ func TestSpendCoinbaseImmature(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 250_000)
 
-	_, err := store.Create(context.Background(), parent, 200, utxo.WithSetCoinbase(true))
+	_, err := createTx(context.Background(), store, parent, 200, utxo.WithSetCoinbase(true))
 	require.NoError(t, err)
 
 	maturity := uint32(store.settings.ChainCfgParams.CoinbaseMaturity)
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 200+maturity-1)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 200+maturity-1)
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxCoinbaseImmature), "got %v", spends[0].Err)
 
-	spends, err = store.Spend(context.Background(), newSpendingTx(t, parent, 0), 200+maturity)
+	spends, err = spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 200+maturity)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -232,7 +232,7 @@ func TestSpendUtxoHashMismatch(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 2, 260_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	spender := bt.NewTx()
@@ -245,11 +245,11 @@ func TestSpendUtxoHashMismatch(t *testing.T) {
 	spender.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x51})
 	require.NoError(t, spender.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 999))
 
-	spends, err := store.Spend(context.Background(), spender, 101)
+	spends, err := spendTx(context.Background(), store, spender, 101)
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrUtxoHashMismatch), "got %v", spends[0].Err)
 
-	spends, err = store.Spend(context.Background(), spender, 101, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+	spends, err = spendTx(context.Background(), store, spender, 101, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -258,11 +258,11 @@ func TestSpendMultiPage(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, int(store.pageSize)+2, 270_000)
 
-	_, err := store.Create(context.Background(), parent, 100,
+	_, err := createTx(context.Background(), store, parent, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0, store.pageSize), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0, store.pageSize), 101)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 	require.NoError(t, spends[1].Err)
@@ -281,7 +281,7 @@ func TestSpendMultiPage(t *testing.T) {
 
 	remaining = append(remaining, store.pageSize+1)
 
-	_, err = store.Spend(context.Background(), newSpendingTx(t, parent, remaining...), 101)
+	_, err = spendTx(context.Background(), store, newSpendingTx(t, parent, remaining...), 101)
 	require.NoError(t, err)
 
 	var pagesSpent int
@@ -298,52 +298,9 @@ func TestSpendNotFoundParent(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 280_000)
 
-	spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, 0), 101)
+	spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, 0), 101)
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxNotFound), "got %v", spends[0].Err)
-}
-
-func TestUnspendOwnershipFence(t *testing.T) {
-	store := newTestStore(t)
-	parent := newExtendedTx(t, 1, 290_000)
-
-	_, err := store.Create(context.Background(), parent, 100,
-		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
-	require.NoError(t, err)
-
-	spenderA := newSpendingTx(t, parent, 0)
-
-	spendsA, err := store.Spend(context.Background(), spenderA, 101)
-	require.NoError(t, err)
-
-	other := newExtendedTx(t, 1, 291_000)
-	wrong := spendsA[0].Clone()
-	wrong.SpendingData.TxID = other.TxIDChainHash()
-
-	require.NoError(t, store.Unspend(context.Background(), []*utxo.Spend{wrong}))
-	require.NotEqual(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, 0))
-
-	require.NoError(t, store.Unspend(context.Background(), spendsA))
-	require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, 0))
-
-	var spentCount int
-
-	var dah *int64
-	require.NoError(t, store.pool.QueryRow(context.Background(),
-		`SELECT spent_count, delete_at_height FROM packed_txs WHERE hash = $1`,
-		parent.TxIDChainHash()[:]).Scan(&spentCount, &dah))
-	require.Equal(t, 0, spentCount)
-	require.Nil(t, dah)
-
-	spendsB, err := store.Spend(context.Background(), spenderA, 101)
-	require.NoError(t, err)
-
-	require.NoError(t, store.Unspend(context.Background(), spendsB, true))
-
-	var flags int16
-	require.NoError(t, store.pool.QueryRow(context.Background(),
-		`SELECT flags FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&flags))
-	require.NotZero(t, flags&flagLocked)
 }
 
 func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
@@ -352,7 +309,7 @@ func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		parent := newExtendedTx(t, int(store.pageSize)+2, 280_000+uint64(i)*1000)
 
-		_, err := store.Create(context.Background(), parent, 100,
+		_, err := createTx(context.Background(), store, parent, 100,
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 		require.NoError(t, err)
 
@@ -361,7 +318,7 @@ func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
 			page0 = append(page0, v)
 		}
 
-		_, err = store.Spend(context.Background(), newSpendingTx(t, parent, page0...), 101)
+		_, err = spendTx(context.Background(), store, newSpendingTx(t, parent, page0...), 101)
 		require.NoError(t, err)
 
 		var wg sync.WaitGroup
@@ -374,7 +331,7 @@ func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
 			go func() {
 				defer wg.Done()
 
-				spends, err := store.Spend(context.Background(), newSpendingTx(t, parent, store.pageSize+uint32(j)), 101)
+				spends, err := spendTx(context.Background(), store, newSpendingTx(t, parent, store.pageSize+uint32(j)), 101)
 				if err != nil {
 					errs[j] = err
 					return

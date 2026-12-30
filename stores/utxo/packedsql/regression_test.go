@@ -53,7 +53,7 @@ func TestOutpointOnlySpendRejectsNonUTXOOutput(t *testing.T) {
 
 	parent := newTxWithUnspendableFirstOutput(t, 2)
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	var (
@@ -71,7 +71,7 @@ func TestOutpointOnlySpendRejectsNonUTXOOutput(t *testing.T) {
 
 	outpointOnly := utxo.IgnoreFlags{SkipUTXOHashCheck: true}
 
-	spends, err := store.Spend(ctx, newSpendingTx(t, parent, 0), 101, outpointOnly)
+	spends, err := spendTx(ctx, store, newSpendingTx(t, parent, 0), 101, outpointOnly)
 	require.Error(t, err)
 	require.Len(t, spends, 1)
 	require.Error(t, spends[0].Err)
@@ -91,7 +91,7 @@ func TestOutpointOnlySpendRejectsNonUTXOOutput(t *testing.T) {
 	require.Nil(t, dah)
 
 	// A real UTXO on the same row is still spendable outpoint-only.
-	spends, err = store.Spend(ctx, newSpendingTx(t, parent, 1), 101, outpointOnly)
+	spends, err = spendTx(ctx, store, newSpendingTx(t, parent, 1), 101, outpointOnly)
 	require.NoError(t, err)
 	require.NoError(t, spends[0].Err)
 }
@@ -104,10 +104,10 @@ func TestSpendRejectsNonUTXOOutputWithHashCheck(t *testing.T) {
 
 	parent := newTxWithUnspendableFirstOutput(t, 1)
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
-	spends, err := store.Spend(ctx, newSpendingTx(t, parent, 0), 101)
+	spends, err := spendTx(ctx, store, newSpendingTx(t, parent, 0), 101)
 	require.Error(t, err)
 	require.Error(t, spends[0].Err)
 	require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, 0))
@@ -141,7 +141,7 @@ func TestDeleteAtHeightWithEmptyOverflowPage(t *testing.T) {
 		tx.AddOutput(&bt.Output{Satoshis: 0, LockingScript: unspendableScript()})
 	}
 
-	_, err := store.Create(ctx, tx, 100,
+	_, err := createTx(ctx, store, tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -158,7 +158,7 @@ func TestDeleteAtHeightWithEmptyOverflowPage(t *testing.T) {
 		vouts = append(vouts, uint32(i)) //nolint:gosec
 	}
 
-	_, err = store.Spend(ctx, newSpendingTx(t, tx, vouts...), 101)
+	_, err = spendTx(ctx, store, newSpendingTx(t, tx, vouts...), 101)
 	require.NoError(t, err)
 
 	var dah *int64
@@ -178,7 +178,7 @@ func TestPreviousOutputsDecorateOutOfRangeVout(t *testing.T) {
 
 	parent := newExtendedTx(t, 2, 50_000)
 
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	var outputsLen int
@@ -201,23 +201,4 @@ func TestPreviousOutputsDecorateOutOfRangeVout(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrTxNotFound)
 		require.Nil(t, child.Inputs[0].PreviousTxScript)
 	}
-}
-
-// TestSpendAfterCloseIsRejected pins that racing a Spend against Close reports a closed
-// store instead of panicking on a send to a closed channel.
-func TestSpendAfterCloseIsRejected(t *testing.T) {
-	store := newTestStore(t)
-	ctx := context.Background()
-
-	parent := newExtendedTx(t, 2, 60_000)
-
-	_, err := store.Create(ctx, parent, 100)
-	require.NoError(t, err)
-
-	require.NoError(t, store.Close(ctx))
-
-	require.NotPanics(t, func() {
-		_, err = store.Spend(ctx, newSpendingTx(t, parent, 0), 101)
-	})
-	require.Error(t, err)
 }

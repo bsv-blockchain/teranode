@@ -573,7 +573,6 @@ func NewSettings(alternativeContext ...string) *Settings {
 			UtxoBatchSize:                           getInt("utxostore_utxoBatchSize", 128, alternativeContext...),
 			PackedSQLPartitions:                     getInt("utxostore_packedsql_partitions", 64, alternativeContext...),
 			PackedSQLPageSize:                       getInt("utxostore_packedsql_pageSize", 64, alternativeContext...),
-			PackedSQLSpendWorkers:                   getInt("utxostore_packedsql_spendWorkers", 8, alternativeContext...),
 			IncrementBatcherSize:                    getInt("utxostore_incrementBatcherSize", 256, alternativeContext...),
 			IncrementBatcherDurationMillis:          getInt("utxostore_incrementBatcherDurationMillis", 10, alternativeContext...),
 			SetDAHBatcherSize:                       getInt("utxostore_setDAHBatcherSize", 256, alternativeContext...),

@@ -67,7 +67,7 @@ func TestPruneDefensiveScansAllSlots(t *testing.T) {
 
 	parent := newShiftedParentTx(t)
 
-	_, err := store.Create(ctx, parent, 100,
+	_, err := createTx(ctx, store, parent, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -111,7 +111,7 @@ func TestPruneSkipsUnminedRowsAndClearsStaleDAH(t *testing.T) {
 
 		tx := newParentTx(t, 840_000)
 
-		_, err := store.Create(ctx, tx, 100,
+		_, err := createTx(ctx, store, tx, 100,
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 		require.NoError(t, err)
 

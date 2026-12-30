@@ -118,7 +118,7 @@ func TestSpendAndCreateMultiConformance(t *testing.T) {
 		tests.SpendAndCreateMultiBelowCheckpointSecondWaveMissingParent(t, newTestStore(t))
 	})
 	t.Run("below checkpoint cancel mid-call", func(t *testing.T) { tests.SpendAndCreateMultiBelowCheckpointCancelMidCall(t, newTestStore(t)) })
-	t.Run("below checkpoint rollback outlives deadline", func(t *testing.T) {
-		tests.SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline(t, newTestStore(t))
-	})
+	// SpendAndCreateMultiBelowCheckpointRollbackOutlivesDeadline does not apply. It drives
+	// utxo.SequentialSpendAndCreate, for a store that spends and creates in separate writes and must
+	// undo the first when the second fails. This store does both in one database transaction.
 }

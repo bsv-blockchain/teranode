@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/packedsql"
 	packedpruner "github.com/bsv-blockchain/teranode/stores/utxo/packedsql/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -67,6 +68,13 @@ func newParentTx(t *testing.T, satoshis uint64) *bt.Tx {
 	return tx
 }
 
+// createTx stores tx without spending its inputs.
+func createTx(ctx context.Context, store *packedsql.Store, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
+	md, _, err := store.SpendAndCreate(ctx, tx, blockHeight, append(opts, utxo.WithCreateOnly())...)
+
+	return md, err
+}
+
 func newChildTx(t *testing.T, parent *bt.Tx) *bt.Tx {
 	t.Helper()
 
@@ -114,7 +122,7 @@ func TestPruneDeletesTombstoned(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		tx := newParentTx(t, 810_000+uint64(i)*1000)
 
-		_, err := store.Create(ctx, tx, 100,
+		_, err := createTx(ctx, store, tx, 100,
 			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: uint32(i + 1), BlockHeight: 100, OnLongestChain: true}))
 		require.NoError(t, err)
 
@@ -154,7 +162,7 @@ func TestPruneDefensiveMode(t *testing.T) {
 
 	parent := newParentTx(t, 820_000)
 
-	_, err := store.Create(ctx, parent, 100,
+	_, err := createTx(ctx, store, parent, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 

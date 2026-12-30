@@ -15,7 +15,7 @@ func TestSpendAndCreateHappyPath(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 2, 300_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0, 1)
@@ -42,7 +42,7 @@ func TestSpendAndCreateAtomicOnSpendFailure(t *testing.T) {
 	store := newTestStore(t)
 
 	existing := newExtendedTx(t, 1, 310_000)
-	_, err := store.Create(context.Background(), existing, 100)
+	_, err := createTx(context.Background(), store, existing, 100)
 	require.NoError(t, err)
 
 	missing := newExtendedTx(t, 1, 311_000)
@@ -83,12 +83,12 @@ func TestSpendAndCreateTxExistsLeavesSpends(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 320_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0)
 
-	_, err = store.Create(context.Background(), child, 100)
+	_, err = createTx(context.Background(), store, child, 100)
 	require.NoError(t, err)
 
 	_, spends, err := store.SpendAndCreate(context.Background(), child, 101)
@@ -113,7 +113,7 @@ func TestSpendAndCreateSpendOnly(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 340_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	child := newSpendingTx(t, parent, 0)
@@ -133,7 +133,7 @@ func TestSpendAndCreateDoubleSpendReportsPerInputErrors(t *testing.T) {
 	store := newTestStore(t)
 	parent := newExtendedTx(t, 1, 350_000)
 
-	_, err := store.Create(context.Background(), parent, 100)
+	_, err := createTx(context.Background(), store, parent, 100)
 	require.NoError(t, err)
 
 	childA := newSpendingTx(t, parent, 0)

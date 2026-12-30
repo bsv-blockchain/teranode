@@ -53,7 +53,7 @@ func TestCreateSimpleTx(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 2, 10_000)
 
-	md, err := store.Create(context.Background(), tx, 100)
+	md, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 	require.NotNil(t, md)
 	require.Equal(t, tx.Size(), int(md.SizeInBytes))
@@ -72,10 +72,10 @@ func TestCreateDuplicateReturnsTxExists(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 20_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
-	_, err = store.Create(context.Background(), tx, 100)
+	_, err = createTx(context.Background(), store, tx, 100)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrTxExists))
 }
@@ -84,7 +84,7 @@ func TestCreateMultiPage(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, int(store.pageSize)+3, 30_000)
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	totalCount, page0Count, _, pagesTotal, spendsLen, _ := rowCounts(t, store, tx)
@@ -115,7 +115,7 @@ func TestCreateWithOpReturnOutput(t *testing.T) {
 
 	require.False(t, utxo.ShouldStoreOutputAsUTXO(opReturn, 100, store.settings.ChainCfgParams.GenesisActivationHeight))
 
-	_, err := store.Create(context.Background(), tx, 100)
+	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
 	totalCount, page0Count, _, _, spendsLen, hashesLen := rowCounts(t, store, tx)
@@ -142,7 +142,7 @@ func TestCreateMinedUnspendableGetsDAH(t *testing.T) {
 	}
 	tx.Outputs = append(tx.Outputs, opReturn)
 
-	_, err := store.Create(context.Background(), tx, 100,
+	_, err := createTx(context.Background(), store, tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -159,7 +159,7 @@ func TestCreateCoinbase(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 60_000)
 
-	_, err := store.Create(context.Background(), tx, 200, utxo.WithSetCoinbase(true))
+	_, err := createTx(context.Background(), store, tx, 200, utxo.WithSetCoinbase(true))
 	require.NoError(t, err)
 
 	var flags int16
@@ -177,7 +177,7 @@ func TestCreateWithConflictingAndLockedFlags(t *testing.T) {
 	store := newTestStore(t)
 	tx := newExtendedTx(t, 1, 70_000)
 
-	md, err := store.Create(context.Background(), tx, 100, utxo.WithConflicting(true), utxo.WithLocked(true))
+	md, err := createTx(context.Background(), store, tx, 100, utxo.WithConflicting(true), utxo.WithLocked(true))
 	require.NoError(t, err)
 	require.True(t, md.Conflicting)
 	require.True(t, md.Locked)

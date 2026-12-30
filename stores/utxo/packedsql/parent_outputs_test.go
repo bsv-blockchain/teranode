@@ -14,7 +14,7 @@ func TestParentOutputsWideParentReadsRequestedOutputs(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 150, 700_000)
-	_, err := store.Create(ctx, parent, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 99}))
+	_, err := createTx(ctx, store, parent, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 99}))
 	require.NoError(t, err)
 
 	hash := *parent.TxIDChainHash()
@@ -49,7 +49,7 @@ func TestParentOutputsStoreFaultIsErrNotNotFound(t *testing.T) {
 	ctx := context.Background()
 
 	parent := newExtendedTx(t, 2, 710_000)
-	_, err := store.Create(ctx, parent, 100)
+	_, err := createTx(ctx, store, parent, 100)
 	require.NoError(t, err)
 
 	store.pool.Close()
