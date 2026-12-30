@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -238,6 +239,12 @@ func txWithID(id string) any {
 	return mock.MatchedBy(func(tx *bt.Tx) bool { return tx != nil && tx.TxID() == id })
 }
 
+// readsCreating matches a read that asks for the creating flag. The store leaves the flag
+// false when it is not asked for, so a settle poll that omits it would misread it.
+func readsCreating() any {
+	return mock.MatchedBy(func(names []fields.FieldName) bool { return slices.Contains(names, fields.Creating) })
+}
+
 func spendOf(h chainhash.Hash, vout uint32) any {
 	want := h
 	return mock.MatchedBy(func(s *utxo.Spend) bool { return s != nil && s.TxID.IsEqual(&want) && s.Vout == vout })
@@ -349,42 +356,40 @@ func assertNoWrites(t *testing.T, store *utxo.MockUtxostore) {
 	store.AssertNotCalled(t, "DeleteComplete", mock.Anything, mock.Anything)
 }
 
-func TestRefusesWhenNodeIsNotIdle(t *testing.T) {
-	f := newFixture(t)
-
-	chain := &blockchain.Mock{}
+func TestGateRefusesUnlessIdle(t *testing.T) {
 	running := blockchain.FSMStateRUNNING
-	chain.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
 
-	store := new(utxo.MockUtxostore)
+	tests := []struct {
+		name  string
+		state *blockchain.FSMStateType
+		want  []string
+	}{
+		{"node is running", &running, []string{"RUNNING", "setfsmstate", "--force-live"}},
+		{"state is unknown", nil, []string{"no FSM state"}},
+	}
 
-	r, _ := newRepairer(t, store, chain, f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
 
-	_, err := r.Run(context.Background())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "RUNNING")
-	require.Contains(t, err.Error(), "setfsmstate")
-	require.Contains(t, err.Error(), "--force-live")
+			chain := &blockchain.Mock{}
+			chain.On("GetFSMCurrentState", mock.Anything).Return(tt.state, nil)
 
-	assertNoWrites(t, store)
-	store.AssertNotCalled(t, "Get", mock.Anything, mock.Anything, mock.Anything)
-}
+			store := new(utxo.MockUtxostore)
 
-func TestRefusesWhenFSMStateIsUnknown(t *testing.T) {
-	f := newFixture(t)
+			r, _ := newRepairer(t, store, chain, f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}})
 
-	chain := &blockchain.Mock{}
-	chain.On("GetFSMCurrentState", mock.Anything).Return((*blockchain.FSMStateType)(nil), nil)
+			_, err := r.Run(context.Background())
+			require.Error(t, err)
 
-	store := new(utxo.MockUtxostore)
+			for _, want := range tt.want {
+				require.Contains(t, err.Error(), want)
+			}
 
-	r, _ := newRepairer(t, store, chain, f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}})
-
-	_, err := r.Run(context.Background())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "no FSM state")
-
-	store.AssertNotCalled(t, "Get", mock.Anything, mock.Anything, mock.Anything)
+			assertNoWrites(t, store)
+			store.AssertNotCalled(t, "Get", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
 }
 
 func TestForceLiveOverridesGate(t *testing.T) {
@@ -1397,12 +1402,15 @@ func TestCreateErrorRollsBack(t *testing.T) {
 
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
-		Run(func(mock.Arguments) { cancel() }).
+		Run(func(args mock.Arguments) {
+			cancel()
+			require.NoError(t, args.Get(0).(context.Context).Err(), "an interrupt must not cut the create short")
+		}).
 		Return(nil, nil, context.Canceled).Once()
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).
 		Run(func(mock.Arguments) { events = append(events, "poll-absent") }).
 		Return(nil, errors.NewTxNotFoundError("not found")).Twice()
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).
 		Run(func(mock.Arguments) { events = append(events, "landed") }).
 		Return(&meta.Data{}, nil).Once()
 	store.On("DeleteComplete", mock.MatchedBy(func(c context.Context) bool { return c.Err() == nil }), hashPtr(parentHash)).
@@ -1456,7 +1464,7 @@ func TestCreateStillCreatingIsNotDeleted(t *testing.T) {
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
 		Return(nil, nil, context.DeadlineExceeded).Once()
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(&meta.Data{Creating: true}, nil)
+	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).Return(&meta.Data{Creating: true}, nil)
 
 	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
 	r.settlePoll = time.Millisecond
@@ -1478,10 +1486,10 @@ func TestCreateFinishingIsDeletedOnlyAfterFlagClears(t *testing.T) {
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
 		Return(nil, nil, context.DeadlineExceeded).Once()
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).
 		Run(func(mock.Arguments) { events = append(events, "creating") }).
 		Return(&meta.Data{Creating: true}, nil).Twice()
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).
+	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).
 		Run(func(mock.Arguments) { events = append(events, "done") }).
 		Return(&meta.Data{}, nil).Once()
 	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).
