@@ -42,6 +42,7 @@ func TestSetConflictingTrue(t *testing.T) {
 		child.TxIDChainHash()[:]).Scan(&flags, &dah))
 	require.NotZero(t, flags&flagConflicting)
 	require.NotNil(t, dah)
+	require.Equal(t, int64(102)+int64(store.settings.GetUtxoStoreSpentDeleteRetention()), *dah)
 
 	children, err := store.GetConflictingChildren(context.Background(), *parent.TxIDChainHash())
 	require.NoError(t, err)

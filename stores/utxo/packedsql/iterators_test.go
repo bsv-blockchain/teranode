@@ -203,7 +203,7 @@ func TestPreserveAndExpire(t *testing.T) {
 
 	require.NoError(t, store.ProcessExpiredPreservations(context.Background(), 501))
 
-	retention := int64(store.settings.GetUtxoStoreBlockHeightRetention())
+	retention := int64(store.settings.GetUtxoStoreSpentDeleteRetention())
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT delete_at_height, preserve_until FROM packed_txs WHERE hash = $1`,
 		parent.TxIDChainHash()[:]).Scan(&dah, &preserveUntil))

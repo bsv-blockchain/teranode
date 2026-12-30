@@ -62,7 +62,7 @@ func TestSetMinedStampsDAHForFullySpent(t *testing.T) {
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT delete_at_height FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&dah))
 
-	retention := int64(store.settings.GetUtxoStoreBlockHeightRetention())
+	retention := int64(store.settings.GetUtxoStoreSpentDeleteRetention())
 	require.NotNil(t, dah)
 	require.Equal(t, 105+retention, *dah)
 }
@@ -246,5 +246,16 @@ func TestMarkOnLongestChainRestampsDAHOfFullySpentTx(t *testing.T) {
 	unmined, dah := minedStateOf(t, store, tx)
 	require.Nil(t, unmined)
 	require.NotNil(t, dah)
-	require.Equal(t, int64(151)+int64(store.settings.GetUtxoStoreBlockHeightRetention()), *dah)
+	require.Equal(t, int64(151)+int64(store.settings.GetUtxoStoreSpentDeleteRetention()), *dah)
+
+	require.NoError(t, store.SetLocked(context.Background(), hashes, true))
+
+	_, dah = minedStateOf(t, store, tx)
+	require.Nil(t, dah, "a locked tx has no DAH")
+
+	require.NoError(t, store.SetLocked(context.Background(), hashes, false))
+
+	_, dah = minedStateOf(t, store, tx)
+	require.NotNil(t, dah)
+	require.Equal(t, int64(151)+int64(store.settings.GetUtxoStoreSpentDeleteRetention()), *dah, "the unlock stamps the same DAH")
 }

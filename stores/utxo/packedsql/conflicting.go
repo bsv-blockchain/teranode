@@ -58,8 +58,8 @@ func (s *Store) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, value bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	var newDAH *int64
 
-	if value && s.settings.GetUtxoStoreBlockHeightRetention() > 0 {
-		dah := int64(s.GetBlockHeight()) + 1 + int64(s.settings.GetUtxoStoreBlockHeightRetention())
+	if value && s.settings.GetUtxoStoreSpentDeleteRetention() > 0 {
+		dah := int64(s.GetBlockHeight()) + 1 + int64(s.settings.GetUtxoStoreSpentDeleteRetention())
 		newDAH = &dah
 	}
 
@@ -212,7 +212,7 @@ const unlockDAHSQL = `delete_at_height = CASE
 		     THEN $2 ELSE delete_at_height END`
 
 func (s *Store) unlockDAH() *int64 {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return nil
 	}

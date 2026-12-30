@@ -250,7 +250,7 @@ func (s *Store) unspendableMinedTxDAH(totalSpendable int32, blockHeight uint32, 
 		return nil
 	}
 
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return nil
 	}

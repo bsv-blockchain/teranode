@@ -151,7 +151,7 @@ func TestCreateMinedUnspendableGetsDAH(t *testing.T) {
 		`SELECT delete_at_height FROM packed_txs WHERE hash = $1`, tx.TxIDChainHash()[:]).Scan(&dah)
 	require.NoError(t, err)
 
-	retention := int64(store.settings.GetUtxoStoreBlockHeightRetention())
+	retention := int64(store.settings.GetUtxoStoreSpentDeleteRetention())
 	require.Equal(t, 100+retention, dah)
 }
 

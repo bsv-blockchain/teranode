@@ -74,7 +74,7 @@ func groupSpendsByParentPage(spends []*utxo.Spend, pageSize uint32) []*parentSpe
 }
 
 func (s *Store) dahParam(blockHeight uint32) *int64 {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return nil
 	}

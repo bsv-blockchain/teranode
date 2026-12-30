@@ -97,7 +97,7 @@ func (s *Store) setMinedChunk(ctx context.Context, hashes []*chainhash.Hash, inf
 		}
 	}
 
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	newDAH := int64(info.BlockHeight) + int64(retention)
 
 	// Iterate in hash order (as returned by the locking SELECT), not map order, so the
@@ -259,7 +259,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 }
 
 func (s *Store) markOnLongestChain(ctx context.Context, hashBytes [][]byte) error {
-	retention := int64(s.settings.GetUtxoStoreBlockHeightRetention())
+	retention := int64(s.settings.GetUtxoStoreSpentDeleteRetention())
 
 	if retention == 0 {
 		ct, err := s.pool.Exec(ctx,

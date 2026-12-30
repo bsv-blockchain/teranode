@@ -117,7 +117,7 @@ func TestSpendSetsDAHWhenFullySpentAndMined(t *testing.T) {
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT delete_at_height FROM packed_txs WHERE hash = $1`, unmined.TxIDChainHash()[:]).Scan(&unminedDAH))
 
-	retention := int64(store.settings.GetUtxoStoreBlockHeightRetention())
+	retention := int64(store.settings.GetUtxoStoreSpentDeleteRetention())
 	require.NotNil(t, minedDAH)
 	require.Equal(t, 101+retention, *minedDAH)
 	require.Nil(t, unminedDAH)

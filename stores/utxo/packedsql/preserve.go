@@ -63,7 +63,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 }
 
 func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		if _, err := s.pool.Exec(ctx,
 			`UPDATE packed_txs SET preserve_until = NULL WHERE preserve_until IS NOT NULL AND preserve_until <= $1`,

@@ -175,7 +175,7 @@ func TestPruneDefensiveMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, deleted)
 
-	retention := tSettings.GetUtxoStoreBlockHeightRetention()
+	retention := tSettings.GetUtxoStoreSpentDeleteRetention()
 
 	_, err = store.SetMinedMulti(ctx,
 		[]*chainhash.Hash{child.TxIDChainHash()},
