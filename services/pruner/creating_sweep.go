@@ -38,6 +38,8 @@ const (
 // stageAnnounce whose record the lane index says is mined owes only its unlock for as long as the
 // index says so. unlockTried says that an unlock was attempted. validatedHeight is the value of the
 // first attempt. lanePosition is the lane position the record carries, or 0 when it has none.
+// neverLocked says that the record was not locked when the sweep read it to complete it, as a netted
+// list write leaves one.
 type handOff struct {
 	hash            chainhash.Hash
 	stage           handOffStage
@@ -46,6 +48,7 @@ type handOff struct {
 	inpoints        subtree.TxInpoints
 	validatedHeight uint32
 	lanePosition    uint64
+	neverLocked     bool
 }
 
 // newHandOff is the hand-off owed for the rolled-forward record md, at the announce stage.
@@ -58,6 +61,7 @@ func (s *Server) newHandOff(hash chainhash.Hash, md *meta.Data, blockHeight uint
 		inpoints:        md.TxInpoints,
 		validatedHeight: utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
 		lanePosition:    md.LanePosition,
+		neverLocked:     !md.Locked,
 	}
 }
 
@@ -84,9 +88,10 @@ func (s *Server) newHandOff(hash chainhash.Hash, md *meta.Data, blockHeight uint
 // sweep hands the tx to block assembly and only then unlocks it, the order
 // loadUnminedTransactions uses. Each of the two steps is tried a few times in the pass. A record
 // whose announce or unlock still failed goes on a bounded in-memory list, which the next pass
-// drains before its query; the list is lost on restart, and block assembly's reload then announces
-// and unlocks the record as before. With no block assembly client configured a record that does not
-// belong to a block stays finalized and locked for that reload, and is listed only at lanes, where the
+// drains before its query; the list is lost on restart, and the record is then left to a block
+// assembly reload, which at lanes can leave it as it is (services/blockassembly/lane_window_load.go).
+// With no block assembly client configured a record that does not belong to a block stays finalized,
+// with any lock it had, for that reload, and is listed only at lanes, where the
 // sweep unlocks it once a block mines it. Runs whatever the
 // value of utxostore_useCreateFirstOrder, so records stranded before the flag was turned off still
 // heal.
@@ -215,7 +220,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition)
+		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition, fields.Locked)
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] get of the transaction of %s failed: %v", blockHeight, hash, err)
 			return nil
@@ -854,7 +859,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	if announce {
 		mined, judged := s.minedByRow(e.lanePosition)
 		if !judged {
-			s.logger.Warnf("[pruner][creating-sweep][%d] the lane index cannot say whether %s is mined, leaving it locked for a later pass", blockHeight, e.hash)
+			s.logger.Warnf("[pruner][creating-sweep][%d] the lane index cannot say whether %s is mined, leaving it for a later pass", blockHeight, e.hash)
 			prunerCreatingSweepFailures.Inc()
 
 			return false
@@ -869,7 +874,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 
 	if announce {
 		if s.blockAssemblyClient == nil && !pass.announceDown {
-			s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; %s and any other record that owes an announce stay locked for a later pass", blockHeight, e.hash)
+			s.logger.Warnf("[pruner][creating-sweep][%d] no block assembly client; %s and any other record that owes an announce wait for a later pass", blockHeight, e.hash)
 			prunerCreatingSweepFailures.Inc()
 
 			pass.announceDown = true
@@ -883,7 +888,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		// later pass reads the parents again.
 		unminedParents, readErr := s.unminedParentLanePositions(ctx, e.inpoints)
 		if readErr != nil {
-			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it locked for a later pass: %v", blockHeight, e.hash, readErr)
+			s.logger.Warnf("[pruner][creating-sweep][%d] reading the parents of %s for block assembly's running cap failed, leaving it for a later pass: %v", blockHeight, e.hash, readErr)
 			prunerCreatingSweepFailures.Inc()
 
 			return false
@@ -895,7 +900,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 			return storeErr
 		})
 		if err != nil {
-			s.logger.Errorf("[pruner][creating-sweep][%d] announce %s to block assembly failed, leaving it locked for a later pass: %v", blockHeight, e.hash, err)
+			s.logger.Errorf("[pruner][creating-sweep][%d] announce %s to block assembly failed, leaving it for a later pass: %v", blockHeight, e.hash, err)
 			prunerCreatingSweepFailures.Inc()
 
 			pass.announceDown = true
@@ -916,7 +921,7 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 		return s.utxoStore.SetLocked(ctx, []chainhash.Hash{e.hash}, false)
 	})
 	if err != nil {
-		s.logger.Errorf("[pruner][creating-sweep][%d] unlock %s failed, leaving it locked for a later pass: %v", blockHeight, e.hash, err)
+		s.logger.Errorf("[pruner][creating-sweep][%d] unlock %s failed, leaving it for a later pass: %v", blockHeight, e.hash, err)
 		prunerCreatingSweepFailures.Inc()
 
 		pass.unlockDown = true
@@ -1019,7 +1024,7 @@ func (s *Server) unminedParentLanePositions(ctx context.Context, inpoints subtre
 }
 
 // queueHandOff puts an entry on the retry list. A full list loses its oldest entry, which is logged
-// and counted: block assembly's reload still completes that record.
+// and counted. That record is left to a block assembly reload, which at lanes can leave it as it is.
 func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 	limit := s.handOffLimit
 	if limit <= 0 {
@@ -1051,15 +1056,16 @@ func (s *Server) queueHandOff(blockHeight uint32, e handOff) {
 
 	if didDrop {
 		prunerCreatingSweepHandOffDropped.Inc()
-		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which stays locked until block assembly reloads", blockHeight, limit, dropped.hash)
+		s.logger.Warnf("[pruner][creating-sweep][%d] the retry list of %d entries is full, dropping its oldest, %s, which keeps any lock it has and is left to a block assembly reload", blockHeight, limit, dropped.hash)
 	}
 }
 
 // drainHandOffs finishes the entries of earlier passes. It reads each record first: one that is
 // gone, or below lanes mined, or no longer locked while no unlock was tried or is owed, was finished
 // by another component and its entry is dropped, and one that shows a state it cannot act on is kept
-// and logged. The passes run one after the other in the pruner processor, so the list has one writer
-// at a time; the lock covers any other caller.
+// and logged. At lanes an unlocked record does not drop an entry whose record was never locked. The
+// passes run one after the other in the pruner processor, so the list has one writer at a time; the
+// lock covers any other caller.
 func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *handOffPass) {
 	s.handOffMu.Lock()
 	entries := s.handOffs
@@ -1096,7 +1102,8 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 // failed on the pages leaves the master unlocked. An entry at the unlock stage, or one whose unlock
 // was tried, is therefore not finished by an unlocked master: it goes on to its unlock again, which
 // is idempotent and covers the pages.
-// At lanes block IDs do not mean the record is unlocked, so they do not drop an entry.
+// At lanes block IDs do not mean the record is unlocked, so they do not drop an entry. Nor does an
+// unlocked master at lanes drop an entry whose record was never locked.
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
 	md, err := s.utxoStore.Get(ctx, &e.hash, fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs)
 
@@ -1113,7 +1120,8 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 		s.logger.Infof("[pruner][creating-sweep][%d] dropped the hand-off of %s: it is mined, which clears its locks", blockHeight, e.hash)
 
 		return false
-	case !md.Locked && e.stage != stageUnlock && !e.unlockTried:
+	case !md.Locked && e.stage != stageUnlock && !e.unlockTried &&
+		(!e.neverLocked || !s.settings.UtxoStore.LaneMigration.StopsMinedWrites()):
 		s.logger.Infof("[pruner][creating-sweep][%d] dropped the hand-off of %s: it is no longer locked, so another component finished it", blockHeight, e.hash)
 
 		return false
