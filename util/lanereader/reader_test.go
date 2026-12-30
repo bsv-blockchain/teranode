@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2697,6 +2698,32 @@ func TestReaderLoadsTheEraFloors(t *testing.T) {
 		r := newEraReader()
 		r.loadMainEras(ctx, tip.hash)
 		requireRules(t, r, r.MainView(), lane.Pack(7, 2), 0)
+
+		// Only at lanes does an era with no floor stored on the chain warn, once a minute.
+		for _, lanes := range []bool{false, true} {
+			logger := &warnLogger{}
+			warned := newReader(logger, store, 2)
+			warned.eraHeights, warned.eraRetry, warned.minedWriteStopped = []uint32{genesisEra, chronicleEra}, 0, lanes
+			follow(t, warned)
+			warned.loadMainEras(ctx, tip.hash)
+			warned.loadMainEras(ctx, tip.hash)
+
+			var missing []string
+
+			for _, line := range logger.lines {
+				if strings.Contains(line, "no lane floors are stored") {
+					missing = append(missing, line)
+				}
+			}
+
+			if !lanes {
+				require.Empty(t, missing)
+				continue
+			}
+
+			require.Len(t, missing, 1)
+			require.Contains(t, missing[0], fmt.Sprintf("at era height %d on this chain", genesisEra))
+		}
 
 		idx := r.idx.Load()
 		rebuilds := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap")) + testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("deep_reorg"))

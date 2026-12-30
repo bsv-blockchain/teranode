@@ -1586,14 +1586,18 @@ func (r *Reader) takeDueEras(idx *lane.Index, next map[uint32]time.Time) (eras [
 	return eras, until
 }
 
-// fetchEra is readEra with a failure logged and counted. ok is false when there is nothing to give an
-// index.
+// fetchEra is readEra with a failure logged and counted, and at lanes (minedWriteStopped) a warning
+// when no floor is stored at the era block. ok is false when there is nothing to give an index.
 func (r *Reader) fetchEra(ctx context.Context, era uint32, tip chainhash.Hash) (floors []lane.Floor, ok bool) {
 	floors, ok, err := r.readEra(ctx, era, tip)
 	if err != nil {
 		r.eraFailed(ctx, era, err)
 
 		return nil, false
+	}
+
+	if !ok && r.minedWriteStopped && r.warnAMinute("era_missing") {
+		r.logger.Warnf("[lanereader] no lane floors are stored at era height %d on this chain, so a parent settled by a floor, with no recorded height and not below an earlier era's floor, is refused until the pruner service stores them; check that a pruner is running", era)
 	}
 
 	return floors, ok

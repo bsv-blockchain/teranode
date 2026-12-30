@@ -34,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/servicemanager"
 	"github.com/bsv-blockchain/teranode/util/tracing"
@@ -96,6 +97,10 @@ func (d *Daemon) startServices(ctx context.Context, logger ulogger.Logger, appSe
 	if help || d.appCount == 0 {
 		printUsage()
 		return nil
+	}
+
+	if err := checkLanePruner(appSettings, args); err != nil {
+		return err
 	}
 
 	// Check alert config before any starter can wait for blockchain: a separate blockchain
@@ -844,6 +849,22 @@ func laneReaderWanted(args []string, localValidator bool) bool {
 		localValidator,
 		serviceEnabled(servicePrunerFormal, args),
 	)
+}
+
+// checkLanePruner refuses, at utxostore_laneMigration lanes on a chain with era heights, a process
+// that runs the blockchain service and block validation but not the pruner, which alone stores the
+// era floors. A process with both services is taken to be the whole node. One with only one of them
+// is not refused: it cannot see whether another process runs the pruner.
+func checkLanePruner(tSettings *settings.Settings, args []string) error {
+	if !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() ||
+		len(lane.EraHeights(tSettings.ChainCfgParams)) == 0 ||
+		!serviceEnabled(serviceBlockchainFormal, args) ||
+		!serviceEnabled(serviceBlockValidationFormal, args) ||
+		serviceEnabled(servicePrunerFormal, args) {
+		return nil
+	}
+
+	return errors.NewConfigurationError("utxostore_laneMigration=lanes needs the pruner service: only it stores the lane floors the validator takes script rules from, so start it in this process with startPruner=true or -pruner=1")
 }
 
 // createsRecords reports whether a process creates transaction records, and so takes its lane lease
