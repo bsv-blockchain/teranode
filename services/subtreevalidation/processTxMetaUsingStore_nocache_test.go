@@ -64,7 +64,7 @@ func TestProcessTxMetaUsingStore_PopulatesCacheByDefault(t *testing.T) {
 	txHashes := []chainhash.Hash{hash}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, true, false, false)
+	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.NoError(t, err)
 	require.Equal(t, 0, missed)
 	require.True(t, txMetaSlice[0].isSet)
@@ -84,7 +84,7 @@ func TestProcessTxMetaUsingStore_SkipsCachePopulationWhenAsked(t *testing.T) {
 	txHashes := []chainhash.Hash{hash}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, true, false, true)
+	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, true)
 	require.NoError(t, err)
 
 	// The caller must still get its metadata — this is an optimisation, not a
@@ -105,7 +105,7 @@ func TestProcessTxMetaUsingStore_SkipsCachePopulationUnbatched(t *testing.T) {
 	txHashes := []chainhash.Hash{hash}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	_, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, false, false, true)
+	_, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, nil, false, false, true)
 	require.NoError(t, err)
 	require.True(t, txMetaSlice[0].isSet)
 
@@ -140,7 +140,7 @@ func TestProcessTxMetaUsingStore_SkipIsNoOpWithoutCache(t *testing.T) {
 	txHashes := []chainhash.Hash{*tests.Tx.TxIDChainHash()}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, true, false, true)
+	missed, err := server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{}, nil, true, false, true)
 	require.NoError(t, err)
 	require.Equal(t, 0, missed)
 	require.True(t, txMetaSlice[0].isSet)

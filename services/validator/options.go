@@ -10,17 +10,19 @@ package validator
 import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 )
 
 // Options defines the configuration options for validation operations
 type Options struct {
 	// SkipUtxoCreation determines whether UTXO creation should be skipped
-	// When true, the validator won't create new UTXOs for transaction outputs
+	// When true, the validator won't create new UTXOs for transaction outputs. Under strict lane
+	// input it cannot be combined with AddTXToBlockAssembly while block assembly runs: Validate
+	// refuses that before it spends.
 	SkipUtxoCreation bool
 
 	// AddTXToBlockAssembly determines whether transactions should be added to block assembly
-	// When true, validated transactions are forwarded to the block assembly process
+	// When true, validated transactions are forwarded to the block assembly process. It defaults to
+	// true, so a SkipUtxoCreation call under strict lane input must set it false.
 	AddTXToBlockAssembly bool
 
 	// SkipPolicyChecks determines whether policy checks should be skipped
@@ -133,6 +135,12 @@ type Options struct {
 	CandidateBaseID  uint32
 	CandidateBaseSet bool
 
+	// CandidateParent, when set, is the hash of the candidate block's parent. At
+	// utxostore_laneMigration lanes the validator reads a parent transaction's creation height
+	// from the lane rows of that chain, so a parent mined on the candidate's own fork after the
+	// switch is found there. Unset, as for a mempool transaction, it reads the main chain.
+	CandidateParent *chainhash.Hash
+
 	// UnconfirmedParentsAtCandidateHeight makes the unconfirmedParentHeight
 	// sentinel resolve to the candidate block height instead of failing closed
 	// (consensus-mode sentinel → MEMPOOL_HEIGHT → BDK rejects with
@@ -197,21 +205,14 @@ type Options struct {
 	// subtree handling or mempool-admission paths.
 	UnconfirmedParentsAtCandidateHeight bool
 
-	// PrefetchedParents supplies parent-transaction metadata already read in
-	// bulk by the caller (the per-level bulk reader on the catchup path), keyed
-	// by parent tx hash. When a parent is present here the validator uses it
-	// instead of issuing a per-parent utxoStore.Get, which deduplicates the
-	// many reads of a shared parent in fan-out blocks and batches the rest.
-	//
-	// It is a pure read-source swap: the entry must carry exactly what a Get
-	// would return for the requested fields (BlockIDs, BlockHeights, and Tx
-	// when the tx needs extending). The unconfirmed-parent sentinel logic is
-	// unchanged — an entry with empty BlockHeights still resolves to
-	// unconfirmedParentHeight. The validator falls back to a store Get for any
-	// parent absent from this map, or present but missing the Tx needed for
-	// extension, so the prefetch can never reduce correctness. nil = always
-	// read from the store (the non-catchup default).
-	PrefetchedParents map[chainhash.Hash]*meta.Data
+	// PrefetchedOutputs supplies parent outputs already read in bulk by the
+	// caller (subtree validation's per-level read), keyed by outpoint. Each entry
+	// is the store's ParentOutputsForValidation answer for that outpoint, and the
+	// validator uses it exactly as it would use the answer of its own read, so the
+	// prefetch is a pure read-source swap: a shared parent read once for a whole
+	// level instead of once per child. An outpoint absent from the map is read from
+	// the store. nil = always read from the store (the default off the level path).
+	PrefetchedOutputs map[utxo.Outpoint]utxo.ParentOutput
 
 	// WaitForBlockAssembly makes a queue-full block-assembly handoff
 	// (ErrThresholdExceeded) retry in place rather than surfacing the shed to the
@@ -448,6 +449,14 @@ func WithCandidateBase(id uint32) Option {
 	return func(o *Options) {
 		o.CandidateBaseID = id
 		o.CandidateBaseSet = true
+	}
+}
+
+// WithCandidateParent names the candidate block's parent, whose chain the lanes parent-height
+// lookup reads (Options.CandidateParent).
+func WithCandidateParent(hash chainhash.Hash) Option {
+	return func(o *Options) {
+		o.CandidateParent = &hash
 	}
 }
 

@@ -1,0 +1,15 @@
+diff --git a/stores/utxo/sql/sql.go b/stores/utxo/sql/sql.go
+index 73638d8624..6ef0d811f4 100644
+--- a/stores/utxo/sql/sql.go
++++ b/stores/utxo/sql/sql.go
+@@ -468,6 +468,10 @@ func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32
+ // It runs only at the exit, so the store's own classifiers (isLockError, classifyInsertError,
+ // pgCreateMayHaveCommitted, usql's retry check) still see the driver's typed error.
+ func wrapDriverFault(err *error) {
++	if true { // mutant: a driver fault leaves the store bare
++		return
++	}
++
+ 	e := *err
+ 	if e == nil || errors.IsContextError(e) || errors.IsTransientLocalError(e) {
+ 		return

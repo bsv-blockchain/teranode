@@ -552,7 +552,7 @@ func TestMarkOnLongestChainRaisesConflictingStamp(t *testing.T) {
 		hash := createMinedAboveTip(ctx, t, store)
 
 		_, err := store.db.ExecContext(ctx,
-			"UPDATE transactions SET conflicting = true, delete_at_height = $2 WHERE hash = $1",
+			"UPDATE transactions SET conflicting = true, unmined_since = 1, delete_at_height = $2 WHERE hash = $1",
 			hash[:], int64(floorCachedTip)+1+retention)
 		require.NoError(t, err)
 
@@ -650,7 +650,7 @@ func TestMarkOnLongestChainRaisesLowConflictingStampToFloorOnly(t *testing.T) {
 		hash := createMinedAboveTip(ctx, t, store)
 
 		_, err := store.db.ExecContext(ctx,
-			"UPDATE transactions SET conflicting = true, delete_at_height = 5 WHERE hash = $1", hash[:])
+			"UPDATE transactions SET conflicting = true, unmined_since = 1, delete_at_height = 5 WHERE hash = $1", hash[:])
 		require.NoError(t, err)
 
 		require.NoError(t, store.SetBlockHeight(floorMinedHeight+400))
@@ -661,7 +661,7 @@ func TestMarkOnLongestChainRaisesLowConflictingStampToFloorOnly(t *testing.T) {
 		require.Equal(t, int64(floorMinedHeight)+retention, *dah)
 
 		_, err = store.db.ExecContext(ctx,
-			"UPDATE transactions SET delete_at_height = NULL WHERE hash = $1", hash[:])
+			"UPDATE transactions SET delete_at_height = NULL, unmined_since = 1 WHERE hash = $1", hash[:])
 		require.NoError(t, err)
 
 		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{hash}, true))
@@ -836,4 +836,23 @@ func TestUnspendAfterConflictingClearedKeepsNoStamp_Postgres(t *testing.T) {
 
 	require.Nil(t, readDAH(ctx, t, store, hash))
 	require.Equal(t, ctidBefore, floorCtid(ctx, t, store, hash))
+}
+
+// A record setMined marked on the longest chain has no unmined_since, and a mark on the longest
+// chain leaves it alone: a reorg marks hundreds of millions of such records.
+func TestMarkOnLongestChainLeavesARecordSetMinedOnTheChainAlone(t *testing.T) {
+	parallelPostgres(t)
+
+	forEachFloorBackend(t, func(t *testing.T, ctx context.Context, store *Store, _ bool) {
+		hash := createMinedAboveTip(ctx, t, store)
+		spendAllAtLaggingTip(ctx, t, store, hash)
+
+		before := readDAH(ctx, t, store, hash)
+		require.NotNil(t, before, "setup: a mined, fully spent tx carries a stamp")
+
+		require.NoError(t, store.SetBlockHeight(floorMinedHeight+100))
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{hash}, true))
+
+		require.Equal(t, *before, *readDAH(ctx, t, store, hash))
+	})
 }

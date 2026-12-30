@@ -10,13 +10,11 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	p2pconstants "github.com/bsv-blockchain/teranode/interfaces/p2p"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/p2p"
-	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jarcoal/httpmock"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -207,42 +205,12 @@ func TestFetchSubtreeDataForBlock_StrikesTheServingPeerNotThePrimary(t *testing.
 	servingPeerID := peer.ID("peer-b-serving-the-doctored-bytes").String()
 	require.NotEqual(t, primaryPeerID, servingPeerID)
 
-	// CreateTestTransactionChainWithCount returns count-1 transactions (a coinbase plus count-2
-	// chained spends), so 6 yields txs[0..4]: four for subtree 0 and one more for subtree 1.
-	txs := transactions.CreateTestTransactionChainWithCount(t, 6)
-
-	// Subtree 0: honest, served by A. Built the way fetchAndStoreSubtree builds it from node bytes,
-	// so the root it computes matches the hash the block names.
-	subtreeA, err := subtreepkg.NewIncompleteTreeByLeafCount(4)
-	require.NoError(t, err)
-	require.NoError(t, subtreeA.AddCoinbaseNode())
-	require.NoError(t, subtreeA.AddNode(*txs[1].TxIDChainHash(), 1, 11))
-	require.NoError(t, subtreeA.AddNode(*txs[2].TxIDChainHash(), 2, 12))
-	require.NoError(t, subtreeA.AddNode(*txs[3].TxIDChainHash(), 3, 13))
-	hashA := subtreeA.RootHash()
-
-	nodeBytesA := make([]byte, 0, len(subtreepkg.CoinbasePlaceholderHashValue)+len(txs[1].TxIDChainHash())+len(txs[2].TxIDChainHash())+len(txs[3].TxIDChainHash()))
-	nodeBytesA = append(nodeBytesA, subtreepkg.CoinbasePlaceholderHashValue[:]...)
-	nodeBytesA = append(nodeBytesA, txs[1].TxIDChainHash()[:]...)
-	nodeBytesA = append(nodeBytesA, txs[2].TxIDChainHash()[:]...)
-	nodeBytesA = append(nodeBytesA, txs[3].TxIDChainHash()[:]...)
-
-	subtreeDataA := subtreepkg.NewSubtreeData(subtreeA)
-	require.NoError(t, subtreeDataA.AddTx(txs[0], 0))
-	require.NoError(t, subtreeDataA.AddTx(txs[1], 1))
-	require.NoError(t, subtreeDataA.AddTx(txs[2], 2))
-	require.NoError(t, subtreeDataA.AddTx(txs[3], 3))
-	subtreeDataBytesA, err := subtreeDataA.Serialize()
-	require.NoError(t, err)
-
-	// Subtree 1: a legitimate second subtree hash the primary named in its block message. B is
-	// asked for it and answers with subtree 0's node bytes — a valid subtree, but not THIS one.
-	subtreeB, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
-	require.NoError(t, err)
-	require.NoError(t, subtreeB.AddNode(*txs[4].TxIDChainHash(), 4, 14))
-	require.NoError(t, subtreeB.AddNode(chainhash.HashH([]byte("subtree-b-second-node")), 5, 15))
-	hashB := subtreeB.RootHash()
-	require.False(t, hashA.IsEqual(hashB), "the two subtrees must be distinct for the fixture to mean anything")
+	// Subtree 0 is honest, served by A. Subtree 1 is a legitimate second subtree the primary named in
+	// its block message; B is asked for it and answers with subtree 0's node bytes, a valid subtree
+	// but not THIS one.
+	subtrees := newTwoSubtrees(t)
+	hashA, hashB := subtrees.firstHash, subtrees.secondHash
+	nodeBytesA, subtreeDataBytesA := subtrees.firstNodes, subtrees.firstData
 
 	httpmock.ActivateNonDefault(util.HTTPClient())
 	defer httpmock.DeactivateAndReset()

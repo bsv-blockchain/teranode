@@ -55,14 +55,43 @@ func TestValidParentLanes(t *testing.T) {
 	require.Nil(t, validParentLanes(nil))
 	require.Nil(t, validParentLanes([]uint64{lane.Pack(1, 1), lane.None}))
 
-	bins, err := withParentLanes([][]*aerospike.Bin{{}}, good)
+	bins, err := withParentLanes([][]*aerospike.Bin{{}}, &BatchStoreItem{lanes: newBatchStoreLanes(lane.Pack(3, 3), good, nil)})
 	require.NoError(t, err)
 	require.Len(t, bins[0], 1)
 	require.Equal(t, fields.ParentLanePositions.String(), bins[0][0].Name)
 
-	bins, err = withParentLanes([][]*aerospike.Bin{{}}, nil)
+	bins, err = withParentLanes([][]*aerospike.Bin{{}}, &BatchStoreItem{})
 	require.NoError(t, err)
 	require.Empty(t, bins[0], "no positions, no bin")
+}
+
+// Owed slot moves go on the master beside a record's own position, and only there: a create with no
+// position of its own has nowhere for its slots to move to, and a list over the bound is left off.
+func TestSlotMovesOwedBin(t *testing.T) {
+	owed := []uint32{1, 7}
+
+	bins, err := withParentLanes([][]*aerospike.Bin{{}, {}}, &BatchStoreItem{lanes: newBatchStoreLanes(lane.Pack(3, 3), nil, &owed)})
+	require.NoError(t, err)
+	require.Len(t, bins[0], 1)
+	require.Equal(t, fields.SlotMovesOwed.String(), bins[0][0].Name)
+	require.EqualValues(t, []int{1, 7}, bins[0][0].Value.GetObject(), "one integer per input")
+	require.Equal(t, owed, decodeSlotMovesOwed([]interface{}{1, 7}), "as the server returns it")
+	require.Nil(t, decodeSlotMovesOwed([]interface{}{1, -1}), "a malformed list is none")
+	require.Nil(t, decodeSlotMovesOwed(nil))
+	require.Empty(t, bins[1], "never on a page")
+
+	require.Nil(t, newBatchStoreLanes(lane.None, nil, &owed), "no position, no lanes")
+	require.Nil(t, newBatchStoreLanes(lane.None, []uint64{lane.Pack(1, 1)}, &owed).owed, "no position of its own, no debt")
+	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, nil).owed)
+
+	old := maxSlotMovesOwed
+	maxSlotMovesOwed = 1
+
+	t.Cleanup(func() { maxSlotMovesOwed = old })
+
+	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, &owed).owed, "over the bound, left off")
+
+	require.NotNil(t, (&Store{}).prunerOptions().MoveOwedSlots, "the pruner gets the repair of owed moves")
 }
 
 // The default bound keeps the widest list the bin can hold within its byte limit, and the limit well

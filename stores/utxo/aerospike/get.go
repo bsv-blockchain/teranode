@@ -246,6 +246,7 @@ func (it *batchGetItem) complete(data batchGetItemData) {
 type batchOutpoint struct {
 	outpoints []*bt.Input       // decorate item: one transaction's inputs that spend this parent, at least one
 	parent    *utxo.Outpoint    // parent-output item: the outpoint to answer
+	ctx       context.Context   // parent-output item's caller; nil for legacy decorate items
 	answer    utxo.ParentOutput // parent-output item: written before complete, read after the group wait
 	group     *completion.Group // Shared completion group for the submitting decorate call
 	completed atomic.Bool       // guards exactly-once completion
@@ -678,6 +679,11 @@ func (s *Store) getTxFromBins(bins aerospike.BinMap) (tx *bt.Tx, err error) {
 // The function handles field dependencies such as:
 //   - TxInpoints requires Inputs and External fields
 //   - BlockIDs requires BlockHeights field
+//   - Creating and RollingBack require Hold, so that the record a rolled back create-first attempt
+//     leaves, which carries no transaction data, is read as its markers alone: Creating,
+//     RollingBack, Hold and the attempt token, whatever other fields were requested
+//   - Creating and RollingBack require Reversed, so that a rollback whose spends are reversed
+//     can be told apart without reading the transaction
 //   - Other abstracted field mappings
 //
 // This abstraction layer allows callers to request high-level fields without
@@ -725,6 +731,24 @@ func (s *Store) addAbstractedBins(bins []fields.FieldName) []fields.FieldName {
 	if slices.Contains(newBins, fields.Outputs) {
 		if !slices.Contains(newBins, fields.External) {
 			newBins = append(newBins, fields.External)
+		}
+	}
+
+	if slices.Contains(newBins, fields.Creating) || slices.Contains(newBins, fields.RollingBack) {
+		if !slices.Contains(newBins, fields.Hold) {
+			newBins = append(newBins, fields.Hold)
+		}
+
+		if !slices.Contains(newBins, fields.Reversed) {
+			newBins = append(newBins, fields.Reversed)
+		}
+
+		if !slices.Contains(newBins, fields.Finalizing) {
+			newBins = append(newBins, fields.Finalizing)
+		}
+
+		if !slices.Contains(newBins, fields.MarkOwed) {
+			newBins = append(newBins, fields.MarkOwed)
 		}
 	}
 
@@ -866,6 +890,15 @@ NEXT_BATCH_RECORD:
 
 		items[idx].Data = &meta.Data{}
 
+		if hold, _ := bins[fields.Hold.String()].(bool); hold {
+			items[idx].Data.Creating = true
+			items[idx].Data.RollingBack = true
+			items[idx].Data.Hold = true
+			items[idx].Data.Attempt, _ = bins[fields.Attempt.String()].([]byte)
+
+			continue NEXT_BATCH_RECORD
+		}
+
 		// If the tx is external, we need to fetch it from the external store...
 		var externalTx *bt.Tx
 
@@ -907,7 +940,7 @@ NEXT_BATCH_RECORD:
 			case fields.Tx:
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else if !bodyless {
 					tx, txErr := s.getTxFromBins(bins)
 					if txErr != nil {
@@ -916,7 +949,7 @@ NEXT_BATCH_RECORD:
 						continue NEXT_BATCH_RECORD // because there was an error building the transaction from the store.
 					}
 
-					items[idx].Data.Tx = tx
+					items[idx].Data.Tx = withoutParentOutputs(bins, tx)
 				}
 
 			case fields.Inputs:
@@ -927,7 +960,7 @@ NEXT_BATCH_RECORD:
 
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else if !bodyless {
 					// Merge into whatever a sibling case already built, for the same
 					// reason the fields.Outputs case below does: each case assigns
@@ -952,7 +985,7 @@ NEXT_BATCH_RECORD:
 						}
 					}
 
-					items[idx].Data.Tx = tx
+					items[idx].Data.Tx = withoutParentOutputs(bins, tx)
 				}
 
 			case fields.Outputs:
@@ -963,7 +996,7 @@ NEXT_BATCH_RECORD:
 
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else {
 					// Merge into whatever a sibling case already built rather than
 					// replacing it. A caller asking for both fields.Inputs and
@@ -1156,6 +1189,32 @@ NEXT_BATCH_RECORD:
 				creatingBool, ok := bins[key.String()].(bool)
 				if ok {
 					items[idx].Data.Creating = creatingBool
+				}
+
+			case fields.RollingBack:
+				rollingBackBool, ok := bins[key.String()].(bool)
+				if ok {
+					items[idx].Data.RollingBack = rollingBackBool
+				}
+
+			case fields.Attempt:
+				if attempt, ok := bins[key.String()].([]byte); ok {
+					items[idx].Data.Attempt = attempt
+				}
+
+			case fields.Reversed:
+				if reversed, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.Reversed = reversed
+				}
+
+			case fields.Finalizing:
+				if finalizing, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.Finalizing = finalizing
+				}
+
+			case fields.MarkOwed:
+				if markOwed, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.MarkOwed = markOwed
 				}
 
 			case fields.ConflictingChildren:
@@ -1792,6 +1851,36 @@ func (s *Store) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) 
 	return g.Wait()
 }
 
+// externalOutpointReadContext stops a shared parent read once every caller
+// waiting for that parent has cancelled. Legacy decorate items have no caller
+// context, so their reads continue until the store closes.
+func (s *Store) externalOutpointReadContext(items []*batchOutpoint) (context.Context, func()) {
+	for _, item := range items {
+		if item.ctx == nil {
+			return s.ctx, func() {}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(s.ctx)
+	var remaining atomic.Int64
+	remaining.Store(int64(len(items)))
+	stops := make([]func() bool, 0, len(items))
+	for _, item := range items {
+		stops = append(stops, context.AfterFunc(item.ctx, func() {
+			if remaining.Add(-1) == 0 {
+				cancel()
+			}
+		}))
+	}
+
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
+
 func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	// go-batcher recovers panics in this fn; complete every item on panic so a
 	// crash mid-decoration cannot orphan the waiting submitters.
@@ -1823,10 +1912,16 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 	// One read per distinct parent, however many items spend it.
 	itemsByParent := make(map[chainhash.Hash][]*batchOutpoint)
+	// createdAt is read, and answered, only when a parent-output item is in the batch.
+	var wantCreatedAt bool
+
 	for _, item := range batch {
+		wantCreatedAt = wantCreatedAt || item.parent != nil
 		parentTxID := item.parentTxID()
 		itemsByParent[parentTxID] = append(itemsByParent[parentTxID], item)
 	}
+
+	binNames := fields.FieldNamesToStrings(outpointReadBins(laneShadow, wantCreatedAt))
 
 	// Create a batch of records to read from the txHashes
 	for txHash := range itemsByParent {
@@ -1839,16 +1934,15 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			return
 		}
 
-		// Only the outputs are ever used. BlockHeights is read so external parents
+		// The outputs are what the caller uses. BlockHeights is read so external parents
 		// can be reconstructed with the era-aware unspendable rule keyed to their
 		// creation height, and so parent-output items can report it. The parent's
 		// inputs, version and locktime are not read: nothing on this path uses them.
-		bins := outpointBins
-		if laneShadow {
-			bins = outpointLaneBins
-		}
-
-		record := aerospike.NewBatchRead(policy, key, fields.FieldNamesToStrings(bins))
+		// Hold is read so the data-less record that a rolled-back create-first attempt leaves for
+		// its txid answers as a missing parent, not as a record with no outputs bin.
+		// Hold is read so the data-less record that a rolled-back create-first attempt leaves for
+		// its txid answers as a missing parent, not as a record with no outputs bin.
+		record := aerospike.NewBatchRead(policy, key, binNames)
 
 		// Add to batch records
 		batchRecords = append(batchRecords, record)
@@ -1873,13 +1967,20 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	txExternal := make(map[chainhash.Hash]bool, len(batchRecords))
 	txHeights := make(map[chainhash.Hash][]uint32, len(batchRecords))
 	heightErrors := make(map[chainhash.Hash]error)
+	// Per parent: its createdAt, which the validator gives the child's create (utxo.WithCreatedAfter).
+	var txCreatedAt map[chainhash.Hash]int64
 	// Per parent, with lane positions on: its own lane position, for the validator to copy onto the
 	// child. A parent with none, or a bin that does not parse, is left out and answers zero. And
 	// the coinbases, for the lanes shadow; a bin that does not parse answers false.
 	var (
 		txLanes     map[chainhash.Hash]uint64
 		txCoinbases map[chainhash.Hash]bool
+		// the parents that still carry the unmined marker, read with lane positions on only
+		txUnmined map[chainhash.Hash]bool
 	)
+
+	// External parents whose 2.0 files were read by position, answered after the loop.
+	var indexed []*indexedParent
 
 	// Process the batch records
 	for idx, batchRecordIfc := range batchRecords {
@@ -1898,6 +1999,15 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 		bins := batchRecord.Record.Bins
 
+		// A hold carries no transaction. A child that spends its txid has no parent to read, which
+		// is what a missing record means to the caller, a definite not found that it can defer or
+		// park, and not a fault of this node's storage.
+		if hold, _ := bins[fields.Hold.String()].(bool); hold {
+			txErrors[previousTxHash] = errors.NewTxNotFoundError("transaction %s is held by a rolled back create-first attempt and carries no outputs", previousTxHash.String())
+
+			continue
+		}
+
 		var previousTx *bt.Tx
 
 		blockHeights, heightsErr := processBlockHeights(bins)
@@ -1905,6 +2015,14 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			heightErrors[previousTxHash] = heightsErr
 		} else {
 			txHeights[previousTxHash] = blockHeights
+		}
+
+		if createdAt, ok := bins[fields.CreatedAt.String()].(int); ok && wantCreatedAt {
+			if txCreatedAt == nil {
+				txCreatedAt = make(map[chainhash.Hash]int64, len(batchRecords))
+			}
+
+			txCreatedAt[previousTxHash] = int64(createdAt)
 		}
 
 		if position, ok := lanePositionFromBins(bins); laneShadow && ok {
@@ -1924,6 +2042,14 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			txCoinbases[previousTxHash] = true
 		}
 
+		if bins[fields.UnminedSince.String()] != nil {
+			if txUnmined == nil {
+				txUnmined = make(map[chainhash.Hash]bool)
+			}
+
+			txUnmined[previousTxHash] = true
+		}
+
 		external, ok := bins[fields.External.String()].(bool)
 		if ok && external {
 			txExternal[previousTxHash] = true
@@ -1934,11 +2060,54 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// (post-Genesis), which only ever over-retains — never over-excludes.
 			creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
+			// A 2.0 file is read by position, only the outputs these items ask for. Its items are
+			// answered after the loop, once the utxo hashes of every such parent in the batch are
+			// read in one go to check those outputs against.
+			// Both reads open the file under one context, cancelled once every caller waiting for this
+			// parent has cancelled.
+			var (
+				indexedOutputs      indexedOutputs
+				handled             bool
+				indexedErr, readErr error
+				outputs             *externalOutputs
+			)
+
+			func() {
+				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
+				defer stopRead()
+
+				var opened *openedExternal
+
+				indexedOutputs, handled, opened, indexedErr = s.indexedParentOutputs(readCtx, previousTxHash, creationHeight, itemsByParent[previousTxHash])
+				if handled && indexedErr != nil && readCtx.Err() == nil {
+					// A fault in the 2.0 file's index or in reading by position: the whole read does
+					// not use the index.
+					s.logger.Warnf("[sendOutpointBatch][%s] the 2.0 file could not be read by position, so the parent is read whole: %v", previousTxHash.String(), indexedErr)
+					countExternalOutputRead("indexed_fault_whole")
+
+					handled, indexedErr = false, nil
+				}
+
+				if !handled {
+					outputs, readErr = s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
+				}
+			}()
+
+			if handled {
+				indexed = append(indexed, &indexedParent{
+					txid: previousTxHash, items: itemsByParent[previousTxHash], outputs: indexedOutputs, readErr: indexedErr,
+					creationHeight: creationHeight, heights: blockHeights, heightsErr: heightsErr,
+					lane: txLanes[previousTxHash], coinbase: txCoinbases[previousTxHash], unmined: txUnmined[previousTxHash],
+					createdAt: txCreatedAt[previousTxHash],
+				})
+
+				continue
+			}
+
 			// The parent's kept outputs go into a table and one script slab rather than
 			// a decoded transaction: a fan-out parent of 180,000 outputs was about half a
 			// million objects per decode, which on a block spending from many of them
 			// kept the garbage collector running back to back.
-			outputs, readErr := s.externalParentOutputs(s.ctx, previousTxHash, creationHeight)
 
 			// Its items are answered now and the parent dropped, so a batch holds at most one
 			// parent the cache does not, beyond the scripts its answers hand to the inputs (a
@@ -1946,8 +2115,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// long as the input holding it). Held until the batch ended, every parent the cache had
 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
 			// parents on mainnet-aero at block 823,236.
-			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, outputs, readErr,
-				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash])
+			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
+				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash], txCreatedAt[previousTxHash])
 
 			continue
 		} else {
@@ -1961,6 +2130,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 		txs[previousTxHash] = previousTx
 	}
+
+	s.completeIndexedParents(batchPolicy, indexed)
 
 	// Now we have all the txs, we can decorate the outpoints. An external parent's items were
 	// answered when it was read.
@@ -1977,6 +2148,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			if batchItem.answer.Err == nil {
 				batchItem.answer.LanePosition = txLanes[parentTxID]
 				batchItem.answer.IsCoinbase = txCoinbases[parentTxID]
+				batchItem.answer.Unmined = txUnmined[parentTxID]
+				batchItem.answer.CreatedAt = txCreatedAt[parentTxID]
 			}
 
 			batchItem.complete(nil)
@@ -2026,16 +2199,25 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 }
 
 // completeExternalItems answers every item of one external parent from its outputs, read once
-// for the whole batch. outputs is nil when the read failed with readErr. lane and coinbase are
-// the parent's own lane position and coinbase flag, for parent-output items.
-func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs *externalOutputs, readErr error,
-	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
+// for the whole batch. outputs is nil when the read failed with readErr. lane, coinbase and unmined
+// are the parent's own lane position, coinbase flag and unmined marker, for parent-output items.
+func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs externalOutputSource, readErr error,
+	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool, createdAt int64) {
+	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
+	// share one copy of its script (see oncePerIndex for which scripts).
+	var outputAt func(vout uint32) *bt.Output
+	if outputs != nil {
+		outputAt = outputs.oncePerIndex()
+	}
+
 	for _, item := range items {
 		if item.parent != nil {
 			item.answer = externalParentOutputAnswer(item.parent.Vout, outputs, readErr, heights, heightsErr)
 			if item.answer.Err == nil {
 				item.answer.LanePosition = lane
 				item.answer.IsCoinbase = coinbase
+				item.answer.Unmined = unmined
+				item.answer.CreatedAt = createdAt
 			}
 
 			item.complete(nil)
@@ -2053,7 +2235,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 			// blob was re-hashed against its key; an outputs-only blob was checked only for the
 			// txid it declares, so a corrupt one that drops an output is still reported here as
 			// a missing index.
-			item.complete(decorateInputs(item.outpoints, parentTxID, outputs.output))
+			item.complete(decorateInputs(item.outpoints, parentTxID, outputAt))
 		}
 	}
 }
@@ -2081,56 +2263,11 @@ func decorateInputs(inputs []*bt.Input, parentTxID chainhash.Hash, outputAt func
 	return firstErr
 }
 
-// outpointsCacheKey keys externalOutpointsCache. preGenesis matches the era
+// outpointsCacheKey keys externalOutputsCache. preGenesis matches the era
 // ShouldStoreOutputAsUTXO applies to the creation height.
 type outpointsCacheKey struct {
 	txid       chainhash.Hash
 	preGenesis bool
-}
-
-// GetOutpointsFromExternalStore reconstructs an externally-stored parent tx's
-// spendable outputs for outpoint resolution. creationHeight is the parent's
-// mining height, used to apply the era-aware unspendable rule (see
-// getExternalOutpoints).
-//
-// The reconstruction is cached by txid and era (externalOutpointsCache, never the
-// full transaction's cache; see the field comments on Store), so a read for one
-// era never receives a copy built for the other, whichever arrives first.
-func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
-	ctx, _, _ = tracing.Tracer("aerospike").Start(ctx, "GetOutpointsFromExternalStore",
-		tracing.WithHistogram(prometheusTxMetaAerospikeMapGetExternal),
-	)
-
-	// Deliberately a different cache from GetTxFromExternalStore's: the value here
-	// has its inputs stripped and its era-unspendable outputs nil'd, so sharing a
-	// cache keyed on the txid would let either reader receive the other's shape.
-	if s.externalOutpointsCache != nil {
-		key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
-
-		return s.externalOutpointsCache.GetOrSet(key, func() (*bt.Tx, bool, error) {
-			tx, numberOfActiveOutputs, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
-			if err != nil {
-				return nil, false, err
-			}
-
-			// determine whether to cache the tx or just return it once
-			allowCaching := true
-
-			if numberOfActiveOutputs < 2 {
-				// do not cache 1 output transactions, they are not going to be requested again
-				allowCaching = false
-			}
-
-			return tx, allowCaching, nil
-		})
-	}
-
-	tx, _, err := s.getExternalOutpoints(ctx, previousTxHash, creationHeight)
-	if err != nil {
-		return nil, err
-	}
-
-	return tx, nil
 }
 
 // creationHeightFromBlockHeights returns the era height used to reconstruct an
@@ -2140,8 +2277,9 @@ func (s *Store) GetOutpointsFromExternalStore(ctx context.Context, previousTxHas
 // — a live unmined parent is always post-Genesis. On low-activation networks
 // (regtest and stn both activate at 100) the fallback can misclassify a pre-Genesis
 // unmined parent as post-Genesis; this only over-retains a provably-unspendable
-// output (never over-excludes a spendable one), so it is safe and accepted. See
-// GetOutpointsFromExternalStore for the matching cache-coherence note.
+// output (never over-excludes a spendable one), so it is safe and accepted.
+// externalOutputsCache keys each copy by era, so a read for one era never
+// receives the copy built for the other.
 func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeight uint32) uint32 {
 	minHeight := uint32(0)
 	found := false
@@ -2159,57 +2297,12 @@ func creationHeightFromBlockHeights(blockHeights []uint32, genesisActivationHeig
 	return minHeight
 }
 
-func (s *Store) getExternalOutpoints(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*bt.Tx, int, error) {
-	// get the full transaction from the external store, decoded into one
-	// allocation sized to the blob rather than go-bt's incremental read, which
-	// allocates about five times a large script's size.
-	// A sized decode leaves in its arena only a script at least half the blob long
-	// (decodeOwnTxBlob). Such a script is copied out below if it is kept: otherwise
-	// it would keep the arena, and the dropped scripts in it, alive. arenaLen is 0
-	// when the decode used no arena, and nothing is copied.
-	tx, arenaLen, err := s.readExternalTransaction(ctx, previousTxHash, true)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// remove inputs, don't need them for outpoints
-	tx.Inputs = nil
-
-	numberOfActiveOutputs := 0
-
-	// Drop the provably-unspendable outputs that were never stored as UTXOs,
-	// using the same era-aware, value-agnostic rule as create
-	// (ShouldStoreOutputAsUTXO) keyed to the parent's creation height. This
-	// keeps the reconstructed outpoint set identical to what create stored —
-	// in particular it retains post-Genesis bare OP_RETURN outputs, which are
-	// spendable and must resolve when later spent.
-	for i, output := range tx.Outputs {
-		if output != nil && output.LockingScript != nil {
-			if utxo.ShouldStoreOutputAsUTXO(output, creationHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
-				numberOfActiveOutputs++
-
-				if arenaLen > 0 && 2*len(*output.LockingScript) >= arenaLen {
-					detached := bscript.Script(bytes.Clone(*output.LockingScript))
-					output.LockingScript = &detached
-				}
-			} else {
-				tx.Outputs[i] = nil
-			}
-		}
-	}
-
-	return tx, numberOfActiveOutputs, nil
-}
-
 // readExternalForFields reads an external parent for BatchDecorate in the shape the
 // requested fields need, as expanded by addAbstractedBins. fields.Outputs without
-// fields.Inputs asks for the parent's outputs only, and its one reader
-// (the subtree-validation parent prefetch) takes a single output per child input.
-// That outputs-only read gets the outpoint reconstruction: inputs dropped and
-// provably unspendable outputs nil, as ParentOutputsForValidation gives the
-// validator's per-input path. A data carrier's OP_FALSE OP_RETURN payload is then
-// garbage once decoded, instead of being held whole by the prefetch for the rest of
-// the level. A field set with fields.Inputs takes the full-transaction read,
+// fields.Inputs asks for the parent's outputs only. That read goes through
+// externalParentOutputs, the outpoint lookups' read and cache: inputs dropped and
+// provably unspendable outputs nil, as ParentOutputsForValidation answers them. A
+// field set with fields.Inputs takes the full-transaction read,
 // GetTxFromExternalStore; fields.Tx and fields.TxInpoints both expand to it.
 func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, requested []fields.FieldName, bins aerospike.BinMap) (*bt.Tx, error) {
 	// requested is the expanded set: fields.Tx and fields.TxInpoints both add fields.Inputs.
@@ -2224,7 +2317,12 @@ func (s *Store) readExternalForFields(ctx context.Context, hash chainhash.Hash, 
 	blockHeights, _ := processBlockHeights(bins)
 	creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
-	return s.GetOutpointsFromExternalStore(ctx, hash, creationHeight)
+	outputs, err := s.externalParentOutputs(ctx, hash, creationHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return outputs.tx(), nil
 }
 
 func (s *Store) GetTxFromExternalStore(ctx context.Context, previousTxHash chainhash.Hash) (*bt.Tx, error) {
@@ -2540,8 +2638,7 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 //
 // The scripts left in the arena share its slab, so any one of them keeps the
 // whole blob alive. A child extends its input by pointing at the parent's
-// output script (the validator's extendInputFromPrefetchedParent, and the other
-// PreviousTxScript extenders), so a 25-byte P2PKH change output left in the slab
+// output script (every PreviousTxScript extender does), so a 25-byte P2PKH change output left in the slab
 // would let the child pin a 96MB parent for as long as the child lives. A
 // parent's own small input scripts would likewise pin it for as long as the
 // parent is cached. Every script shorter than half the blob, input and output
@@ -2554,7 +2651,8 @@ func (s *Store) readExternalTransaction(ctx context.Context, previousTxHash chai
 // resident. For a fan-out the per-script read was already exact, so there the
 // sized decode allocates more than it did, transiently.
 // A caller that drops some scripts and keeps a large one must copy the large one
-// out, or it keeps the dropped bytes alive; see getExternalOutpoints.
+// out, or it keeps the dropped bytes alive; decodedExternalOutputs copies a kept
+// script that sits in the decode's arena and keeps a large one the decode owns.
 func decodeOwnTxBlob(tx *bt.Tx, r io.Reader, blobLen int, blobLenKnown bool) error {
 	if ownBlobArenaLen(blobLen, blobLenKnown) == 0 {
 		_, err := tx.ReadFrom(r)
@@ -2717,14 +2815,30 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 	}
 }
 
-// The bins the outpoint batch reads from a parent's master record. Only the outputs are ever used.
-// BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
+// outpointReadBins is the bin list for one outpoint batch.
+func outpointReadBins(laneShadow, wantCreatedAt bool) []fields.FieldName {
+	bins := outpointBins
+	if laneShadow {
+		bins = outpointLaneBins
+	}
+
+	if wantCreatedAt {
+		bins = append(slices.Clone(bins), fields.CreatedAt)
+	}
+
+	return bins
+}
+
+// The bins the outpoint batch reads from a parent's master record. The outputs are what the caller
+// uses. BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
 // keyed to their creation height, and so parent-output items can report it. With lane positions on
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
-// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
+// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase), and its unmined marker
+// (utxo.ParentOutput.Unmined). CreatedAt is added by outpointReadBins when a parent-output item is
+// in the batch, for the validator to stamp the child after it (utxo.ParentOutput.CreatedAt).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Hold, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

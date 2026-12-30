@@ -1,0 +1,20 @@
+Undoes bsv-blockchain/teranode#2467 at external_outputs.go readExternalOutputsFrom: an outputs-only
+blob is decoded into a transaction instead of parsed in place (outputsBlobOutputs).
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$/^outputs_file$
+Mutant-Expect: allocated objects by the parent's outputs
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go
+index 5a9070472a..edb88aee9f 100644
+--- a/stores/utxo/aerospike/external_outputs.go
++++ b/stores/utxo/aerospike/external_outputs.go
+@@ -305,7 +305,7 @@ func (s *Store) readExternalOutputsFrom(ctx context.Context, previousTxHash chai
+ 		return txBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight)
+ 	}
+
+-	return outputsBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight, maxExternalOutputCount(s.settings))
++	return s.decodedExternalOutputs(ctx, previousTxHash, creationHeight) // mutant: decode, not outputsBlobOutputs
+ }
+
+ // readBlob reads the rest of r into one buffer sized from how much r says is left. It reads

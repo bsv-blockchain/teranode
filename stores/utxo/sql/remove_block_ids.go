@@ -9,7 +9,9 @@ import (
 
 // RemoveBlockIDs deletes block_ids rows for each removal in one SQL
 // transaction. Idempotent.
-func (s *Store) RemoveBlockIDs(ctx context.Context, removals []utxo.BlockIDsRemoval) error {
+func (s *Store) RemoveBlockIDs(ctx context.Context, removals []utxo.BlockIDsRemoval) (err error) {
+	defer wrapDriverFault(&err)
+
 	if len(removals) == 0 {
 		return nil
 	}

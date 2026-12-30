@@ -370,7 +370,7 @@ func TestCheckUnminedTxInputs_FailedBodyReadIsNotPermanent(t *testing.T) {
 
 	items.blockAssembler.utxoStore = &bodylessUtxoStore{Store: items.utxoStore, stripInpoints: true, refuseTxField: true}
 
-	_, _, err := items.blockAssembler.checkUnminedTxInputs(ctx, *child.TxIDChainHash(), map[uint32]bool{})
+	_, _, err := items.blockAssembler.checkUnminedTxInputs(ctx, *child.TxIDChainHash(), map[uint32]bool{}, true)
 	require.Error(t, err)
 	require.False(t, isPermanentInputCheck(err), "a body read the store failed is not a record that can never be checked")
 

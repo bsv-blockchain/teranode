@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index e0a187d..b5b4d0f 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6388,7 +6388,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 		// when no forward block has subtrees, nothing after the move-back resizes them, so its last
+ 		// step builds properly sized subtrees; each move-back rebuilds from a flat list, so the
+ 		// earlier steps' output is replaced and stays at 1M leaves
+-		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(slowBackBlocks)-1)
++		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i >= 0 /* mutant: every move-back resizes, not only the last */)
+ 		if err != nil {
+ 			return err
+ 		}

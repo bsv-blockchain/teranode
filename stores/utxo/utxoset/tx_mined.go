@@ -58,9 +58,10 @@ WITH hit AS (
 )
 UPDATE utxo u SET mined_height = hit.h, block_id = hit.b
   FROM hit
- WHERE u.leaf = hit.leaf AND u.ukey = hit.ukey AND u.txid = hit.txid`
+ WHERE u.leaf = hit.leaf AND u.ukey >= hit.ukey AND u.ukey <= hit.ukey AND u.txid = hit.txid`
 
-// TxMinedPartitionBlocks is the width of one tx_mined partition.
+// TxMinedPartitionBlocks is the width of one tx_mined partition at the reference retention of 288; a
+// database's own width scales with the retention it was created at (see PartitionWidths).
 //
 // 288, not the journal's 48. A lookup by transaction id with no height probes every live
 // partition, and six probes at 288 cost about 50 microseconds against 31 at 48 costing 260.
@@ -77,7 +78,7 @@ const TxMinedPartitionBlocks = 288
 // Recreating the partition would claim every transaction in that block afresh and double every
 // UTXO that is still live. Failing loudly here is the guard.
 func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error {
-	window := height / TxMinedPartitionBlocks
+	window := height / s.widths.TxMined
 
 	if s.minedWindow.Load() == window+1 {
 		return nil
@@ -99,24 +100,46 @@ func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error
 		return errors.NewProcessingError("[utxoset] refusing to recreate dropped tx_mined partition %d for height %d (floor %d)", window, height, floor)
 	}
 
-	lo := window * TxMinedPartitionBlocks
-	hi := lo + TxMinedPartitionBlocks
+	if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	s.minedWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxMinedWindowPartition creates and attaches the tx_mined partition for window, if absent. It
+// touches no cache and does not read the floor; its callers decide whether the window may exist.
+func (s *Store) ensureTxMinedWindowPartition(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, false)
+}
+
+func (s *Store) ensureTxMinedWindowAhead(ctx context.Context, window uint32) error {
+	return s.ensureTxMinedWindow(ctx, window, true)
+}
+
+func (s *Store) ensureTxMinedWindow(ctx context.Context, window uint32, checkFloor bool) error {
+	lo := window * s.widths.TxMined
+	hi := lo + s.widths.TxMined
 
 	// Built standalone and attached, so the block path never takes the parent's strongest
 	// lock at a partition boundary. See ensureAttachedPartition for the measurement behind it.
 	child := fmt.Sprintf("tx_mined_w%d", window)
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+	spec := partitionSpec{
 		parent: "tx_mined",
 		child:  child,
 		key:    "mined_height",
 		lo:     lo,
 		hi:     hi,
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN tx_inpoints SET STORAGE EXTERNAL`, child)},
-	}); err != nil {
+	}
+	if checkFloor {
+		spec.minedWindow = &window
+	}
+	if err := s.ensureAttachedPartition(ctx, spec); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_mined partition %d", window, err)
 	}
-
-	s.minedWindow.Store(window + 1)
 
 	return nil
 }
@@ -143,6 +166,31 @@ SELECT c.relname,
  WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
    AND c.relkind  = 'r'
    AND c.relname ~ '^tx_mined_w[0-9]+$'`
+
+// reclaimHorizonSQL reads, in one statement, the oldest partition each of reclaimTables still
+// holds, attached or detached, and the completion record of tx_mined's oldest partition: the
+// drop's own due rule, read for the keeping-up gauges (observeReclaimHorizons). It lives here
+// because only the schema, the stamp and the drop may name the completion table. $1 is
+// the tx_mined partition width, which turns a partition number into its start height.
+const reclaimHorizonSQL = `
+WITH parts AS (
+	SELECT CASE
+	         WHEN c.relname ~ '^tx_body_w[0-9]+$'         THEN 'tx_body'
+	         WHEN c.relname ~ '^spend_journal_[0-9]+$'     THEN 'spend_journal'
+	         WHEN c.relname ~ '^conflict_children_[0-9]+$' THEN 'conflict_children'
+	         WHEN c.relname ~ '^tx_mined_w[0-9]+$'         THEN 'tx_mined'
+	       END AS tbl,
+	       substring(c.relname from '[0-9]+$')::bigint AS n
+	  FROM pg_class c
+	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
+	   AND c.relkind IN ('r', 'p')
+	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
+), oldest AS (
+	SELECT tbl, min(n) AS n FROM parts GROUP BY tbl
+)
+SELECT o.tbl, o.n, s.stamped_at
+  FROM oldest o
+  LEFT JOIN tx_mined_stamped s ON o.tbl = 'tx_mined' AND s.window_start = o.n * $1`
 
 // windowState is one tx_mined partition's table and which crash state it is in.
 type windowState struct {
@@ -203,14 +251,24 @@ func (s *Store) txMinedWindowState(ctx context.Context, window uint32) (*windowS
 }
 
 // preDropCheckSQL is the last of the four drop conditions: no identity row may still be joined to
-// a containment row of the partition. After the stamp every row of the partition with a non-zero block
-// id is a winner, so any row is the right test, and a loser that survived the stamp's step 1 also blocks the
-// drop, loudly. The partition is addressed by name so the answer is the same whether it is
-// attached, pending detach or already detached.
+// a containment row of the partition. The join is the transaction id alone, tx_ident.txid =
+// tx_mined.txid, over the partition's rows with a non-zero block id. After the stamp every such row
+// is a winner, so any hit is the right test, and a loser that survived the stamp's step 1 also blocks
+// the drop, loudly.
+//
+// It reads the partition and probes tx_ident by its primary key, (leaf, txid). The leaf is a function
+// of the txid (tx_ident_ck), so the probe finds exactly the identity rows a match on the txid alone
+// finds, and the cost follows the partition's size rather than tx_ident's. The partition is
+// addressed by name so the answer is the same whether it is attached, pending detach or already
+// detached.
 const preDropCheckSQL = `
 SELECT 1
-  FROM tx_ident i
- WHERE EXISTS (SELECT 1 FROM %s m WHERE m.txid = i.txid AND m.block_id <> 0 OFFSET 0)
+  FROM %s m
+ WHERE m.block_id <> 0
+   AND EXISTS (SELECT 1 FROM tx_ident i
+                WHERE i.leaf = (get_byte(m.txid, 0) & 7)::smallint
+                  AND i.txid = m.txid
+               OFFSET 0)
  LIMIT 1`
 
 // detachTimeout bounds the wait for DETACH CONCURRENTLY, which waits for every open transaction
@@ -260,7 +318,7 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 	dropped := 0
 
 	for _, w := range windows {
-		wLo := w.window * TxMinedPartitionBlocks
+		wLo := w.window * s.widths.TxMined
 
 		if w.attached && !w.detachPending {
 			stampedAt, ok := records[wLo]
@@ -328,25 +386,27 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 			s.dropHook(w.name)
 		}
 
-		// The drop, the completion record's delete and the floor advance are ONE statement,
-		// not three Execs. All three run inside postgres's implicit transaction for a
-		// multi-statement Exec, and DROP TABLE is fully transactional, so a crash between them
-		// cannot happen. Two separate calls would let a crash drop the partition for good while
+		// The drop, the completion record's delete and the floor advance are one transaction.
+		// DROP TABLE is fully transactional, so a crash between them
+		// cannot happen. Separate transactions would let a crash drop the partition for good while
 		// the floor stayed pointed below it, and ensureTxMinedPartition would then recreate
 		// the very partition this loop just destroyed, doubling every UTXO still claimed by a
-		// transaction in it. Every statement is idempotent, and the delete tolerates a
-		// completion record that is already gone, which is what lets an interrupted drop be
-		// finished without judging the rule again. The partition name is a regex-filtered catalog name, so
+		// transaction in it. The delete tolerates a completion record that is already gone,
+		// which is what lets an interrupted drop be finished without judging the rule again.
+		// The partition name is a regex-filtered catalog name, so
 		// folding it into the literal carries no injection risk.
-		ddl := fmt.Sprintf(`DROP TABLE IF EXISTS %[1]s;
-DELETE FROM tx_mined_stamped WHERE window_start = %[2]d;
-UPDATE tx_mined_floor SET floor = GREATEST(floor, %[3]d) WHERE id = 0;`, w.name, wLo, w.window+1)
+		followUp := fmt.Sprintf(`DELETE FROM tx_mined_stamped WHERE window_start = %[1]d;
+UPDATE tx_mined_floor SET floor = GREATEST(floor, %[2]d) WHERE id = 0;`, wLo, w.window+1)
 
-		if _, err := s.pool.Exec(ctx, ddl); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, followUp)
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_mined partition %s and advance its floor", w.name, err)
 		}
 
-		dropped++
+		if removed {
+			dropped++
+			partitionsDropped.WithLabelValues("tx_mined").Inc()
+		}
 
 		// The ensure cache can be holding the partition just destroyed, and would then let a
 		// later create at that height skip the floor read entirely. Clear it so the next
@@ -361,12 +421,22 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[3]d) WHERE id = 0;`, w.name,
 // preDropCheck reports whether any identity row is still joined to a containment row of the
 // named partition.
 func (s *Store) preDropCheck(ctx context.Context, window string) (bool, error) {
-	rows, err := s.pool.Query(ctx, fmt.Sprintf(preDropCheckSQL, window))
+	// It reads every row of the partition by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
 	}
 
-	defer rows.Close()
+	defer rollbackScanTx(dbTx)
+
+	scanCtx, cancelScan := context.WithCancel(ctx)
+	defer cancelScan()
+	rows, err := dbTx.Query(scanCtx, fmt.Sprintf(preDropCheckSQL, window))
+	if err != nil {
+		return false, errors.NewStorageError("[utxoset] pre-drop check of %s", window, err)
+	}
+
+	defer func() { cancelScan(); rows.Close() }()
 
 	found := rows.Next()
 
@@ -394,7 +464,7 @@ func (s *Store) oldestUndoPartitionStart(ctx context.Context) (undoPartitionFloo
 			continue
 		}
 
-		start := l.leaf * SpendJournalPartitionBlocks
+		start := l.leaf * s.widths.SpendJournal
 		if !out.attached || start < out.start {
 			out = undoPartitionFloor{attached: true, start: start}
 		}

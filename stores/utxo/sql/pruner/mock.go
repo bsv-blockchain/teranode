@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"io"
 	"sync"
 	"time"
 
@@ -267,8 +268,30 @@ func (m *MockStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return &MockDriverResult{rowsAffected: 1}, nil
 }
 
+// Query answers every query with one row holding false, which the pruner reads as no
+// transactions left to delete.
 func (m *MockStmt) Query(args []driver.Value) (driver.Rows, error) {
-	return nil, nil
+	return &mockFalseRow{}, nil
+}
+
+// mockFalseRow is a result of one row with one column holding false.
+type mockFalseRow struct {
+	done bool
+}
+
+func (r *mockFalseRow) Columns() []string { return []string{"value"} }
+
+func (r *mockFalseRow) Close() error { return nil }
+
+func (r *mockFalseRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+
+	r.done = true
+	dest[0] = false
+
+	return nil
 }
 
 // MockTx is a mock transaction

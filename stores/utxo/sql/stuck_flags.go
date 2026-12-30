@@ -33,13 +33,17 @@ type stuckFlagQueryer interface {
 }
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
-func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (*utxo.StuckFlagState, error) {
+func (s *Store) ReadStuckFlags(ctx context.Context, hash chainhash.Hash) (_ *utxo.StuckFlagState, err error) {
+	defer wrapDriverFault(&err)
+
 	state, _, err := s.readStuckFlags(ctx, s.db, hash)
 
 	return state, err
 }
 
 // ClearStuckFlags implements utxo.StuckFlagClearer.
+// It wraps its own driver faults where they occur, not at the exit, so decide's refusal reaches the
+// caller with its type.
 func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
 	// A first read without the row lock, so a transaction with nothing stuck takes no lock, and on
 	// SQLite not the database's write lock. A lock written after this read is left for a later check;

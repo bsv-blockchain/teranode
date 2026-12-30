@@ -414,6 +414,59 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.Less(t, time.Since(start), 5*time.Second)
 	})
 
+	t.Run("open refused", func(t *testing.T) {
+		src := &timedDownLeases{openErr: errors.NewConfigurationError("lease timings refused")}
+		a := newTestAllocator(t, src, quiet, nil)
+
+		err := a.AwaitGrant(context.Background(), 200*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.ErrorIs(t, err, errors.ErrConfiguration, "the error says why no grant came")
+	})
+
+	t.Run("cause cleared once a request succeeds", func(t *testing.T) {
+		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
+		src.setDown(true)
+		a := newTestAllocator(t, src, quiet, nil)
+
+		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
+		src.hangRenews.Store(1) // the spare request hangs, so the grant runs out with no failure yet
+		src.setDown(false)
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+
+		for i := 0; i < 10; i++ {
+			next(t, a)
+		}
+
+		err := a.AwaitGrant(context.Background(), 50*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.NotContains(t, err.Error(), "blockchain service down", "the open's old failure is not named")
+	})
+
+	t.Run("a grant that lands as the wait runs out", func(t *testing.T) {
+		src := newFakeLeases(10)
+		a := newTestAllocator(t, src, quiet, nil)
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+
+		// The state a timer that fires between the open's publish and the loop clearing the old
+		// cause would read.
+		a.mu.Lock()
+		a.lastErr = errors.NewServiceUnavailableError("blockchain service down")
+		err := a.waitOverLocked(time.Second)
+		a.mu.Unlock()
+
+		require.NoError(t, err, "the grant is there, so the wait succeeds")
+	})
+
+	t.Run("first open still in flight", func(t *testing.T) {
+		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
+		src.hangOpens.Store(1)
+		a := newTestAllocator(t, src, quiet, nil)
+
+		err := a.AwaitGrant(context.Background(), 50*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.NotContains(t, err.Error(), "EXTRA", "no failure yet, so no cause to name")
+	})
+
 	t.Run("caller gives up", func(t *testing.T) {
 		src := newFakeLeases(10)
 		src.setDown(true)
@@ -1229,10 +1282,11 @@ func TestAllocatorGivesUpOnAHungGrantRequestAndRetries(t *testing.T) {
 	require.Eventually(t, a.hasSpareGrant, 5*time.Second, time.Millisecond, "the retry after the hung request brings the spare")
 }
 
-// timedDownLeases always fails, and records when each request came.
+// timedDownLeases always fails, with openErr on an open when set, and records when each request came.
 type timedDownLeases struct {
-	mu    sync.Mutex
-	times []time.Time
+	mu      sync.Mutex
+	times   []time.Time
+	openErr error
 }
 
 func (s *timedDownLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant, error) {
@@ -1240,6 +1294,10 @@ func (s *timedDownLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant
 	defer s.mu.Unlock()
 
 	s.times = append(s.times, time.Now())
+
+	if s.openErr != nil {
+		return LeaseID{}, Grant{}, s.openErr
+	}
 
 	return LeaseID{}, Grant{}, errors.NewServiceUnavailableError("blockchain service down")
 }

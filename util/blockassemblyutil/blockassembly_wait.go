@@ -22,6 +22,15 @@ import (
 // blockchain state from running too far ahead of block assembly, which would cause
 // coinbase maturity checks to fail incorrectly in the UTXO store.
 //
+// It reads block assembly's processed height from GetBlockAssemblyState, which answers
+// without waiting on block assembly's subtree-processor main loop, so the check for
+// block N+1 is not held behind block assembly's move to block N. An older block
+// assembly reports no processed block; the wait then uses its current height and
+// waits on that loop as before. Block assembly raises the processed height
+// only when a move succeeds. Before a reorg or reset removes coinbases it changes the
+// generation and lowers the height to the common ancestor if it is above it.
+// A check that passed before a reorg starts is not revoked by it.
+//
 // Parameters:
 //   - ctx: Context for cancellation
 //   - logger: Logger for recording operations
@@ -53,28 +62,28 @@ func WaitForBlockAssemblyReady(
 	// it stays within the coinbase maturity window to prevent block assembly state resets.
 	// This ensures all coinbase transactions have been properly processed before validation proceeds.
 	_, err := retry.Retry(ctx, logger, func() (uint32, error) {
-		blockAssemblyStatus, err := blockAssemblyClient.GetBlockAssemblyState(ctx)
+		processed, err := blockassembly.ReadProcessedBlock(ctx, blockAssemblyClient)
 		if err != nil {
-			return 0, errors.NewProcessingError("failed to get block assembly state", err)
+			return 0, errors.NewProcessingError("failed to get block assembly height", err)
 		}
 
 		// Check for overflow before performing addition to prevent uint32 wraparound
-		// This could occur if CurrentHeight is near math.MaxUint32
-		maxAllowedHeight := blockAssemblyStatus.CurrentHeight
+		// This could occur if the height is near math.MaxUint32
+		maxAllowedHeight := processed.Height
 		if maxBlocksBehind > 0 {
 			// Calculate max allowed height with overflow check
-			if blockAssemblyStatus.CurrentHeight > math.MaxUint32-uint32(maxBlocksBehind) {
+			if processed.Height > math.MaxUint32-uint32(maxBlocksBehind) {
 				// Would overflow - block assembly is too far behind
-				return 0, errors.NewProcessingError("block assembly height %d would overflow when adding maxBlocksBehind %d", blockAssemblyStatus.CurrentHeight, maxBlocksBehind)
+				return 0, errors.NewProcessingError("block assembly height %d would overflow when adding maxBlocksBehind %d", processed.Height, maxBlocksBehind)
 			}
-			maxAllowedHeight = blockAssemblyStatus.CurrentHeight + uint32(maxBlocksBehind)
+			maxAllowedHeight = processed.Height + uint32(maxBlocksBehind)
 		}
 
 		if maxAllowedHeight < blockHeight {
-			return 0, errors.NewProcessingError("block assembly is behind, block height %d, block assembly height %d", blockHeight, blockAssemblyStatus.CurrentHeight)
+			return 0, errors.NewProcessingError("block assembly is behind, block height %d, block assembly height %d", blockHeight, processed.Height)
 		}
 
-		return blockAssemblyStatus.CurrentHeight, nil
+		return processed.Height, nil
 	},
 		retry.WithRetryCount(100),
 		retry.WithBackoffDurationType(20*time.Millisecond),

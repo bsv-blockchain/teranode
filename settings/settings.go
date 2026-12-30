@@ -70,6 +70,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 		SecurityLevelHTTP:   getInt("securityLevelHTTP", 0, alternativeContext...),
 		ServerCertFile:      getString("server_certFile", "", alternativeContext...),
 		ServerKeyFile:       getString("server_keyFile", "", alternativeContext...),
+		HTTPTrustedProxies:  getString("http_trustedProxies", "", alternativeContext...),
 		Logger:              getString("logger", "", alternativeContext...),
 		LogLevel:            getString("logLevel", "INFO", alternativeContext...),
 		PrettyLogs:          getBool("prettyLogs", true, alternativeContext...),
@@ -228,6 +229,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			P2PPeerDiscoveryInterval:               getDuration("alert_p2p_peer_discovery_interval", 10*time.Minute, alternativeContext...),
 			P2PDHTMode:                             getString("alert_p2p_dht_mode", "client", alternativeContext...),
 			ConfiscationAllowReassignWithoutScript: getBool("alert_confiscationAllowReassignWithoutScript", false, alternativeContext...),
+			HealthAddress:                          getString("alert_healthAddress", "", alternativeContext...),
+			StartupTimeout:                         getDuration("alert_startupTimeout", 5*time.Minute, alternativeContext...),
 		},
 		Asset: AssetSettings{
 			APIPrefix:               getString("asset_apiPrefix", "/api/v1", alternativeContext...),
@@ -340,6 +343,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			ReorgStoreDeadline:                   getDuration("blockassembly_reorgStoreDeadline", 0, alternativeContext...),
 			StoreQueueMaxMB:                      getInt("blockassembly_storeQueueMaxMB", 4096, alternativeContext...),
 			StoredPrefixTemplate:                 getBool("blockassembly_storedPrefixTemplate", false, alternativeContext...),
+			ReorgFastPath:                        getBool("blockassembly_reorgFastPath", false, alternativeContext...),
+			ReorgAwaitedSubtrees:                 getInt("blockassembly_reorgAwaitedSubtrees", 0, alternativeContext...),
 			ReconcileInterval:                    getDuration("blockassembly_reconcileInterval", 30*time.Second, alternativeContext...),
 			Disabled:                             getBool("blockassembly_disabled", false, alternativeContext...),
 			GenerateTipWaitTimeout:               getDuration("blockassembly_generateTipWaitTimeout", DefaultGenerateTipWaitTimeout, alternativeContext...),
@@ -360,6 +365,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			NewSubtreeChanBuffer:                 getInt("blockassembly_newSubtreeChanBuffer", 1_000, alternativeContext...),
 			SubtreeRetryChanBuffer:               getInt("blockassembly_subtreeRetryChanBuffer", 1_000, alternativeContext...),
 			SubtreeStorageWorkers:                getInt("blockassembly_subtreeStorageWorkers", 4, alternativeContext...),
+			SubtreeStorageMetaWorkers:            getInt("blockassembly_subtreeStorageMetaWorkers", 0, alternativeContext...),
+			SubtreeStorageWriters:                getInt("blockassembly_subtreeStorageWriters", 0, alternativeContext...),
 			SubmitMiningSolutionWaitForResponse:  getBool("blockassembly_SubmitMiningSolution_waitForResponse", true, alternativeContext...),
 			InitialMerkleItemsPerSubtree:         getInt("initial_merkle_items_per_subtree", 1_048_576, alternativeContext...),
 			MinimumMerkleItemsPerSubtree:         getInt("minimum_merkle_items_per_subtree", 1024, alternativeContext...),
@@ -423,6 +430,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			LaneLeaseCloseAfter:        getDuration("blockchain_laneLeaseCloseAfter", 3*time.Minute, alternativeContext...),
 			LaneGrantMin:               getUint64AtLeast("blockchain_laneGrantMin", 10_000, 1, alternativeContext...),
 			LaneGrantDuration:          getDuration("blockchain_laneGrantDuration", 2*time.Minute, alternativeContext...),
+			RequireAlertSystem:         getBool("blockchain_requireAlertSystem", true, alternativeContext...),
 		},
 		BlockValidation: BlockValidationSettings{
 			MaxRetries:                                getInt("blockValidationMaxRetries", 3, alternativeContext...),
@@ -561,8 +569,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SpendBatcherDurationMillis:              getInt("utxostore_spendBatcherDurationMillis", 100, alternativeContext...),
 			SpendBatcherSize:                        getInt("utxostore_spendBatcherSize", 100, alternativeContext...),
 			SpendBatcherConcurrency:                 getInt("utxostore_spendBatcherConcurrency", 32, alternativeContext...),
-			SpendWaitTimeout:                        getDuration("utxostore_spendWaitTimeout", 30*time.Second, alternativeContext...),
-			SpendRollbackTimeout:                    getDuration("utxostore_spendRollbackTimeout", 120*time.Second, alternativeContext...),
+			SpendWaitTimeout:                        getDuration("utxostore_spendWaitTimeout", DefaultSpendWaitTimeout, alternativeContext...),
+			SpendRollbackTimeout:                    getDuration("utxostore_spendRollbackTimeout", DefaultSpendRollbackTimeout, alternativeContext...),
 			SpendCircuitBreakerFailureCount:         getInt("utxostore_spendCircuitBreakerFailureCount", 10, alternativeContext...),
 			SpendCircuitBreakerCooldown:             getDuration("utxostore_spendCircuitBreakerCooldown", 30*time.Second, alternativeContext...),
 			SpendCircuitBreakerHalfOpenMax:          getInt("utxostore_spendCircuitBreakerHalfOpenMax", 4, alternativeContext...),
@@ -577,6 +585,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			LockedBatcherDurationMillis:             getInt("utxostore_lockedBatcherDurationMillis", 5, alternativeContext...),
 			LongestChainBatcherSize:                 getInt("utxostore_longestChainBatcherSize", 1024, alternativeContext...),
 			LongestChainBatcherDurationMillis:       getInt("utxostore_longestChainBatcherDurationMillis", 5, alternativeContext...),
+			UseCreateFirstOrder:                     getBool("utxostore_useCreateFirstOrder", false, alternativeContext...),
 			GetBatcherDrainMode:                     getBool("utxostore_getBatcherDrainMode", false, alternativeContext...),
 			SpendBatcherDrainMode:                   getBool("utxostore_spendBatcherDrainMode", false, alternativeContext...),
 			StoreBatcherDrainMode:                   getBool("utxostore_storeBatcherDrainMode", false, alternativeContext...),
@@ -586,6 +595,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SpendBatcherGreedyAccumulate:            getBool("utxostore_spendBatcherGreedyAccumulate", false, alternativeContext...),
 			StoreBatcherGreedyAccumulate:            getBool("utxostore_storeBatcherGreedyAccumulate", false, alternativeContext...),
 			LockedBatcherGreedyAccumulate:           getBool("utxostore_lockedBatcherGreedyAccumulate", false, alternativeContext...),
+			NettedListWrite:                         getBool("utxostore_nettedListWrite", false, alternativeContext...),
 			OutpointBatcherGreedyAccumulate:         getBool("utxostore_outpointBatcherGreedyAccumulate", false, alternativeContext...),
 			GetBatcherSize:                          getInt("utxostore_getBatcherSize", 1, alternativeContext...),
 			GetBatcherDurationMillis:                getInt("utxostore_getBatcherDurationMillis", 10, alternativeContext...),
@@ -606,7 +616,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			TrimExternalBelowCheckpoint:             getBool("utxostore_trimExternalBelowCheckpoint", false, alternativeContext...),
 			NettedBelowWorkers:                      getInt("utxostore_nettedBelowWorkers", 16, alternativeContext...),
 			RetainWindowsIndefinitely:               getBool("utxostore_retainWindowsIndefinitely", false, alternativeContext...),
-			SpendJournalRetentionBlocks:             getUint32("utxostore_spendJournalRetentionBlocks", 288, alternativeContext...),
+			SpendJournalRetentionBlocks:             getUint32("utxostore_spendJournalRetentionBlocks", 0, alternativeContext...),
+			AllowRetentionBelowReorgDepth:           getBool("utxostore_allowRetentionBelowReorgDepth", false, alternativeContext...),
 			ReAssignedUtxoSpendableAfterBlocks:      getUint32("utxostore_reassignedUtxoSpendableAfterBlocks", 1000, alternativeContext...),
 			BatcherMaxConcurrent:                    getInt("utxostore_batcherMaxConcurrent", 64, alternativeContext...),
 			OutpointBatcherMaxConcurrent:            getInt("utxostore_outpointBatcherMaxConcurrent", 0, alternativeContext...),
@@ -620,6 +631,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SetDAHBatcherTickerIntervalMillis:       getInt("utxostore_setDAHBatcherTickerIntervalMillis", 0, alternativeContext...),
 			LockedBatcherTickerIntervalMillis:       getInt("utxostore_lockedBatcherTickerIntervalMillis", 0, alternativeContext...),
 			LaneMigration:                           LaneMigration(getString("utxostore_laneMigration", string(LaneMigrationOff), alternativeContext...)),
+			LaneReaderHoleBudget:                    getUint64("utxostore_laneReaderHoleBudget", 256<<20, alternativeContext...),
 		},
 		P2P: P2PSettings{
 			BlockTopic:          getString("p2p_block_topic", "", alternativeContext...),
@@ -781,6 +793,14 @@ func NewSettings(alternativeContext ...string) *Settings {
 			SkipProcessExpiredPreservations: getBool("pruner_skipProcessExpiredPreservations", false, alternativeContext...),      // Skip Phase 1b: expire old parent preservations
 			SkipDeletions:                   getBool("pruner_skipDeletions", false, alternativeContext...),                        // Skip deletions for performance
 			MinBlockHeight:                  getUint32("pruner_min_block_height", 0, alternativeContext...),                       // Do not prune blocks at or below this height
+			CreatingTxSweepMinAgeBlocks:     getUint32("pruner_creatingTxSweepMinAgeBlocks", 2, alternativeContext...),            // Roll forward create-first creating txs older than this many blocks (0 disables)
+			CreatingTxSweepBlockedAgeBlocks: getUint32("pruner_creatingTxSweepBlockedAgeBlocks", 0, alternativeContext...),        // Roll back creating txs once the sweep has watched a locked parent block them for this many blocks (0 turns it off)
+			CreatingTxSweepMaxPerPass:       getUint32("pruner_creatingTxSweepMaxPerPass", 1000, alternativeContext...),           // Per-pass cap on creating txs rolled forward by the sweep (0 = 1000)
+			CreatingTxSweepWindowMargin:     getUint32("pruner_creatingTxSweepWindowMargin", 3, alternativeContext...),            // At lanes: heights below the last window's top read again
+			CreatingTxSweepStartLookBack:    getUint32("pruner_creatingTxSweepStartLookBack", 36, alternativeContext...),          // At lanes: heights the first window after a start reads; 0 = default
+			CreatingTxSweepListLimit:        getUint32("pruner_creatingTxSweepListLimit", 200000, alternativeContext...),          // At lanes: records kept on the in-memory list (0 = 200000)
+			CreatingTxSweepBandCycleBlocks:  getUint32("pruner_creatingTxSweepBandCycleBlocks", 144, alternativeContext...),       // At lanes: passes the band aims to take per cycle (0 = 144)
+			CreatingTxSweepBandMaxHeights:   getUint32("pruner_creatingTxSweepBandMaxHeights", 18, alternativeContext...),         // At lanes: most heights the band reads a pass (0 = 18)
 		},
 		SubtreeValidation: SubtreeValidationSettings{
 			QuorumAbsoluteTimeout:                     getDuration("subtree_quorum_absolute_timeout", 30*time.Second, alternativeContext...),

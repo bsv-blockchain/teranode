@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+index d551f94..3e4f321 100644
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -554,13 +554,13 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared,
+ 			stp.preparedMu.Unlock()
+ 
+ 			setBytes += bound
+ 		}
+ 	}
+ 
+-	fits, live, err := stp.forkSetFits(ctx, setBytes, parent, e)
++	fits, live, err := stp.forkSetFits(ctx, setBytes, parent, nil) // mutant: the fork build reserves nothing
+ 	if err != nil {
+ 		return err
+ 	}
+ 	if !fits {
+ 		return errors.NewProcessingError("not enough memory to prepare the block")
+ 	}

@@ -187,7 +187,7 @@ func TestEarlyBodyBinding_NonPlaceholderFirstLeaf(t *testing.T) {
 		require.NoError(t, notPlaceholder.AddNode(randCorruptTestHash(t), 1, 0))
 	}
 
-	err = b.checkBodyBoundToHeader(b.Hash().String(), notPlaceholder, subtrees[1])
+	err = b.checkBodyBoundToHeader(b.Hash().String(), notPlaceholder, subtrees[1], false)
 	require.Error(t, err)
 	require.True(t, errors.IsBlockCorrupt(err), "got: %v", err)
 	require.Contains(t, err.Error(), "not a coinbase placeholder")

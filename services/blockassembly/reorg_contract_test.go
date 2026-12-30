@@ -58,7 +58,9 @@ func newReorgMockStp(t *testing.T, items *baTestItems) *subtreeprocessor.MockSub
 func runReorgDecision(t *testing.T, cachedHeight uint32, coinbaseMaturity uint16) (*subtreeprocessor.MockSubtreeProcessor, error) {
 	t.Helper()
 
-	items := setupBlockAssemblyTest(t)
+	// CoinbaseMaturity is set through the setup option, before the blockchain store starts
+	// its background repair loop, which reads it from the same params object.
+	items := setupBlockAssemblyTest(t, withCoinbaseMaturity(coinbaseMaturity))
 	genesis := genesisHeader(t, items)
 
 	a1 := buildChain(genesis, 1, 600)[0]
@@ -67,10 +69,6 @@ func runReorgDecision(t *testing.T, cachedHeight uint32, coinbaseMaturity uint16
 	require.NoError(t, items.addBlock(t.Context(), b1))
 
 	mockStp := newReorgMockStp(t, items)
-
-	// CoinbaseMaturity is a private copy of RegressionNetParams (see
-	// CreateBaseTestSettings), so tuning it here is isolated to this test.
-	items.blockAssembler.settings.ChainCfgParams.CoinbaseMaturity = coinbaseMaturity
 
 	// Park BA at a1 with a spoofed height to arm/disarm the >1000 gate.
 	items.blockAssembler.setBestBlockHeader(a1, cachedHeight)

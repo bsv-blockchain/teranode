@@ -42,19 +42,35 @@ one (pages first, the master last), or names what blocked the clear:
                       be running; try again once the lock's TTL (at most 300 s) has passed. With
                       aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
   conflict_lock_held  on SQL, conflict resolution has locked the transaction
+  create_first        on Aerospike, the record is creating with an attempt token, or rolling back.
+                      Its inputs may be unspent, and its creating flag is what keeps its outputs
+                      from being spent beside them, so this command is not the repair for it. The
+                      node ends the attempt itself, and there is no command to run. While the
+                      chain advances, the mined write's pre-flight and the pruner's creating sweep
+                      end it. A block that finds the record at one of its own transactions ends it
+                      each time the node tries that block, which needs no chain advance. That
+                      block can wait for the spend lease of a crashed attempt to go stale, which
+                      takes twice utxostore_spendRollbackTimeout. One record is not ended that
+                      way: a conflict mark that stopped at a spender with no record leaves it
+                      creating and conflicting, and such a block is refused until other blocks
+                      advance the chain or free-spent-output frees the output that spender holds
   not_found           the store has no record of the transaction
-  no_position, not_ready
+  no_position, not_ready, not_loaded
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
-                      position, or the lane index did not load
+                      position, the lane index did not load, or a lane row it needs could not be
+                      read back from the blockchain service
   changed             a record kept changing between the check and the clear
 
 "Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined
-block list at off and shadow, and from the lane rows at rows and lanes, which this build refuses
-at start, for the node and for this command alike. At rows and lanes the command's lane index
-loads the last 288 blocks and no older history, so a transaction mined before them is refused
-not_mined. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
+block list at off and shadow, and from the lane rows at lanes. The node and this command refuse
+rows at start. At lanes the command's lane index starts from the lane floors the blockchain database holds, or folds every lane row from genesis
+when it holds none, so a transaction mined long ago is judged by its lane's floor. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
 its locked read to its write. On Aerospike each flagged record's write expects the generation the
 check read; a write that finds another fails, and the clear reads and judges the transaction again.
+
+A creating record with no attempt token was not written by a create-first attempt, so no healer of
+one reaches it, and this command does clear it. The create_first refusal above is about the tokened
+record of an attempt that has not ended.
 
 It also warns, without refusing the clear, about a page record the master counts that does not exist
 and about an externally stored transaction whose raw data is missing from the blob store. It never
@@ -253,7 +269,20 @@ func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings 
 		}
 	}
 
-	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
+	return utxostore.NewStuckFlagJudge(step, chain, waitingLaneRows{ctx: ctx, reader: reader}), nil
+}
+
+// waitingLaneRows is the lane index of a one-shot run, which starts with nothing cached: a position in
+// a row spilled past the index's budget waits for that row's read rather than answering not_loaded,
+// which every run would otherwise answer again.
+type waitingLaneRows struct {
+	ctx    context.Context
+	reader *lanereader.Reader
+}
+
+// MinedOnMainChain implements utxostore.LaneRowLookup.
+func (w waitingLaneRows) MinedOnMainChain(pos uint64) (bool, string) {
+	return w.reader.MinedOnMainChainWait(w.ctx, pos)
 }
 
 // stuckFlagBatch is the most transactions --block reads from a subtree file before checking them.

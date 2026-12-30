@@ -23,6 +23,7 @@ import (
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/testutil/deletesafety"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -815,6 +816,23 @@ func (c *blobDeletionServiceClient) CompleteBlobDeletionBatch(ctx context.Contex
 func newBlobDeletionServiceHarness(t *testing.T, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *blockchainsql.SQL, *testBlobDeletionObserver) {
 	t.Helper()
 
+	sqlURL, err := url.Parse("sqlitememory:///")
+	require.NoError(t, err)
+
+	sqlStore, err := blockchainsql.New(ulogger.TestLogger{}, sqlURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlStore.Close(context.Background()) })
+
+	server, observer := newBlobDeletionServiceOn(t, sqlStore, blobStores)
+
+	return server, sqlStore, observer
+}
+
+// newBlobDeletionServiceOn builds a pruner Server whose batch calls go to a real blockchain service
+// over sqlStore.
+func newBlobDeletionServiceOn(t *testing.T, sqlStore *blockchainsql.SQL, blobStores map[storetypes.BlobStoreType]blob.Store) (*Server, *testBlobDeletionObserver) {
+	t.Helper()
+
 	initPrometheusMetrics()
 
 	ctx := context.Background()
@@ -825,13 +843,6 @@ func newBlobDeletionServiceHarness(t *testing.T, blobStores map[storetypes.BlobS
 	tSettings.Pruner.BlobDeletionSafetyWindow = 0
 	tSettings.Pruner.BlobDeletionBatchSize = 100
 	tSettings.Pruner.BlobDeletionMaxRetries = 3
-
-	sqlURL, err := url.Parse("sqlitememory:///")
-	require.NoError(t, err)
-
-	sqlStore, err := blockchainsql.New(logger, sqlURL, tSettings)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlStore.Close(context.Background()) })
 
 	bcServer, err := blockchain.New(ctx, logger, tSettings, sqlStore, nil)
 	require.NoError(t, err)
@@ -850,7 +861,7 @@ func newBlobDeletionServiceHarness(t *testing.T, blobStores map[storetypes.BlobS
 		blobDeletionObserver: observer,
 	}
 
-	return server, sqlStore, observer
+	return server, observer
 }
 
 // TestBlobDeletion_UnauthorizedHTTPStoreKeepsDeletionQueued pins what the pruner does when an
@@ -1222,6 +1233,51 @@ func TestBlobDeletion_ServiceIgnoringExclusionStillTerminates(t *testing.T) {
 					require.Zero(t, row.RetryCount, "a configuration error must not use up the retry budget")
 				}
 			}
+		})
+	}
+}
+
+// TestNoDeleteBeforeLastReader pins, with the pruner's own worker, that a file published after a
+// pass found it missing still has its deletion row, so no file is left that the pruner never removes.
+func TestNoDeleteBeforeLastReader(t *testing.T) {
+	const deleteAt = uint32(10)
+
+	for _, tt := range []struct {
+		name string
+		// passes is how many passes run while the body is being written.
+		passes int
+	}{
+		{"body written after its delete height passed", 1},
+		{"body written while passes use all but one attempt", deletesafety.DefaultMaxRetries - 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			h := deletesafety.New(t, ulogger.TestLogger{}, test.CreateBaseTestSettings(t))
+
+			server, observer := newBlobDeletionServiceOn(t, h.Deletions, map[storetypes.BlobStoreType]blob.Store{deletesafety.StoreType: h.Inner})
+			require.Equal(t, deletesafety.DefaultMaxRetries, server.settings.Pruner.BlobDeletionMaxRetries)
+
+			h.SetPass(func(height uint32) {
+				server.processBlobDeletionsAtHeight(height, chainhash.Hash{})
+
+				_, err := observer.waitFor(5 * time.Second)
+				require.NoError(t, err)
+			})
+
+			key := chainhash.HashH([]byte(tt.name))
+
+			h.PruneDuringNextWrite(fileformat.FileTypeSubtreeData, tt.passes, deleteAt)
+			require.NoError(t, h.Store.Set(ctx, key[:], fileformat.FileTypeSubtreeData, []byte("subtree data body"), bloboptions.WithDeleteAt(deleteAt)))
+
+			h.RequireSafe(t)
+
+			// The row still works: the next pass deletes the file it was kept for.
+			h.Prune(deleteAt)
+
+			exists, err := h.Inner.Exists(ctx, key[:], fileformat.FileTypeSubtreeData)
+			require.NoError(t, err)
+			require.False(t, exists, "the next pass deletes the file")
+			h.RequireSafe(t)
 		})
 	}
 }

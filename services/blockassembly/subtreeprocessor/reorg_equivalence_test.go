@@ -439,6 +439,8 @@ func TestReorg_InvalidatesCurrentSubtreeTx(t *testing.T) {
 // checks what block assembly does with it. Nothing is rolled back here; the rolled-back
 // case of BA-REORG-011 is covered in reset_conflict_wal_test.go.
 func TestMoveForwardBlock_StoredConflictingNodeEvictsLoser(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, true)
 
@@ -599,7 +601,8 @@ func runPartialFailureReorg(t *testing.T) partialFailureReorg {
 	ctx := context.Background()
 
 	settings := test.CreateBaseTestSettings(t)
-	settings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+	// the empty forward block leaves the move-back sized for it: room for the coinbase and three txs without completing
+	settings.BlockAssembly.InitialMerkleItemsPerSubtree = 8
 
 	utxoStoreURL, err := url.Parse("sqlitememory:///reorgRollback")
 	require.NoError(t, err)

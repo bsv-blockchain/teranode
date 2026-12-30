@@ -302,6 +302,32 @@ func TestFileSetWithSubdirectoryOption(t *testing.T) {
 }
 
 func TestFileWithHeader(t *testing.T) {
+	t.Run("format version 2 writes the 2.0 magic and reads back the same body", func(t *testing.T) {
+		f, err := New(ulogger.TestLogger{}, &url.URL{Scheme: "file", Path: t.TempDir()})
+		require.NoError(t, err)
+
+		ctx := context.Background()
+
+		require.NoError(t, f.SetFromReader(ctx, []byte("v2"), fileformat.FileTypeTx, io.NopCloser(strings.NewReader("body")), options.WithFormatVersion(fileformat.FormatVersion2)))
+		require.NoError(t, f.Set(ctx, []byte("v1"), fileformat.FileTypeTx, []byte("body")))
+
+		for key, magic := range map[string]string{"v2": "T-2.0   ", "v1": "T-1.0   "} {
+			name, err := f.filenameFor([]byte(key), fileformat.FileTypeTx, options.NewStoreOptions())
+			require.NoError(t, err)
+
+			raw, err := os.ReadFile(name)
+			require.NoError(t, err)
+			require.Equal(t, magic, string(raw[:8]), key)
+
+			value, err := f.Get(ctx, []byte(key), fileformat.FileTypeTx)
+			require.NoError(t, err)
+			require.Equal(t, "body", string(value), key)
+		}
+
+		err = f.SetFromReader(ctx, []byte("bad"), fileformat.FileTypeSubtree, io.NopCloser(strings.NewReader("body")), options.WithFormatVersion(fileformat.FormatVersion2))
+		require.Error(t, err, "only tx and outputs files have a 2.0 format")
+	})
+
 	t.Run("set and get with header", func(t *testing.T) {
 		// Get a temporary directory
 		tempDir, err := os.MkdirTemp("", "TestFileWithHeader")

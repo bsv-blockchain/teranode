@@ -136,7 +136,7 @@ func TestBlessMissingTransaction_UnlockFailureDoesNotRejectTx(t *testing.T) {
 
 			opts := validator.ProcessOptions(validator.WithAddTXToBlockAssembly(true))
 
-			txMeta, err := server.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx, 2, map[uint32]bool{}, opts)
+			txMeta, err := server.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx, 2, map[uint32]bool{}, nil, opts)
 			require.NoError(t, err, "an accepted tx whose unlock timed out must not fail the bless")
 			require.NotNil(t, txMeta, "bless must hand back the accepted tx's metadata")
 			require.True(t, txMeta.Locked, "the accepted tx is still locked")
@@ -157,7 +157,7 @@ func TestBlessMissingTransaction_UnlockFailureStillRejectsRealFailures(t *testin
 
 	server.validatorClient = &failingValidator{Interface: server.validatorClient, err: errors.NewTxInvalidError("bad tx")}
 
-	_, err := server.blessMissingTransaction(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 2, map[uint32]bool{}, validator.ProcessOptions())
+	_, err := server.blessMissingTransaction(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 2, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.Error(t, err)
 	require.False(t, errors.Is(err, errors.ErrTxUnlockFailed))
 }
@@ -170,7 +170,7 @@ func TestBlessMissingTransaction_NilMetaWithoutErrorRendersCleanly(t *testing.T)
 
 	server.validatorClient = &failingValidator{Interface: server.validatorClient}
 
-	_, err := server.blessMissingTransaction(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, map[uint32]bool{}, validator.ProcessOptions())
+	_, err := server.blessMissingTransaction(context.Background(), chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "tx meta is nil")
 	require.NotContains(t, err.Error(), "%!")
@@ -199,7 +199,7 @@ func TestBlessMissingTransactions_ChildOfUnlockFailedParentIsBlessed(t *testing.
 	missing := []missingTx{{tx: parent, idx: 0}, {tx: child, idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true)
 	require.NoError(t, err, "a child of an accepted parent must not fail because the parent's unlock timed out")
 
 	for i, tx := range []*bt.Tx{parent, child} {
@@ -224,7 +224,7 @@ func TestBlessMissingTransactions_LevelUnlockFailureLeavesParentLocked(t *testin
 	missing := []missingTx{{tx: parent, idx: 0}, {tx: child, idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true)
 	require.Error(t, err)
 	require.True(t, txMetaSlice[0].isSet, "the parent was accepted")
 	require.False(t, txMetaSlice[1].isSet, "the child could not spend a locked parent")
@@ -249,7 +249,7 @@ func TestBlessMissingTransactions_NilTxReturnsBeforeSpawning(t *testing.T) {
 	missing := []missingTx{{tx: valid, idx: 0}, {tx: nil, idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, false)
+	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, false)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "missing transaction is nil")
 
@@ -293,7 +293,7 @@ func TestBlessMissing_UnlockFailureSurvivesFailedMetaReadBack(t *testing.T) {
 	}
 	server.utxoStore = &unreadableStore{Store: store.Store}
 
-	txMeta, unlockFailed, err := server.blessMissing(ctx, chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, map[uint32]bool{}, validator.ProcessOptions())
+	txMeta, unlockFailed, err := server.blessMissing(ctx, chainhash.Hash{}, chainhash.Hash{}, txs[1], 2, map[uint32]bool{}, nil, validator.ProcessOptions())
 
 	require.Error(t, err, "the bless still fails: the accepted metadata could not be read")
 	require.Nil(t, txMeta, "no metadata is invented for a read that failed")
@@ -375,7 +375,7 @@ func TestProcessTransactionsInLevels_UnlockFailedParentGetsUnlocked(t *testing.T
 		err:       errors.NewTxUnlockFailedError("[Validate] error marking tx as spendable", errors.NewProcessingError("context deadline exceeded")),
 	}
 
-	require.NoError(t, server.processTransactionsInLevels(ctx, []*bt.Tx{tx}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, true))
+	require.NoError(t, server.processTransactionsInLevels(ctx, []*bt.Tx{tx}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true))
 
 	store.AssertCalled(t, "SetLocked", mock.Anything, []chainhash.Hash{*tx.TxIDChainHash()}, false)
 }
@@ -430,7 +430,7 @@ func TestProcessTransactionsInLevels_InvalidSiblingDoesNotSkipUnlock(t *testing.
 		invalidFor:      *sibling.TxIDChainHash(),
 	}
 
-	err = server.processTransactionsInLevels(ctx, []*bt.Tx{accepted, sibling}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, true)
+	err = server.processTransactionsInLevels(ctx, []*bt.Tx{accepted, sibling}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true)
 	require.Error(t, err, "the invalid sibling still fails the level")
 
 	store.AssertCalled(t, "SetLocked", mock.Anything, []chainhash.Hash{*accepted.TxIDChainHash()}, false)
@@ -464,7 +464,7 @@ func TestBlessMissingTransactions_InvalidSiblingDoesNotSkipUnlock(t *testing.T) 
 	missing := []missingTx{{tx: accepted, idx: 0}, {tx: sibling, idx: 1}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err = server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 100, map[uint32]bool{}, true)
+	err = server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 100, map[uint32]bool{}, nil, true)
 	require.Error(t, err, "the invalid sibling still fails the subtree")
 
 	store.AssertCalled(t, "SetLocked", mock.Anything, []chainhash.Hash{*accepted.TxIDChainHash()}, false)
@@ -488,7 +488,7 @@ func TestBlessMissingTransactions_QueuesAcceptedParentDespiteBlessError(t *testi
 	missing := []missingTx{{tx: parent, idx: 0}}
 	txMetaSlice := make([]metaSliceItem, 1)
 
-	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	err := server.blessMissingTransactions(ctx, chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true)
 	require.Error(t, err, "the bless still fails: the accepted metadata could not be read")
 	require.False(t, txMetaSlice[0].isSet, "no metadata is recorded for a read that failed")
 
@@ -532,7 +532,7 @@ func TestBlessMissing_BlockSpendRuleViolationIsTxInvalid(t *testing.T) {
 
 				opts := validator.ProcessOptions(validator.WithSkipPolicyChecks(blockContext))
 
-				_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 100, map[uint32]bool{}, opts)
+				_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 100, map[uint32]bool{}, nil, opts)
 				require.Error(t, err)
 				require.True(t, errors.Is(err, tc.cause), "the store's code must survive the re-code")
 				require.Equal(t, tc.txInvalid && blockContext, errors.Is(err, errors.ErrTxInvalid))
@@ -558,7 +558,7 @@ func TestProcessTransactionsInLevels_BlockSpendRuleViolationFailsTheLevel(t *tes
 				err:       errors.NewProcessingError("[Validate] error spending utxos", tc.cause),
 			}
 
-			err = server.processTransactionsInLevels(context.Background(), []*bt.Tx{tx}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, true)
+			err = server.processTransactionsInLevels(context.Background(), []*bt.Tx{tx}, chainhash.Hash{}, chainhash.Hash{}, 100, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil, true)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, tc.cause), "the store's code must survive the re-code")
 			require.Equal(t, tc.txInvalid, errors.Is(err, errors.ErrTxInvalid))
@@ -580,7 +580,7 @@ func TestBlessMissingTransactions_StrictLaneInputFailsOnAnUnreadablePosition(t *
 	missing := []missingTx{{tx: txs[1], idx: 0}}
 	txMetaSlice := make([]metaSliceItem, len(missing))
 
-	err := server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, true)
+	err := server.blessMissingTransactions(context.Background(), chainhash.Hash{}, missing, "", "", txMetaSlice, 2, map[uint32]bool{}, nil, true)
 	require.ErrorContains(t, err, "lane position")
 	require.False(t, txMetaSlice[0].isSet)
 }

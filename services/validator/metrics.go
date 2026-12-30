@@ -181,6 +181,11 @@ var (
 	// shed's store work (delete the record, then unspend the inputs).
 	prometheusValidatorShedUnwindTotal prometheus.Counter
 
+	// prometheusValidatorShedRolledForwardKept counts queue-full sheds of a record this
+	// attempt only rolled forward. The record is not this attempt's work, so it is not
+	// unwound: it stays finalized and locked for the unmined reload.
+	prometheusValidatorShedRolledForwardKept prometheus.Counter
+
 	// prometheusValidatorShedUnwindFailures counts unwinds whose delete or unspend
 	// returned an error, whatever the outcome then was. It is the "something in the
 	// unwind failed at all" signal and deliberately overlaps the two counters below:
@@ -215,8 +220,10 @@ var (
 	prometheusValidatorShedUnwindUnverified prometheus.Counter
 
 	// prometheusValidatorShedUnwindResidue counts unwinds whose complete delete
-	// failed AFTER the master record had already gone: nothing mineable survives
-	// and the inputs are safely unspent, but orphan pagination children and/or an
+	// failed AFTER the master record had already gone: the record cannot be mined
+	// unless another submission creates the transaction again, the inputs are
+	// unspent unless the read before the unspend stops it or the unspend fails, and orphan
+	// pagination children and/or an
 	// external blob may remain. Counted in addition to shed_unwind_failures_total,
 	// which is the "the delete failed at all" signal.
 	prometheusValidatorShedUnwindResidue prometheus.Counter
@@ -250,10 +257,13 @@ var (
 
 	// prometheusValidatorShedUnwindUnownedRecord counts shed unwinds aborted on the
 	// spend-only (SkipUtxoCreation) shape because a record this call did not create is
-	// present, so its inputs must not be freed. Kept apart from the reappearance
+	// present, or on utxoset the journal recorded a spend to restore at least half the
+	// retention below the store's height, so its inputs are left spent. Through the validator
+	// that happens only at off or shadow: at strict lane input it refuses the spend-only shape
+	// with block assembly before spending. Kept apart from the reappearance
 	// counter deliberately: that one means a record came back after this call deleted
-	// it, while this one means a record was there all along — a different operator
-	// problem, and folding them would destroy the reappearance counter as the signal
+	// it, while this one means a record, or on utxoset such an old spend, was there when
+	// the unwind read — a different operator problem, and folding them would destroy the reappearance counter as the signal
 	// that per-txid serialisation is needed.
 	prometheusValidatorShedUnwindUnownedRecord prometheus.Counter
 
@@ -609,6 +619,15 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusValidatorShedRolledForwardKept = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "validator",
+			Name:      "shed_rolled_forward_kept_total",
+			Help:      "Number of queue-full sheds of a record this attempt only rolled forward; the record is left finalized and locked for the unmined reload instead of being unwound",
+		},
+	)
+
 	prometheusValidatorShedUnwindFailures = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -686,7 +705,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "validator",
 			Name:      "shed_unwind_unowned_record_total",
-			Help:      "Number of shed unwinds aborted on the spend-only (SkipUtxoCreation) shape because a record this call did not create is present, so its inputs must not be freed",
+			Help:      "Number of shed unwinds aborted on the spend-only (SkipUtxoCreation) shape because a record this call did not create is present, or on utxoset the journal recorded a spend to restore at least half the retention below the store's height, so its inputs are left spent",
 		},
 	)
 

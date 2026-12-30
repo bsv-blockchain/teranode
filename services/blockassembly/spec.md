@@ -102,6 +102,8 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-SUBTREE-026.** Under prolonged low traffic, the size SHALL converge to `MinimumMerkleItemsPerSubtree`. At that floor, subtrees fire either on fill or on the periodic-announcement timer (BA-SUBTREE-008), whichever first.
 
+**BA-SUBTREE-027.** The service SHALL NOT announce a subtree (BA-SUBTREE-005, BA-SUBTREE-008) while its latest lag decision found that more than half of the connected, unbanned teranode peers in the peer registry that have reported a height report a height more than 3 blocks above its tip. A peer whose height is not yet known is left out of the count, and so is a banned peer: a node stuck behind a block its peers build on and it rejects can ban those peers, and then announces as if it had none. The count covers the node's direct peers only; subtree gossip can also reach other nodes through relays. The decision compares block assembly's tip, read just before the registry request, with the heights that request returns, and is reused for one second after the request completes, so it can be that long plus the request time out of date. The tip is the one at the time of the check, not the tip the subtree was built on. Such a subtree can hold transactions the network has already mined, and a peer that has pruned their records would take them back in as unmined. The subtree is still stored. p2p caps each peer's height, when it accepts the peer's report, at the node's own best height at that moment plus `p2p_max_unvalidated_advertised_height_lead` (default 10,000). With that setting at 3 or less, the rule can apply only while block assembly's tip is below the node's best height as of the peers' last reports, for example behind its own best block or after a reorg lowered both. With no peer registry, no block assembly tip yet, no connected peer with a known height, a registry that cannot be read, or a read that does not answer within two seconds, the service announces as before.
+
 ### Mining Candidate Contract (`BA-CANDIDATE-NNN`)
 
 **BA-CANDIDATE-001.** The service SHALL produce a mining candidate on demand via `GetMiningCandidate`. The candidate represents a complete block (minus the proof-of-work nonce) built on the local node's current best chain tip.
@@ -143,6 +145,7 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 **BA-SOLUTION-007.** When any post-validation step in BA-SOLUTION-003 fails after the block has already been submitted, the service MUST invalidate the block via the Blockchain client and continue serving new candidates.
 
 **BA-SOLUTION-008.** A solution that produces an invalid block (fails block validation) MUST be rejected, and the chain MUST NOT change as a consequence. What else happens depends on the cause:
+
 - When the block breaks a consensus rule on data the miner chose (its timestamp, block version or coinbase), local assembly state did not cause the fault and a reset would not stop it recurring. The candidate's tracking entry SHALL be kept, since every miner on that candidate was handed the same coinbase, and the assembler SHALL NOT reset. The entry goes when its TTL lapses or a block is mined, as in bitcoin-sv, where an invalid `submitminingsolution` leaves the candidate alone.
 - Any other validation failure (corrupt body, duplicate transaction, merkle mismatch, processing or storage error) points at what this node built, and MUST cause (a) the offending candidate's tracking entry to be deleted and (b) a full Reset of the assembler.
 
@@ -245,13 +248,15 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 ### Observability Contract (`BA-OBSERVABILITY-NNN`)
 
-**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning at minimum: `BlockAssemblyState` (string); `SubtreeProcessorState` (string); `CurrentHeight` (uint32); `CurrentHash` (bytes); `QueueCount` (int64); `SubtreeCount` (uint32); `SubtreeSize` (uint32); `TxCount` (uint64); `RemoveMapCount` (uint32); list of current subtree hashes.
+**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning: `BlockAssemblyState` (string); `SubtreeCount` (uint32); `TxCount` (uint64); `QueueCount` (int64); `CurrentHeight` (uint32), the height of the current block; and the processed block of BA-OBSERVABILITY-004a. Every field is an atomic read; the call MUST NOT wait on the subtree processor's main loop.
 
 **BA-OBSERVABILITY-002.** `BlockAssemblyState` SHALL take values from a fixed enumeration: `"starting"`, `"running"`, `"resetting"`, `"reorging"`, `"moving_up"`, `"blockchain_subscription"`, `"idle"`.
 
 **BA-OBSERVABILITY-003.** `BlockAssemblyState == "running"` SHALL be reported if and only if all the following hold: unmined-transaction recovery is complete; the service is not mid-reset; the service is not mid-reorg; the service is not currently processing a block notification; the Blockchain service is reachable.
 
 **BA-OBSERVABILITY-004.** `GetBlockAssemblyState` MUST be safe to call from any operational state, including `Idle`. It MUST NOT mutate state and MUST NOT block.
+
+**BA-OBSERVABILITY-004a.** `GetBlockAssemblyState` SHALL report `ProcessedBlock`: the height and hash of the block block assembly last finished moving to, or after a start the saved tip it resumed from, with a generation that changes whenever a reorg or reset takes blocks off its chain and starts at a random value each time it starts. Block, height and generation are published together as one value. The block MUST rise only when a move, catch-up, reorg or reset succeeds: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009), so `CurrentHeight` can be ahead of it. Before a reorg or reset takes blocks off the chain it MUST change the generation and, if the block is above their common ancestor, drop to that ancestor, because their coinbases are removed before the new chain's are created; a failed move leaves it there. Until `Start` has run the startup coinbase check, `ProcessedBlock` MUST be unset, never height zero, and `ReportsProcessedBlock` is set so a caller can tell this apart from a block assembly that does not report it. That check scans a bounded window below the tip and lets startup continue when it cannot repair a missing coinbase, so the published tip is no stronger than the check. A caller's earlier read is not revoked when a later reorg lowers the block; Block Validation compares the generation before and after a floater verdict (BV-BODY-014a in the Block Validation spec). Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads `ProcessedBlock`. Against a block assembly that does not report it, the client uses `CurrentHeight` and reports the generation as unknown.
 
 **BA-OBSERVABILITY-005.** `HealthGRPC` SHALL return liveness status. It MUST be safe to call from any operational state.
 
@@ -447,7 +452,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Idempotency** | Yes |
 | **Concurrency** | Safe; non-blocking (BA-OBSERVABILITY-004) |
 | **Persistence** | None |
-| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004 |
+| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004a |
 
 ### `GenerateBlocks`
 

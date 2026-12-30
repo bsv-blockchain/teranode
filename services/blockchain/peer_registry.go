@@ -1127,11 +1127,20 @@ func (r *CentralizedPeerRegistry) ReconsiderBadPeers(cooldown time.Duration) int
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	r.expireBansLocked()
+
 	peersRecovered := 0
 	now := time.Now()
 
-	for _, info := range r.peers {
+	for peerID, info := range r.peers {
 		if info.ReputationScore >= 20 {
+			continue
+		}
+
+		// A banned peer gets no automatic recovery until its ban expires, which is
+		// cleared above. Outstanding ban score does not block recovery: it carries into
+		// the peer's next strike, so repeat offenders still reach the ban threshold.
+		if entry, ok := r.banScores[peerID]; ok && entry.Banned {
 			continue
 		}
 		if info.LastInteractionFailure.IsZero() || now.Sub(info.LastInteractionFailure) < cooldown {

@@ -16,6 +16,8 @@ import (
 
 // TestTryQuickValidation tests the new tryQuickValidation method
 func TestTryQuickValidation(t *testing.T) {
+	t.Parallel()
+
 	t.Run("should use normal validation when quick validation is disabled", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()

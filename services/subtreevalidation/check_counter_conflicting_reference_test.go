@@ -91,7 +91,7 @@ func (u *Server) checkCounterConflictingOnCurrentChain(ctx context.Context, txHa
 // blessConflictCheck is the conflict check blessMissingTransaction runs on a
 // conflicting tx: the batch, asked of that one tx, failing on a missing record.
 func (u *Server) blessConflictCheck(ctx context.Context, txHash chainhash.Hash, blockIds map[uint32]bool) error {
-	_, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{txHash}, blockIds, failOnMissingRecords)
+	_, err := u.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{txHash}, blockIds, nil, failOnMissingRecords)
 
 	return err
 }

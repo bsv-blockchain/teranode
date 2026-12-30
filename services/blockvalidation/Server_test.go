@@ -18,10 +18,14 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +46,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -51,15 +56,20 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	inmemorykafka "github.com/bsv-blockchain/teranode/util/kafka/in_memory_kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/jarcoal/httpmock"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -2165,6 +2175,8 @@ func TestHealth_IncludesCatchupStatus(t *testing.T) {
 
 // TestCatchup_SuccessRateCalculation tests the success rate calculation logic
 func TestCatchup_SuccessRateCalculation(t *testing.T) {
+	t.Parallel()
+
 	testCases := []struct {
 		name         string
 		attempts     int64
@@ -2209,4 +2221,620 @@ func TestIsUnvalidatablePeerError(t *testing.T) {
 	// Unrelated errors are not peer-malicious either.
 	require.False(t, isUnvalidatablePeerError(errors.NewServiceError("service down")))
 	require.False(t, isUnvalidatablePeerError(nil))
+}
+
+// stateMatrixFixture is a Server over the T01 Stack with the blockchain service's real FSM,
+// started in one state, for the BV-STATE-001 matrix.
+type stateMatrixFixture struct {
+	stack             *testhelpers.Stack
+	server            *Server
+	subtreeValidation *subtreevalidation.MockSubtreeValidation
+}
+
+func newStateMatrixFixture(t *testing.T, state blockchain.FSMStateType, opts ...testhelpers.StackOption) *stateMatrixFixture {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	opts = append([]testhelpers.StackOption{testhelpers.WithFSM(state), testhelpers.WithSettings(func(s *settings.Settings) {
+		s.BlockValidation.OptimisticMining = false
+	})}, opts...)
+	stack := testhelpers.NewStack(t, opts...)
+
+	// The store writes genesis unmined, and validation waits for the parent to be mined.
+	require.NoError(t, stack.InnerBlockchain.SetBlockMinedSet(stack.Ctx, stack.Settings.ChainCfgParams.GenesisHash, 0))
+
+	// No expectations: a coinbase-only block never reaches subtree validation, so a call panics.
+	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+	t.Cleanup(func() { subtreeValidation.AssertExpectations(t) })
+
+	server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, nil, nil, nil)
+	server.blockValidation = NewBlockValidation(stack.Ctx, stack.Logger, stack.Settings, stack.Blockchain,
+		stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, subtreeValidation)
+
+	return &stateMatrixFixture{stack: stack, server: server, subtreeValidation: subtreeValidation}
+}
+
+func (fx *stateMatrixFixture) state(t *testing.T) blockchain.FSMStateType {
+	t.Helper()
+
+	state, err := fx.stack.Blockchain.GetFSMCurrentState(fx.stack.Ctx)
+	require.NoError(t, err)
+
+	return *state
+}
+
+func (fx *stateMatrixFixture) blockExists(t *testing.T, hash *chainhash.Hash) bool {
+	t.Helper()
+
+	exists, err := fx.stack.InnerBlockchain.GetBlockExists(fx.stack.Ctx, hash)
+	require.NoError(t, err)
+
+	return exists
+}
+
+// BV-STATE-001: each operation of the spec's state matrix against the real FSM in IDLE, RUNNING
+// and CATCHINGBLOCKS. Only automatic catchup entry may move the FSM; Kafka consumption and the
+// adaptive-fetch latch need Start and are covered with the lifecycle tests.
+func TestStateMatrix(t *testing.T) {
+	genesis := func(fx *stateMatrixFixture) *chainhash.Hash { return fx.stack.Settings.ChainCfgParams.GenesisHash }
+
+	rows := []struct {
+		name string
+		run  func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType)
+		// moves reports whether the row may change the FSM state, and to what.
+		moves func(state blockchain.FSMStateType) blockchain.FSMStateType
+	}{
+		{
+			name: "readiness passes",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				resp, err := fx.server.HealthGRPC(fx.stack.Ctx, &blockvalidation_api.EmptyMessage{})
+				require.NoError(t, err)
+				require.True(t, resp.Ok, resp.Details)
+			},
+		},
+		{
+			// BV-STATE-002: the FSM state does not make this service a catchup slot holder.
+			name: "GetCatchupStatus answers without a catchup",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				resp, err := fx.server.GetCatchupStatus(fx.stack.Ctx, &blockvalidation_api.EmptyMessage{})
+				require.NoError(t, err)
+				require.False(t, resp.IsCatchingUp)
+			},
+		},
+		{
+			name: "BlockFound queues the announcement",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+
+				_, err := fx.server.BlockFound(fx.stack.Ctx, &blockvalidation_api.BlockFoundRequest{Hash: block.Hash()[:], BaseUrl: "http://peer"})
+				require.NoError(t, err)
+
+				select {
+				case found := <-fx.server.blockFoundCh:
+					require.Equal(t, *block.Hash(), *found.hash)
+				case <-time.After(5 * time.Second):
+					t.Fatal("BlockFound did not queue the announcement")
+				}
+			},
+		},
+		{
+			name: "ProcessBlock stores a valid block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				_, err = fx.server.ProcessBlock(fx.stack.Ctx, &blockvalidation_api.ProcessBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+				require.True(t, fx.blockExists(t, block.Hash()))
+			},
+		},
+		{
+			name: "ValidateBlock accepts a valid block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				resp, err := fx.server.ValidateBlock(fx.stack.Ctx, &blockvalidation_api.ValidateBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+				require.True(t, resp.Ok)
+			},
+		},
+		{
+			name: "RevalidateBlock reconsiders an invalidated block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				_, err = fx.server.ProcessBlock(fx.stack.Ctx, &blockvalidation_api.ProcessBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+
+				_, err = fx.stack.InnerBlockchain.InvalidateBlock(fx.stack.Ctx, block.Hash())
+				require.NoError(t, err)
+				// Until the grace window drops the entry, the earlier verdict is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !fx.server.blockValidation.blocksCurrentlyValidating.Exists(*block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the finished validation was never dropped")
+
+				_, err = fx.server.RevalidateBlock(fx.stack.Ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: block.Hash()[:]})
+				require.NoError(t, err)
+
+				_, meta, err := fx.stack.InnerBlockchain.GetBlockHeader(fx.stack.Ctx, block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "valid again")
+			},
+		},
+		{
+			// BV-BODY-014: only a node known to be caught up may persist a floater as invalid.
+			name: "floater verdict follows the state",
+			run: func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType) {
+				fx.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+				block, _ := buildFloaterBlock(t, fx.stack.UTXOStore, fx.stack.SubtreeStore)
+
+				err := fx.server.blockValidation.ValidateBlock(fx.stack.Ctx, block, "http://peer")
+				if state == blockchain.FSMStateRUNNING {
+					require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+					require.True(t, fx.blockExists(t, block.Hash()), "persisted invalid")
+					_, meta, err := fx.stack.InnerBlockchain.GetBlockHeader(fx.stack.Ctx, block.Hash())
+					require.NoError(t, err)
+					require.True(t, meta.Invalid, "persisted invalid")
+
+					return
+				}
+
+				require.True(t, errors.Is(err, errors.ErrBlockIncomplete), "got %v", err)
+				require.False(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+				require.False(t, fx.blockExists(t, block.Hash()), "not persisted")
+			},
+		},
+		{
+			// The refusal from IDLE is not a peer fault: TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure.
+			name: "automatic catchup entry",
+			run: func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType) {
+				catchupCtx := &CatchupContext{blockUpTo: ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)}
+
+				var size atomic.Int64
+				err := fx.server.setFSMCatchingBlocks(fx.stack.Ctx, catchupCtx, &size)
+				if state == blockchain.FSMStateIDLE {
+					require.True(t, errors.Is(err, errors.ErrStateError), "got %v", err)
+					return
+				}
+
+				require.NoError(t, err)
+			},
+			moves: func(state blockchain.FSMStateType) blockchain.FSMStateType {
+				if state == blockchain.FSMStateIDLE {
+					return state
+				}
+
+				return blockchain.FSMStateCATCHINGBLOCKS
+			},
+		},
+	}
+
+	for _, state := range []blockchain.FSMStateType{blockchain.FSMStateIDLE, blockchain.FSMStateRUNNING, blockchain.FSMStateCATCHINGBLOCKS} {
+		for _, row := range rows {
+			t.Run(state.String()+"/"+row.name, func(t *testing.T) {
+				fx := newStateMatrixFixture(t, state)
+				require.Equal(t, state, fx.state(t))
+
+				row.run(t, fx, state)
+
+				want := state
+				if row.moves != nil {
+					want = row.moves(state)
+				}
+
+				require.Equal(t, want, fx.state(t), "FSM state after the operation")
+			})
+		}
+	}
+}
+
+// readinessReport is a readiness check's overall status and each dependency's status, by name.
+type readinessReport struct {
+	status int
+	deps   map[string]string
+}
+
+// readinessDependency matches one dependency in CheckAll's report. Its error text is not
+// escaped, so the report is not always valid JSON.
+var readinessDependency = regexp.MustCompile(`\{"resource": "([^"]+)", "status": "(\d+)"`)
+
+func readiness(t *testing.T, server *Server) readinessReport {
+	t.Helper()
+
+	status, details, err := server.Health(context.Background(), false)
+	require.NoError(t, err)
+
+	report := readinessReport{status: status, deps: map[string]string{}}
+	for _, m := range readinessDependency.FindAllStringSubmatch(details, -1) {
+		report.deps[m[1]] = m[2]
+	}
+
+	return report
+}
+
+// unusedAddress returns a local address that nothing listens on.
+func unusedAddress(t *testing.T) string {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+
+	return addr
+}
+
+// deadBrokerConsumer is an in-memory consumer that reports a broker nothing listens on, so
+// the readiness Kafka check has a broker to ping. In-memory consumers report none.
+type deadBrokerConsumer struct {
+	kafka.KafkaConsumerGroupI
+	broker string
+}
+
+func (c deadBrokerConsumer) BrokersURL() []string { return []string{c.broker} }
+
+// BV-OBSERVABILITY-001/002: readiness reports each wired dependency, and fails when any one of
+// them fails. Liveness checks none of them. Each row breaks one dependency of a healthy server.
+func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
+	t.Parallel()
+
+	healthDown := errors.NewServiceError("health down")
+
+	rows := []struct {
+		dependency string
+		wantStatus string
+		breakIt    func(t *testing.T, fx *stateMatrixFixture, plan *fault.Plan)
+	}{
+		{"gRPC Server", "503", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
+			fx.server.settings.BlockValidation.GRPCListenAddress = unusedAddress(t)
+		}},
+		{"Kafka", "503", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
+			consumer, err := kafka.NewKafkaConsumerGroup(kafka.KafkaConsumerConfig{
+				Logger:          fx.stack.Logger,
+				URL:             &url.URL{Scheme: "memory", Host: "localhost", Path: "/readiness_" + strconv.FormatInt(time.Now().UnixNano(), 10)},
+				Topic:           "readiness",
+				ConsumerGroupID: "readiness",
+			})
+			require.NoError(t, err)
+
+			fx.server.kafkaConsumerClient = deadBrokerConsumer{KafkaConsumerGroupI: consumer, broker: unusedAddress(t)}
+		}},
+		{"BlockchainClient", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+			plan.On("Health").In(fault.StoreBlockchain).Always().Fail(healthDown)
+			fx.server.blockchainClient = fault.NewBlockchainClient(fx.server.blockchainClient, plan)
+		}},
+		{"FSM", "503", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+			plan.On("GetFSMCurrentState").In(fault.StoreBlockchain).Always().Fail(healthDown)
+			fx.server.blockchainClient = fault.NewBlockchainClient(fx.server.blockchainClient, plan)
+		}},
+		{"SubtreeStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+			plan.On("Health").In(fault.StoreBlob).Always().Fail(healthDown)
+			fx.server.subtreeStore = fault.NewBlobStore(fx.server.subtreeStore, plan)
+		}},
+		{"TxStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+			plan.On("Health").In(fault.StoreBlob).Always().Fail(healthDown)
+			fx.server.txStore = fault.NewBlobStore(fx.server.txStore, plan)
+		}},
+		{"UTXOStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+			plan.On("Health").In(fault.StoreUTXO).Always().Fail(healthDown)
+			fx.server.utxoStore = fault.NewUTXOStore(fx.server.utxoStore, plan)
+		}},
+	}
+
+	// BlockchainStore is nested inside the BlockchainClient entry: the client's own report.
+	healthy := map[string]string{"BlockchainClient": "200", "BlockchainStore": "200", "FSM": "200", "SubtreeStore": "200", "TxStore": "200", "UTXOStore": "200", "CatchupStatus": "200"}
+
+	t.Run("healthy", func(t *testing.T) {
+		fx := newStateMatrixFixture(t, blockchain.FSMStateRUNNING)
+		fx.server.settings.BlockValidation.GRPCListenAddress = ""
+
+		report := readiness(t, fx.server)
+		require.Equal(t, http.StatusOK, report.status)
+		require.Equal(t, healthy, report.deps)
+	})
+
+	t.Run("nothing wired", func(t *testing.T) {
+		fx := newStateMatrixFixture(t, blockchain.FSMStateRUNNING)
+		fx.server.settings.BlockValidation.GRPCListenAddress = ""
+		fx.server.blockchainClient, fx.server.subtreeStore, fx.server.txStore, fx.server.utxoStore = nil, nil, nil, nil
+
+		report := readiness(t, fx.server)
+		require.Equal(t, http.StatusOK, report.status)
+		require.Equal(t, map[string]string{"CatchupStatus": "200"}, report.deps, "an unwired dependency is not checked")
+	})
+
+	for _, row := range rows {
+		t.Run(row.dependency, func(t *testing.T) {
+			fx := newStateMatrixFixture(t, blockchain.FSMStateRUNNING)
+			fx.server.settings.BlockValidation.GRPCListenAddress = ""
+
+			plan := fault.NewPlan()
+			row.breakIt(t, fx, plan)
+
+			report := readiness(t, fx.server)
+			require.Equal(t, http.StatusServiceUnavailable, report.status)
+
+			want := make(map[string]string, len(healthy)+1)
+			for name, status := range healthy {
+				want[name] = status
+			}
+			want[row.dependency] = row.wantStatus
+			if row.dependency == "BlockchainClient" {
+				delete(want, "BlockchainStore") // The failed client has no nested store report.
+			}
+			require.Equal(t, want, report.deps)
+
+			plan.Reset()
+
+			status, msg, err := fx.server.Health(context.Background(), true)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, "OK", msg)
+			require.Empty(t, plan.Calls(), "liveness checked a dependency")
+		})
+	}
+}
+
+// BV-OBSERVABILITY-004: on a server listening for gRPC, readiness checks the server once
+// through HealthGRPC, and HealthGRPC skips that check instead of calling itself again.
+func TestHealthGRPCDoesNotCallItself(t *testing.T) {
+	fx := newStateMatrixFixture(t, blockchain.FSMStateRUNNING)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	grpcServer := grpc.NewServer()
+	blockvalidation_api.RegisterBlockValidationAPIServer(grpcServer, fx.server)
+
+	go func() { _ = grpcServer.Serve(lis) }()
+
+	t.Cleanup(grpcServer.Stop)
+
+	fx.server.settings.BlockValidation.GRPCListenAddress = lis.Addr().String()
+
+	calls := func() float64 { return testutil.ToFloat64(prometheusBlockValidationHealth) }
+
+	before := calls()
+	report := readiness(t, fx.server)
+	require.Equal(t, http.StatusOK, report.status)
+	require.Equal(t, "200", report.deps["gRPC Server"])
+	require.InDelta(t, 1, calls()-before, 0, "readiness should reach HealthGRPC exactly once")
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	before = calls()
+	resp, err := blockvalidation_api.NewBlockValidationAPIClient(conn).HealthGRPC(context.Background(), &blockvalidation_api.EmptyMessage{})
+	require.NoError(t, err)
+	require.True(t, resp.Ok, resp.Details)
+	require.NotNil(t, resp.Timestamp)
+	require.Contains(t, resp.Details, "skipped self-check")
+	require.InDelta(t, 1, calls()-before, 0, "HealthGRPC called itself")
+}
+
+// lifecycleServer is a Server started on the T01 Stack with the blockchain service's real FSM, a
+// free gRPC port and, unless withoutConsumer, a real in-memory Kafka block consumer.
+type lifecycleServer struct {
+	stack  *testhelpers.Stack
+	server *Server
+	topic  string
+	conn   blockvalidation_api.BlockValidationAPIClient
+	done   chan error
+
+	// consumer records whether the server closed the Kafka consumer, or is nil with no consumer.
+	consumer *closeRecordingConsumer
+}
+
+// closeRecordingConsumer records a Close. The in-memory broker keeps a closed consumer listed
+// and still delivers to it, so the topic alone cannot show the server stopped consuming.
+type closeRecordingConsumer struct {
+	kafka.KafkaConsumerGroupI
+	closed atomic.Bool
+}
+
+func (c *closeRecordingConsumer) Close() error {
+	c.closed.Store(true)
+	return c.KafkaConsumerGroupI.Close()
+}
+
+func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutConsumer bool) *lifecycleServer {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	stack := testhelpers.NewStack(t, testhelpers.WithFSM(state))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	stack.Settings.BlockValidation.GRPCListenAddress = addr
+
+	// The in-memory broker is shared by the process and keeps a closed consumer listed, so each
+	// run needs a topic of its own.
+	topic := fmt.Sprintf("lifecycle_blocks_%s_%d", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()), lifecycleTopicSeq.Add(1))
+
+	var (
+		consumer  kafka.KafkaConsumerGroupI
+		recording *closeRecordingConsumer
+	)
+
+	if !withoutConsumer {
+		topicURL, err := url.Parse("memory://localhost/" + topic)
+		require.NoError(t, err)
+
+		group, err := kafka.NewKafkaConsumerGroup(kafka.KafkaConsumerConfig{
+			Logger:          stack.Logger,
+			URL:             topicURL,
+			Topic:           topic,
+			ConsumerGroupID: topic,
+		})
+		require.NoError(t, err)
+
+		recording = &closeRecordingConsumer{KafkaConsumerGroupI: group}
+		consumer = recording
+	}
+
+	server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, consumer, nil, nil)
+	server.blockValidation = NewBlockValidation(stack.Ctx, stack.Logger, stack.Settings, stack.Blockchain,
+		stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, &subtreevalidation.MockSubtreeValidation{})
+
+	ctx, cancel := context.WithCancel(stack.Ctx)
+	readyCh := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() { done <- server.Start(ctx, readyCh) }()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("Start did not return after its context was cancelled")
+		}
+	})
+
+	select {
+	case <-readyCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start never served gRPC")
+	}
+
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return &lifecycleServer{stack: stack, server: server, topic: topic, conn: blockvalidation_api.NewBlockValidationAPIClient(conn), done: done, consumer: recording}
+}
+
+var lifecycleTopicSeq atomic.Int64
+
+// requireServed checks that the gRPC API answers: a catch-up status, and a RevalidateBlock that
+// the service itself refuses because the block is not stored (AC-BV-STARTUP-002.1).
+func (ls *lifecycleServer) requireServed(t *testing.T) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ls.stack.Ctx, 5*time.Second)
+	defer cancel()
+
+	_, err := ls.conn.GetCatchupStatus(ctx, &blockvalidation_api.EmptyMessage{})
+	require.NoError(t, err)
+
+	unknown := chainhash.HashH([]byte("not stored"))
+	_, err = ls.conn.RevalidateBlock(ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: unknown[:]})
+	require.ErrorContains(t, err, "failed to get block")
+}
+
+// consuming reports whether the consumer has joined the topic and the server has not closed it.
+func (ls *lifecycleServer) consuming() bool {
+	return inmemorykafka.GetSharedBroker().HasConsumer(ls.topic) && !ls.consumer.closed.Load()
+}
+
+// The FSM's own wait polls once a second, so a gate that let the consumer through would show
+// within this window.
+const lifecycleHold = 1500 * time.Millisecond
+
+// BV-STARTUP-002 and BV-STARTUP-004, and the state matrix's Kafka and adaptive-fetch rows: in IDLE
+// the gRPC API is served while the block consumer waits; leaving IDLE starts the consumer, the
+// first RUNNING arms adaptive fetch, and a later return to IDLE stops neither.
+func TestStart_HoldsKafkaAndAdaptiveFetchUntilTheFSMLeavesIdle(t *testing.T) {
+	ls := startLifecycleServer(t, blockchain.FSMStateIDLE, false)
+	ctx := ls.stack.Ctx
+
+	ls.requireServed(t)
+	require.Never(t, ls.consuming, lifecycleHold, 50*time.Millisecond, "consuming in IDLE")
+	require.False(t, ls.server.adaptiveFetch.Armed(), "adaptive fetch armed in IDLE")
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ctx, blockchain.FSMEventCATCHUPBLOCKS))
+	require.Eventually(t, ls.consuming, 5*time.Second, 50*time.Millisecond, "not consuming after leaving IDLE")
+	require.Never(t, ls.server.adaptiveFetch.Armed, 300*time.Millisecond, 50*time.Millisecond, "adaptive fetch armed before RUNNING")
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ctx, blockchain.FSMEventRUN))
+	require.Eventually(t, ls.server.adaptiveFetch.Armed, 5*time.Second, 50*time.Millisecond, "adaptive fetch not armed in RUNNING")
+
+	require.NoError(t, ls.stack.Blockchain.Idle(ctx))
+	require.Never(t, func() bool { return !ls.consuming() }, lifecycleHold, 50*time.Millisecond, "the consumer stopped when the FSM returned to IDLE")
+	require.True(t, ls.server.adaptiveFetch.Armed(), "adaptive fetch disarmed when the FSM returned to IDLE")
+	ls.requireServed(t)
+
+	select {
+	case err := <-ls.done:
+		t.Fatalf("Start returned while its context was live: %v", err)
+	default:
+	}
+}
+
+// BV-STARTUP-003: with no Kafka block consumer, Start serves gRPC in IDLE and fails with
+// ERR_SERVICE_ERROR once the FSM leaves IDLE.
+func TestStart_WithoutAKafkaConsumerFailsOnceTheFSMLeavesIdle(t *testing.T) {
+	ls := startLifecycleServer(t, blockchain.FSMStateIDLE, true)
+
+	ls.requireServed(t)
+
+	select {
+	case err := <-ls.done:
+		t.Fatalf("Start returned in IDLE: %v", err)
+	case <-time.After(lifecycleHold):
+	}
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ls.stack.Ctx, blockchain.FSMEventRUN))
+
+	select {
+	case err := <-ls.done:
+		require.True(t, errors.Is(err, errors.ErrServiceError), "got %v", err)
+		require.ErrorContains(t, err, "kafkaConsumerClient is nil")
+
+		ls.done <- err // for the cleanup
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not fail after the FSM left IDLE")
+	}
+}
+
+// BV-STARTUP-001: Init fails on a Subtree Validation client it cannot create, and on a missing
+// UTXO store URL.
+func TestInit_FailsOnAMissingDependency(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings func(*settings.Settings)
+		want     error
+		message  string
+	}{
+		{
+			name:     "no subtree validation address",
+			settings: func(s *settings.Settings) { s.SubtreeValidation.GRPCAddress = "" },
+			want:     errors.ErrServiceError,
+			message:  "failed to create subtree validation client",
+		},
+		{
+			name: "no UTXO store URL",
+			settings: func(s *settings.Settings) {
+				s.SubtreeValidation.GRPCAddress = "localhost:1"
+				s.UtxoStore.UtxoStore = nil
+			},
+			want:    errors.ErrConfiguration,
+			message: "could not get utxostore URL",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stack := testhelpers.NewStack(t, testhelpers.WithSettings(tt.settings))
+			server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, nil, nil, nil)
+
+			err := server.Init(stack.Ctx)
+			require.True(t, errors.Is(err, tt.want), "got %v", err)
+			require.ErrorContains(t, err, tt.message)
+		})
+	}
 }

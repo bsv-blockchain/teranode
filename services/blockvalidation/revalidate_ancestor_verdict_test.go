@@ -151,6 +151,8 @@ func TestReValidateBlock_InvalidAncestorVerdictNeverStoredBlockStillPublishes(t 
 // below C, past the 11-header window, so the ancestor check resolves it with the store's ancestor
 // walk from C's parent F12.
 func TestReValidateBlock_HonestBlockOnForkChainRevalidatesClean(t *testing.T) {
+	t.Parallel()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

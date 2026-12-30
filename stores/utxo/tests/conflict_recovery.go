@@ -447,7 +447,7 @@ func currentChainGuardFor(onChain ...uint32) utxo.CurrentChainGuard {
 // Conflicting but already owns its input, so the counter-conflicting walk returns the winner's own
 // descendants. Those descendants are mined later on the current chain. The forward operation must
 // leave them out, and still resolve the rest: the second winner takes its input from a mempool loser.
-func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store) {
+func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store, noParents bool) {
 	ctx := t.Context()
 	const winnerBlockID, descendantBlockID = uint32(601), uint32(602)
 
@@ -462,7 +462,11 @@ func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store) {
 	d := crashSpendTx(t, w1, 80000)
 	e := crashSpendTx(t, d, 70000)
 	for _, tx := range []*bt.Tx{w1, d, e} {
-		_, _, err := db.SpendAndCreate(ctx, tx, 2)
+		var options []utxo.CreateOption
+		if noParents && tx == w1 {
+			options = append(options, utxo.WithSkipExtendedInputs(true))
+		}
+		_, _, err := db.SpendAndCreate(ctx, tx, 2, options...)
 		require.NoError(t, err)
 	}
 	_, _, err := db.SetConflicting(ctx, []chainhash.Hash{*w1.TxIDChainHash()}, true)

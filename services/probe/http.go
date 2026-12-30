@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/probe/ui"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 )
@@ -23,10 +25,14 @@ var uiContentTypes = map[string]string{
 	"app.js":    "text/javascript; charset=utf-8",
 }
 
-func (s *Server) newRouter() *echo.Echo {
+func (s *Server) newRouter() (*echo.Echo, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
+
+	if err := clientip.Configure(e, s.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+		return nil, errors.NewConfigurationError("[Probe] invalid trusted proxy configuration", err)
+	}
 
 	e.Use(middleware.Recover())
 
@@ -40,7 +46,7 @@ func (s *Server) newRouter() *echo.Echo {
 	e.GET("/", handleUI)
 	e.GET("/:file", handleUI)
 
-	return e
+	return e, nil
 }
 
 func (s *Server) requireToken(next echo.HandlerFunc) echo.HandlerFunc {

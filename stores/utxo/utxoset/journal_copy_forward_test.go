@@ -69,6 +69,47 @@ func TestJournalDropCarriesForwardSpendsOfUnminedTransactions(t *testing.T) {
 	require.Equal(t, 1, utxoCount(t, s, ctx, parent), "the carried row rebuilds the coin")
 }
 
+// A spend-only call journals a spend at 1151 and a create of the same transaction at 1152 writes its
+// identity row there, so a copy-forward that skipped waiting rows written at or above the keep height
+// would drop the only undo copy of that spend.
+func TestJournalDropCarriesTheSpendOfATransactionCreatedAfterIt(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	parent := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, parent, 1_000, utxo.WithMinedBlockInfo(
+		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1_000, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.FromUTXOs(&bt.UTXO{
+		TxIDHash:      parent.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: parent.Outputs[0].LockingScript,
+		Satoshis:      parent.Outputs[0].Satoshis,
+	}))
+	child.AddOutput(&bt.Output{Satoshis: parent.Outputs[0].Satoshis - 1_000, LockingScript: parent.Outputs[0].LockingScript})
+
+	_, err = spendOnly(ctx, s, child, 1_151)
+	require.NoError(t, err)
+
+	_, _, err = s.SpendAndCreate(ctx, child, 1_152)
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetBlockHeight(1_440))
+
+	_, err = s.dropSpendJournalPartitionsBelow(ctx, 1_152)
+	require.NoError(t, err)
+
+	require.Equal(t, 1, journalRowsFor(t, s, ctx, parent, 0), "the waiting transaction's spend at 1151 is carried forward")
+
+	spends, err := utxo.GetSpends(child)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+	require.Equal(t, 1, utxoCount(t, s, ctx, parent), "the carried row rebuilds the coin")
+}
+
 // TestJournalKeepsTheSpendsOfARecentlyMinedTransaction is the review's reproduction: spend at
 // 1151, mine at 1439, prune at 1440. The spend sits in the partition covering 864-1151, which a
 // pruner session at 1440 drops (1440 less 288 retention is 1152). The spender is no longer

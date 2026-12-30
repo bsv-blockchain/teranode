@@ -100,6 +100,23 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 		require.InDelta(t, 0, laneParentReasonCount(t, utxo.LaneParentPositionServer)-before, 0)
 	})
 
+	t.Run("a server that does not report a repeat's slot position", func(t *testing.T) {
+		const reply = "            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes\n"
+
+		require.Contains(t, string(teranodeLUA), reply)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), reply, "", 1)))
+		t.Cleanup(func() { registerLua(t, teranodeLUA) })
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.LaneSlotPositionsRecorded(), "the slot write still passes")
+		require.False(t, s.LaneSlotPositionsReported(), "the repeat's reply carried no slot position")
+
+		registerLua(t, teranodeLUA)
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.LaneSlotPositionsReported(), "the real script reports it")
+	})
+
 	t.Run("a probe spend that reports an error", func(t *testing.T) {
 		// The spend reaches the server and records the position, but the call reports an error,
 		// so the probe must not trust what it would read back.
@@ -127,6 +144,56 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 		t.Cleanup(func() { s.batchOperateFn = nil })
 
 		require.False(t, s.probeLaneSlotWrites(ctx), "a refused probe spend proves nothing")
+	})
+
+	t.Run("at lanes, a server that keeps the mined test", func(t *testing.T) {
+		const minedTest = "local mined = lanesDAH == true or (hasBlockIDs and isOnLongestChain)"
+
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		t.Cleanup(func() { s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+
+		require.Contains(t, string(teranodeLUA), minedTest)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), minedTest, "local mined = (hasBlockIDs and isOnLongestChain)", 1)))
+		t.Cleanup(func() { registerLua(t, teranodeLUA) })
+
+		logger := &levelLogger{}
+		storeLogger := s.logger
+		s.logger = logger
+		t.Cleanup(func() { s.logger = storeLogger })
+
+		lanesDAHLines := func(lines []string) int {
+			n := 0
+
+			for _, line := range lines {
+				if strings.Contains(line, "lanesDAH probe") {
+					n++
+				}
+			}
+
+			return n
+		}
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.False(t, s.lanesDAHProven.Load(), "the unmined probe record got no delete height")
+		require.Equal(t, 1, lanesDAHLines(logger.errs), "a server that keeps the mined test is logged as an error")
+		require.True(t, s.LaneSlotPositionsRecorded(), "the slot verdict does not depend on it")
+
+		registerLua(t, teranodeLUA)
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.lanesDAHProven.Load(), "the real script sets the delete height")
+		require.Equal(t, 1, lanesDAHLines(logger.errs), "a proven server logs no further error")
+
+		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			_ = s.client.BatchOperate(policy, records)
+			return aerospike.ErrNetwork
+		}
+		t.Cleanup(func() { s.batchOperateFn = nil })
+
+		s.probeLaneSlotWrites(ctx)
+		require.False(t, s.lanesDAHProven.Load(), "a failed probe spend proves nothing")
+		require.Equal(t, 1, lanesDAHLines(logger.warns), "a probe that could not finish is a warning")
+		require.Equal(t, 1, lanesDAHLines(logger.errs), "and not an error")
 	})
 }
 

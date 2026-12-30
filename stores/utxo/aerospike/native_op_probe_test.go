@@ -99,6 +99,104 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 		require.Equal(t, replayProbeUnavailable, store.probeNativeReplayProtectionVerdict(ctx, probePolicy()))
 	})
 
+	// The outpoint-only mode is on only where the UDF route skips the hash for the spend and its
+	// undo: stock Aerospike runs teranode.lua, the fork runs mod-teranode, which must read the skip
+	// (AEROSPIKE_EXPECT_OUTPOINT_ONLY=true). Such spends go native only where the dispatcher does too.
+	t.Run("outpoint_only_probe_matches_server", func(t *testing.T) {
+		expectMode := aerospikeServerSkipsUtxoHash()
+		expectNativeOutpointOnly := expectNative && os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
+
+		require.Equal(t, expectMode, store.OutpointOnlySpendReady())
+		require.Equal(t, expectMode, store.probeOutpointOnly(ctx))
+		require.True(t, store.SupportsOutpointOnlySpend(), "the fee skip reads a capability that does not change with the server")
+		require.Equal(t, expectNativeOutpointOnly, store.nativeOutpointOnly.Load())
+		require.Equal(t, expectNativeOutpointOnly, store.probeNativeOutpointOnly(ctx, probePolicy()))
+	})
+
+	// Each check of the outpoint-only probe refuses a server that answers it wrongly, and a server
+	// that does not answer leaves the verdict unavailable rather than mismatched.
+	t.Run("outpoint_only_probe_checks_each_answer", func(t *testing.T) {
+		udfSpend := func(key *aerospike.Key, items []aerospike.MapValue, height uint32) (*LuaMapResponse, bool) {
+			raw, aerr := store.executeTeranodeUDF(probePolicy(), key, "spendMulti", []any{items, false, false, height, store.settings.GetUtxoStoreSpentDeleteRetention()})
+			require.Nil(t, aerr)
+
+			res, err := store.ParseLuaMapResponse(raw)
+			require.NoError(t, err)
+
+			return res, true
+		}
+
+		udfUndo := func(key *aerospike.Key, offset uint32, data *spendpkg.SpendingData, height uint32) (*LuaMapResponse, bool) {
+			raw, aerr := store.executeTeranodeUDF(probePolicy(), key, "unspend", []any{int(offset), make([]byte, 32), data.Bytes(), int(height), store.settings.GetUtxoStoreSpentDeleteRetention(), true})
+			require.Nil(t, aerr)
+
+			res, err := store.ParseLuaMapResponse(raw)
+			require.NoError(t, err)
+
+			return res, true
+		}
+
+		ok := &LuaMapResponse{Status: LuaStatusOK}
+		calls := 0
+		nth := func(n int, answer *LuaMapResponse) func(*aerospike.Key, []aerospike.MapValue, uint32) (*LuaMapResponse, bool) {
+			return func(key *aerospike.Key, items []aerospike.MapValue, height uint32) (*LuaMapResponse, bool) {
+				calls++
+				if calls == n {
+					return answer, answer != nil
+				}
+
+				return udfSpend(key, items, height)
+			}
+		}
+
+		// realFirst rows let the server under test answer the first spend; one without the skip
+		// refuses it, so those rows end there as a mismatch.
+		for _, tc := range []struct {
+			name      string
+			spend     func(*aerospike.Key, []aerospike.MapValue, uint32) (*LuaMapResponse, bool)
+			undo      func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool)
+			want      replayProbeVerdict
+			realFirst bool
+		}{
+			{name: "the server under test", spend: udfSpend, undo: udfUndo, want: replayProbeProven, realFirst: true},
+			{name: "a spend refused for its hash", spend: nth(1, &LuaMapResponse{Status: LuaStatusError, ErrorCode: LuaErrorCodeUtxoHashMismatch}), undo: udfUndo, want: replayProbeMismatch},
+			{name: "a spend reported but not written", spend: nth(1, ok), undo: udfUndo, want: replayProbeMismatch},
+			{name: "a second spender accepted", spend: nth(2, ok), undo: udfUndo, want: replayProbeMismatch, realFirst: true},
+			{name: "a second spender refused under another item", spend: nth(2, &LuaMapResponse{Status: LuaStatusError, Errors: map[int]LuaErrorInfo{probeSpendIdx + 1: {ErrorCode: LuaErrorCodeSpent}}}), undo: udfUndo, want: replayProbeMismatch, realFirst: true},
+			{name: "an undo refused", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
+				return &LuaMapResponse{Status: LuaStatusError}, true
+			}, want: replayProbeMismatch, realFirst: true},
+			{name: "an undo reported but not written", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
+				return ok, true
+			}, want: replayProbeMismatch, realFirst: true},
+			{name: "a spend that never came back", spend: nth(1, nil), undo: udfUndo, want: replayProbeUnavailable},
+			{name: "an undo that never came back", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
+				return nil, false
+			}, want: replayProbeUnavailable, realFirst: true},
+			// The native probe runs no undo, so only the spent-entry check sees a lost hash.
+			{name: "a native spend that kept the caller's zero hash", spend: func(key *aerospike.Key, items []aerospike.MapValue, height uint32) (*LuaMapResponse, bool) {
+				calls++
+				if calls > 1 {
+					return udfSpend(key, items, height)
+				}
+
+				spendingData, _ := items[0]["spendingData"].([]byte)
+				_, aerr := store.client.Operate(probePolicy(), key, aerospike.ListSetOp(fields.Utxos.String(), 0, append(make([]byte, chainhash.HashSize), spendingData...)))
+				require.Nil(t, aerr)
+
+				return ok, true
+			}, want: replayProbeMismatch},
+		} {
+			calls = 0
+
+			if tc.realFirst && !aerospikeServerSkipsUtxoHash() {
+				tc.want = replayProbeMismatch
+			}
+
+			require.Equal(t, tc.want, store.proveOutpointOnly(probePolicy(), tc.name, tc.spend, tc.undo), tc.name)
+		}
+	})
+
 	t.Run("replay_protection_probe_honours_cancelled_context", func(t *testing.T) {
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
@@ -198,4 +296,13 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 				"PARAMETER_ERROR from a stock server must demote the store to the UDF path")
 		}
 	})
+}
+
+// aerospikeServerSkipsUtxoHash says whether the server the internal tests run on skips the utxo
+// hash for an outpoint-only spend: the stock image runs teranode.lua, which does; any other image
+// (a fork) does only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
+func aerospikeServerSkipsUtxoHash() bool {
+	image, _ := internalTestImage()
+
+	return image == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 }

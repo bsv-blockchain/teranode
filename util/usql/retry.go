@@ -32,6 +32,12 @@ func DefaultRetryConfig() RetryConfig {
 	}
 }
 
+// IsRetriable reports whether RetryTx and the pool's retries would retry err. They read the driver's
+// own error, so a caller that wraps it in a teranode error, which keeps only its text, loses the code.
+func IsRetriable(err error) bool {
+	return isRetriable(err)
+}
+
 // isRetriable determines if an error should be retried
 // Returns true for connection-related errors, timeouts, and database lock errors
 func isRetriable(err error) bool {

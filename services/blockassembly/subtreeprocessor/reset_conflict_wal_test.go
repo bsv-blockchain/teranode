@@ -196,6 +196,8 @@ func createResetWALConflict(t *testing.T, store utxo.Store, seed byte) (*bt.Tx, 
 // A deferred drain whose acknowledgement failed leaves a finished forward intent pending. The
 // follow-up reset may take the fast-forward branch, and it must still complete that intent.
 func TestReset_FastForwardCompletesWALIntent(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, _, chain := newResetWALTestProcessor(t, true)
 	moveForward := chain.moveForward
@@ -232,6 +234,8 @@ func TestReset_FastForwardCompletesWALIntent(t *testing.T) {
 // A reset over a block with a conflicting node runs ProcessConflicting with deferred completion. The
 // reset must still complete that block's WAL intent after the block is applied.
 func TestReset_ConflictingNodeCompletesWALIntent(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, true)
 
@@ -308,6 +312,8 @@ func storeTestSubtree(t *testing.T, subtreeStore *blob_memory.Memory, conflictin
 // call's swap-back would install the cleared shadow over the applied block. A reset would acknowledge
 // nothing, because block assembly is already at the block, so the intent stays for startup recovery.
 func TestMoveForwardBlock_AckFailureAfterCommitLeavesIntent(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, false)
 
@@ -403,6 +409,8 @@ func TestReset_AckFailureAfterCommitDoesNotFailReset(t *testing.T) {
 // the forward checklist without a WAL scan. The reverse has committed, so a failed retirement is only
 // logged: the reorg succeeds, and a re-add of the block or the next startup retires the checklist.
 func TestReorgBlocks_RetiresReversedForwardChecklist(t *testing.T) {
+	t.Parallel()
+
 	for _, failRetire := range []bool{false, true} {
 		t.Run(map[bool]string{false: "retired", true: "retire fails"}[failRetire], func(t *testing.T) {
 			ctx := t.Context()
@@ -458,6 +466,8 @@ func TestReorgBlocks_RetiresReversedForwardChecklist(t *testing.T) {
 // W1, so it keeps the applied state and retires the intent. Block assembly's catch-up reorg then moves
 // back B. W1 is re-mined in the side block, so the reverse skips it and undoes only W2.
 func TestReorgBlocks_PartialRemineAfterAcceptedHeal(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, false)
 
@@ -533,6 +543,8 @@ func TestReorgBlocks_PartialRemineAfterAcceptedHeal(t *testing.T) {
 // checklists, as reorgBlocks does. Otherwise a checklist left by a failed acknowledgement would make
 // the next startup roll back an operation the reverse has already undone.
 func TestReset_RetiresMovedBackForwardChecklist(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, false)
 

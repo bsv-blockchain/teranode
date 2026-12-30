@@ -1,0 +1,32 @@
+Undoes bsv-blockchain/teranode#2444: the pruner's blob deletion worker counts a file not on disk yet as deleted and drops its row, so a body published after that pass has no deletion row.
+Mutant-Package: ./services/pruner
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: files on disk with no deletion row
+
+diff --git a/services/pruner/blob_deletion_worker.go b/services/pruner/blob_deletion_worker.go
+index 11526c316c..a45ac2df84 100644
+--- a/services/pruner/blob_deletion_worker.go
++++ b/services/pruner/blob_deletion_worker.go
+@@ -217,19 +217,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
+ 				// file uses one attempt, as a failure does, so a later pass deletes the file once it
+ 				// has appeared. On its maxRetries-th attempt the file is taken as never coming, and
+ 				// the deletion is dropped. Scheduling the deletion again resets its attempts.
++				// A missing file counts the deletion as done and removes its row.
+ 				notFoundCount++
+-				missingIDs = append(missingIDs, deletion.Id)
+-				triedThisPass[deletion.Id] = struct{}{}
+-
+-				if int(deletion.RetryCount)+1 >= maxRetries {
+-					terminalIDs = append(terminalIDs, deletion.Id)
+-					droppedMissing[storeType]++
+-					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk after %d attempts, dropping its deletion",
+-						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1)
+-				} else {
+-					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet (attempt %d/%d), leaving its deletion for the next pass",
+-						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1, maxRetries)
+-				}
++				completedIDs = append(completedIDs, deletion.Id)
++				droppedMissing[storeType]++
+ 			} else {
+ 				completedIDs = append(completedIDs, deletion.Id)
+ 				deletedCount++

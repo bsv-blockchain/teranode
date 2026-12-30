@@ -77,6 +77,8 @@ func Test_propertyDequeueBatchAdmitPredicate(t *testing.T) {
 // LockFreeQueue.dequeueBatch zero-guard never triggers from this call site; the
 // zero-guard still applies to the Start-loop default-case dequeue.)
 func Test_propertyDrainAdmitInvariant(outerT *testing.T) {
+	outerT.Parallel()
+
 	rapid.Check(outerT, func(t *rapid.T) {
 		windowMs := rapid.Int64Range(0, 10_000).Draw(t, "windowMs")
 		window := time.Duration(windowMs) * time.Millisecond

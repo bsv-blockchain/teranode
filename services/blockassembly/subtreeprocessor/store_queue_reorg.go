@@ -12,7 +12,7 @@ import (
 // Every subtree of the chain was sent to the queue as it was built, so the reorg does not send it
 // again: it waits for the request that is there, and announces what is stored.
 
-// awaitQueuedStores waits for the store of every chained subtree. A subtree whose request is no
+// awaitQueuedStores waits for the stores of the first wait chained subtrees. A subtree whose request is no
 // longer in the queue is looked up in the stored set, which a settled store fills; one that was
 // never sent, or was dropped, is sent now, once. With a deadline the wait is for each request's
 // typed result and a store that did not finish within it, failed, or left the meta unwritten fails
@@ -20,11 +20,13 @@ import (
 // retry answers it with nil. A failed retention update or serialization error on the first attempt
 // fails the reorg only if the reorg still finds the request in the queue: a worker settles it, which
 // removes it and marks its root failed, before it answers ErrChan, and a reorg that looks after that
-// continues to the marks, as for a write sent to retry (the watcher sends the root again). A request dropped while the reorg waits for it is sent again,
-// once.
-func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller string, deadline time.Duration) error {
+// continues to the marks, as for a write sent to retry (the watcher sends the root again). A request
+// dropped while the reorg waits for it is sent again, once. Only the first wait subtrees are waited
+// for (reorgAwaitedSubtrees): the others are already queued, and announceChainedSubtrees sees to the
+// ones that are not.
+func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller string, wait int, deadline time.Duration) error {
 	q := stp.storeQueue
-	waits := make([]*storeItem, len(stp.chainedSubtrees))
+	waits := make([]*storeItem, min(wait, len(stp.chainedSubtrees)))
 
 	var (
 		timer         <-chan time.Time
@@ -39,7 +41,9 @@ func (stp *SubtreeProcessor) awaitQueuedStores(ctx context.Context, caller strin
 		timer = t.C
 	}
 
-	for i, st := range stp.chainedSubtrees {
+	for i := range waits {
+		st := stp.chainedSubtrees[i]
+
 		if waits[i] = q.entry(st); waits[i] != nil {
 			continue
 		}
@@ -107,6 +111,15 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 	})
 }
 
+// pastStoreDeadline is always ready: past the store deadline, a wait takes only a result that is
+// already in.
+var pastStoreDeadline = func() <-chan time.Time {
+	c := make(chan time.Time)
+	close(c)
+
+	return c
+}()
+
 // awaitOne waits for one request and reports whether the queue dropped it instead.
 func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time, storeDeadline time.Time) (dropped bool, err error) {
 	if it == nil {
@@ -130,25 +143,34 @@ func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int,
 		return false, nil
 	}
 
+	// The caller's timer fires once, and an earlier wait may have read it.
+	if !time.Now().Before(storeDeadline) {
+		timer = pastStoreDeadline
+	}
+
 	select {
 	case <-it.finished:
-		r := it.final
-		if r.Cancelled && stp.storeQueue.wasDropped(it) {
-			return true, nil
-		}
-
-		if !r.OK() {
-			return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
-		}
-
-		// finished and the timer can both be ready after expiry, and select may pick finished
-		if !time.Now().Before(storeDeadline) {
+	case <-timer:
+		// The timer may win even when the store finished before the deadline.
+		select {
+		case <-it.finished:
+		default:
 			return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		}
-	case <-timer:
-		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	case <-ctx.Done():
 		return false, errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
+	}
+	r := it.final
+	if r.Cancelled && stp.storeQueue.wasDropped(it) {
+		return true, nil
+	}
+
+	if !r.OK() {
+		return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
+	}
+
+	if r.CompletedAt.IsZero() || !r.CompletedAt.Before(storeDeadline) {
+		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	}
 
 	return false, nil
@@ -244,4 +266,39 @@ func (stp *SubtreeProcessor) runDroppedCleanups() {
 	for _, cleanup := range stp.storeQueue.takeCleanups() {
 		cleanup()
 	}
+}
+
+// reorgAwaitedSubtrees is how many of the chained subtrees a fork reorg waits to have stored. With
+// the stored-prefix cut on it is K0 = min(chain length, the leading subtrees that fit in a block,
+// blockassembly_reorgAwaitedSubtrees), and at least one subtree of a chain: the rest store behind
+// the template, which the cut keeps at the stored prefix, and a subtree beyond the block-size prefix
+// is not in this block's template at all. The block-size prefix is cut as the template cuts it
+// (BlockAssembler.filterSubtreesByMaxSize): header and subtree sizes, with no coinbase. With the
+// cut off, or the setting 0, it is the whole chain: a template published over subtrees that are
+// not stored would name files nothing can read.
+func (stp *SubtreeProcessor) reorgAwaitedSubtrees() int {
+	n := len(stp.chainedSubtrees)
+	k0 := stp.settings.BlockAssembly.ReorgAwaitedSubtrees
+
+	if k0 <= 0 || stp.storedSet == nil || stp.storeQueue == nil || n == 0 {
+		return n
+	}
+
+	if budget, ok := stp.blockMaxSizeBudget(); ok {
+		var total uint64
+
+		fit := 0
+
+		for _, st := range stp.chainedSubtrees {
+			if total += st.SizeInBytes; total > budget {
+				break
+			}
+
+			fit++
+		}
+
+		n = min(n, max(fit, 1))
+	}
+
+	return min(n, k0)
 }

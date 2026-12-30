@@ -114,7 +114,7 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 			continue
 		}
 
-		call, err := s.prepareSpendCallSafe(txs[next], blockHeight, position, options.IgnoreFlags)
+		call, err := s.prepareSpendCallSafe(ctx, txs[next], blockHeight, position, options.IgnoreFlags)
 		if err != nil {
 			results[next].Err = err
 			continue
@@ -168,12 +168,12 @@ func (s *Store) spendMultiPart(ctx context.Context, txs []*bt.Tx, start int, blo
 	return next
 }
 
-func (s *Store) prepareSpendCallSafe(tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags utxo.IgnoreFlags) (call *spendCall, err error) {
+func (s *Store) prepareSpendCallSafe(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags utxo.IgnoreFlags) (call *spendCall, err error) {
 	defer func() {
 		handleSpendPanic(recover(), &err, s.logger)
 	}()
 
-	return s.prepareSpendCall(tx, blockHeight, lanePos, ignoreFlags)
+	return s.prepareSpendCall(ctx, tx, blockHeight, lanePos, ignoreFlags)
 }
 
 func (s *Store) finishSpendCallSafe(ctx context.Context, call *spendCall) (spends []*utxo.Spend, err error) {

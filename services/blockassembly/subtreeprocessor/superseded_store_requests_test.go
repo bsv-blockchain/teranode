@@ -68,6 +68,8 @@ func TestResetSupersedesStoreRequestsBeforeClearingTheTxMap(t *testing.T) {
 
 // Every place that makes a store request stamps it with the current token, so a reset supersedes it.
 func TestSupersedeStoreRequests_EveryRequestSiteIsStamped(t *testing.T) {
+	t.Parallel()
+
 	addTxs := func(t *testing.T, stp *SubtreeProcessor, n int) {
 		t.Helper()
 

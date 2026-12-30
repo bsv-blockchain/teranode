@@ -76,6 +76,18 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("GetSubtrees", err)
 	}
 
+	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
+	// before anything else of the block's, at every utxostore_laneMigration setting, since a node set
+	// back to off can still hold one. From shadow on a failed delete stops the rewind, so it changes
+	// nothing and a rerun starts again; at off it is logged, as a lane bitmaps file's is.
+	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+		if e.settings != nil && e.settings.UtxoStore.LaneMigration.Stamps() {
+			return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
+		}
+
+		e.logger.Warnf("deleting the proof file of block %s failed, the rewind goes on with lanes off: %v", bl.hash.String(), delErr)
+	}
+
 	collector := newRemovalCollector()
 
 	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {

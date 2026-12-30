@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+index e7d11c692..594fee832 100644
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -124,7 +124,7 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
+ 	stp.forkReserved -= e.reserved
+ 	if e.charge != nil {
+ 		// a build that failed before it started allocated no set, whatever count it had sized it by
+-		if e.allocating {
++		if true {
+ 			e.charge.txCount = e.txCount
+ 		}
+ 

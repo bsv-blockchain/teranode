@@ -1,10 +1,12 @@
 package blockchain
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // setLaneLeaseTimings gives hand-built settings the default lease timings, which Init checks.
@@ -627,6 +630,8 @@ func TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire(t *testing.T) {
 // which a single-process daemon uses in place of the gRPC client.
 func TestLocalClientCarriesRateCurrentLastAndLastTaken(t *testing.T) {
 	client, store := newLocalLeaseClient(t)
+	// At rows the open is refused unless the local client passes its own stop to the timing check.
+	client.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
 
 	requireLaneLeaseRoundTrip(t, client, store)
 }
@@ -688,6 +693,185 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 	_, reopened, err := src.OpenLaneLease(ctx, "holder-wire")
 	require.NoError(t, err)
 	require.Equal(t, lane.Grant{Lane: 0, First: 9001, Last: 19_000}, reopened)
+}
+
+// oldBuildAPI stands in for a peer on a build from before lease opens carried timings: it drops the
+// holder's stop from the open request, or the service's close from its reply.
+type oldBuildAPI struct {
+	blockchain_api.BlockchainAPIClient
+	dropStop, dropClose bool
+	// cancel, when set, ends the open's context once its reply is in.
+	cancel context.CancelFunc
+}
+
+func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.OpenLaneLeaseRequest, opts ...grpc.CallOption) (*blockchain_api.LaneLeaseGrant, error) {
+	if o.dropStop {
+		in = &blockchain_api.OpenLaneLeaseRequest{Holder: in.GetHolder()}
+	}
+
+	resp, err := o.BlockchainAPIClient.OpenLaneLease(ctx, in, opts...)
+	if err == nil && o.dropClose {
+		resp.CloseAfterNanos = 0
+	}
+
+	if o.cancel != nil {
+		o.cancel()
+	}
+
+	return resp, err
+}
+
+// A lease open carries the holder's stop to the service and the service's close back. At rows and
+// lanes each side refuses a missing value or a stop not below the close; at shadow it only counts.
+// A refusal by the service takes no lease; one by the holder releases the lease it was given.
+func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
+	const (
+		rows   = settings.LaneMigrationRows
+		lanes  = settings.LaneMigrationLanes
+		shadow = settings.LaneMigrationShadow
+	)
+
+	type count struct{ side, reason string }
+
+	tests := []struct {
+		name            string
+		service, holder settings.LaneMigration
+		stop            time.Duration
+		// closeAfter is the service's close, 3m when zero.
+		closeAfter          time.Duration
+		dropStop, dropClose bool
+		// cancelAfterOpen cancels the open's context once the reply is in, before any release.
+		cancelAfterOpen bool
+		// refusedBy is the side that refuses the open, "" when it opens.
+		refusedBy string
+		counted   []count
+	}{
+		{name: "matching pods at rows", service: rows, holder: rows, stop: 2 * time.Minute},
+		{name: "a stop below the close by under a millisecond at rows, as the start check allows", service: rows, holder: rows,
+			stop: 3*time.Minute + 100*time.Microsecond, closeAfter: 3*time.Minute + 500*time.Microsecond},
+		{name: "a stop equal to the close at lanes", service: lanes, holder: lanes, stop: 3 * time.Minute,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
+		{name: "an older service at lanes, with the open's caller gone before the release", service: shadow, holder: lanes, stop: 2 * time.Minute,
+			dropClose: true, cancelAfterOpen: true,
+			refusedBy: "holder", counted: []count{{"holder", laneLeaseTimingMissing}}},
+		{name: "a stop equal to the close at rows", service: rows, holder: rows, stop: 3 * time.Minute,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
+		{name: "an older holder at rows", service: rows, holder: rows, stop: 2 * time.Minute, dropStop: true,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingMissing}}},
+		{name: "a longer stop, the service at shadow, the holder at rows", service: shadow, holder: rows, stop: 4 * time.Minute,
+			refusedBy: "holder", counted: []count{{"service", laneLeaseTimingStopNotBelow}, {"holder", laneLeaseTimingStopNotBelow}}},
+		{name: "an older service, the holder at rows", service: shadow, holder: rows, stop: 2 * time.Minute, dropClose: true,
+			refusedBy: "holder", counted: []count{{"holder", laneLeaseTimingMissing}}},
+		{name: "an older holder at shadow", service: shadow, holder: shadow, stop: 2 * time.Minute, dropStop: true,
+			counted: []count{{"service", laneLeaseTimingMissing}}},
+		{name: "an older service at shadow", service: shadow, holder: shadow, stop: 2 * time.Minute, dropClose: true,
+			counted: []count{{"holder", laneLeaseTimingMissing}}},
+		{name: "a longer stop at shadow", service: shadow, holder: shadow, stop: 4 * time.Minute,
+			counted: []count{{"service", laneLeaseTimingStopNotBelow}, {"holder", laneLeaseTimingStopNotBelow}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
+				tuned.BlockChain.LaneGrantMin = 100
+				tuned.BlockChain.LaneLeaseCloseAfter = cmp.Or(tt.closeAfter, 3*time.Minute)
+				tuned.UtxoStore.LaneMigration = tt.service
+			})
+
+			holderSettings := *s
+			holderSettings.UtxoStore.LaneMigration = tt.holder
+			holderSettings.BlockChain.LaneLeaseStopAfter = tt.stop
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			client, err := NewClient(ctx, ulogger.NewErrorTestLogger(t), &holderSettings, "lane-timings-client")
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, client.(*Client).Close()) }()
+
+			// A Client of its own over the same connection, since the client's subscription already
+			// reads the field the wrapper would replace.
+			dialled := client.(*Client)
+			c := &Client{
+				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose},
+				logger:   dialled.logger,
+				settings: &holderSettings,
+			}
+
+			sides := []string{"service", "holder"}
+			reasons := []string{laneLeaseTimingMissing, laneLeaseTimingStopNotBelow}
+			before := map[count]float64{}
+
+			for _, side := range sides {
+				for _, reason := range reasons {
+					before[count{side, reason}] = testutil.ToFloat64(prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason))
+				}
+			}
+
+			openCtx, cancelOpen := context.WithCancel(ctx)
+			defer cancelOpen()
+
+			if tt.cancelAfterOpen {
+				c.client.(*oldBuildAPI).cancel = cancelOpen
+			}
+
+			id, g, err := c.OpenLaneLease(openCtx, "holder-timings")
+
+			var leases, cleans int
+
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_lease`).Scan(&leases))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean' AND settles_last_taken IS NULL`).Scan(&cleans))
+
+			switch tt.refusedBy {
+			case "":
+				require.NoError(t, err)
+				require.False(t, id.IsZero())
+				require.Equal(t, lane.Grant{Lane: 0, First: 1, Last: 100}, g)
+				require.Equal(t, []int{1, 0}, []int{leases, cleans}, "the lease is open")
+			case "service":
+				require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+				require.Contains(t, err.Error(), "service refuses")
+				require.Equal(t, 0, leases, "the service takes no lease")
+			case "holder":
+				require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+				require.Contains(t, err.Error(), "holder refuses")
+				require.Equal(t, []int{1, 1}, []int{leases, cleans}, "the holder releases the lease it refused, with no handover")
+			}
+
+			for _, side := range sides {
+				for _, reason := range reasons {
+					want := before[count{side, reason}]
+					if slices.Contains(tt.counted, count{side, reason}) {
+						want++
+					}
+
+					require.Equal(t, want, testutil.ToFloat64(prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason)), "%s %s", side, reason)
+				}
+			}
+
+			if tt.refusedBy == "" {
+				return
+			}
+
+			// The allocator retries a refused open with the refusal still in place: the service's
+			// takes nothing again, and the holder's closes a second lease, on another lane.
+			_, _, err = c.OpenLaneLease(ctx, "holder-timings")
+			require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+
+			var lanesUsed int
+
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_lease`).Scan(&leases))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean' AND settles_last_taken IS NULL`).Scan(&cleans))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(DISTINCT lane) FROM lane_lease`).Scan(&lanesUsed))
+
+			if tt.refusedBy == "service" {
+				require.Equal(t, 0, leases, "a repeated refusal by the service takes no lease either")
+			} else {
+				require.Equal(t, []int{2, 2, 2}, []int{leases, cleans, lanesUsed}, "each refused lease is closed clean, and the retry spends another lane (bsv-blockchain/teranode#2517)")
+			}
+		})
+	}
 }
 
 // TestStartedServiceSweepsASilentLease checks that Start runs the sweep: a lease that nobody

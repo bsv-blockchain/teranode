@@ -59,25 +59,57 @@ func NextCheckpointAbove(checkpoints []chaincfg.Checkpoint, height uint32) (uint
 	return next, found
 }
 
-// NettedRouteCatchupWindow is the number of headers a catch-up window accumulates when the node's
-// tip is at tipHeight and the peer serves its headers from startHeight, the height of the block the
-// locator starts at.
+// CatchupWindowEndsAtCheckpoint reports whether a catch-up window whose first new block is at
+// height ends at the next hardcoded checkpoint (CatchupWindow). Catch-up quick validates only the
+// blocks at or below the highest checkpoint it verified inside the window and fully validates the
+// rest, so a window that runs past its last checkpoint fully validates the blocks above it, on any
+// store, although they are below the hardcoded checkpoint. It holds on the netted route, where no
+// block may take another path, and on every other store when catch-up quick validates below the
+// checkpoint (the same test as catch-up's verifyCheckpointsInHeaderChain) against the hardcoded
+// checkpoints. The catch-up checkpoint override (blockvalidation_catchup_checkpoint_hash with
+// blockvalidation_catchup_checkpoint_height) replaces that list with one checkpoint, so a window
+// ending at a hardcoded checkpoint would hold no verified one; there the setting applies.
+func CatchupWindowEndsAtCheckpoint(tSettings *settings.Settings, store utxo.Store, height uint32) bool {
+	if NettedRouteAt(tSettings, store, height) {
+		return true
+	}
+
+	if tSettings == nil || tSettings.ChainCfgParams == nil {
+		return false
+	}
+
+	bv := tSettings.BlockValidation
+	if !bv.QuickValidateBelowCheckpoint && !utxo.NetsBelowCheckpoint(store) {
+		return false
+	}
+
+	if bv.CatchupCheckpointHash != "" && bv.CatchupCheckpointHeight != 0 {
+		return false
+	}
+
+	return BelowCheckpoint(tSettings.ChainCfgParams.Checkpoints, height)
+}
+
+// CatchupWindow is the number of headers a catch-up window accumulates when the node's tip is at
+// tipHeight and the peer serves its headers from startHeight, the height of the block the locator
+// starts at.
 //
-// When the next block is on the netted route, the window ends at the next hardcoded checkpoint
-// above the tip, whatever blockvalidation_max_accumulated_headers says. Quick validation needs a
-// verified checkpoint at or above each block of the window, and on that route no block may take
-// any other path, so a window must hold that checkpoint, and blocks past it would wait for the
-// next window anyway. The peer serves every header from startHeight to the checkpoint, the block
-// at startHeight included, which is checkpoint - startHeight + 1 headers. Counting from
-// startHeight rather than from the tip makes the window hold the checkpoint however far the
-// locator trails the tip. A window is one checkpoint gap plus any such lag: about 8 MB for
-// testnet's largest gap of 100,010 blocks.
+// When the window ends at a checkpoint (CatchupWindowEndsAtCheckpoint for the block after the tip),
+// it ends at the next hardcoded checkpoint above the tip, whatever
+// blockvalidation_max_accumulated_headers says. Quick validation needs a verified checkpoint at or
+// above each block of the window, so the window is sized to hold that checkpoint, and blocks past
+// it wait for the next window instead of being fully validated. A peer that serves from
+// startHeight, the block at startHeight included, needs checkpoint - startHeight + 1 headers to
+// reach it. Counting from startHeight rather than from the tip makes the window hold the checkpoint
+// however far the locator trails the tip, when the peer serves from startHeight and its chain
+// reaches the checkpoint. A window is one checkpoint gap plus any such lag, uncapped: testnet's
+// largest gap of 100,010 blocks is about 8 MB of headers, and each block of lag adds one header.
 //
 // Elsewhere it is the setting.
-func NettedRouteCatchupWindow(tSettings *settings.Settings, store utxo.Store, tipHeight, startHeight uint32) int {
+func CatchupWindow(tSettings *settings.Settings, store utxo.Store, tipHeight, startHeight uint32) int {
 	window := tSettings.BlockValidation.CatchupMaxAccumulatedHeaders
 
-	if tSettings.ChainCfgParams == nil || !NettedRouteAt(tSettings, store, tipHeight+1) {
+	if tSettings.ChainCfgParams == nil || !CatchupWindowEndsAtCheckpoint(tSettings, store, tipHeight+1) {
 		return window
 	}
 
@@ -93,11 +125,11 @@ func NettedRouteCatchupWindow(tSettings *settings.Settings, store utxo.Store, ti
 // catch-up cannot quick validate every block below the checkpoint while the store nets there:
 // blockvalidation_catchup_checkpoint_hash with blockvalidation_catchup_checkpoint_height replaces
 // the whole checkpoint list in catch-up with one checkpoint, so a window below that one holds no
-// checkpoint, and NettedRouteCatchupWindow, which ends each window at a hardcoded checkpoint, no
+// checkpoint, and CatchupWindow, which ends each window at a hardcoded checkpoint, no
 // longer matches the list catch-up verifies. It is an explicit operator choice the route cannot
 // honour, so it is refused rather than ignored.
 //
-// The window size itself is not refused: NettedRouteCatchupWindow sets it on this route.
+// The window size itself is not refused: CatchupWindow sets it on this route.
 //
 // It also refuses a blockvalidation_quick_validate_net_range that is not a positive power of two.
 // Block validation would replace such a value with the default, so the operator would believe a

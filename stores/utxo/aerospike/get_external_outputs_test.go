@@ -1,8 +1,10 @@
 package aerospike
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
@@ -19,9 +21,13 @@ import (
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,6 +62,24 @@ type recordingReadStore struct {
 
 	failFileType fileformat.FileType
 	failWith     error
+}
+
+type cancelAwareReadStore struct {
+	blob.Store
+	started chan struct{}
+	stopped chan struct{}
+	release chan struct{}
+}
+
+func (r *cancelAwareReadStore) GetIoReader(ctx context.Context, _ []byte, _ fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
+	close(r.started)
+	select {
+	case <-ctx.Done():
+		close(r.stopped)
+		return nil, ctx.Err()
+	case <-r.release:
+		return nil, errors.NewStorageError("test reader released")
+	}
 }
 
 func (r *recordingReadStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
@@ -284,7 +308,7 @@ func TestGetExternalTransaction_FallsBackOnlyOnNotFound(t *testing.T) {
 // newExternalBatchStore is newExternalOutputsStore with what sendOutpointBatch touches: an
 // Aerospike stand-in that answers every parent record as external and mined at
 // postGenesisHeight, and the outpoint batcher, batchSize outpoints per batch.
-func newExternalBatchStore(t *testing.T, batchSize int) *Store {
+func newExternalBatchStore(t testing.TB, batchSize int) *Store {
 	t.Helper()
 
 	InitPrometheusMetrics()
@@ -310,6 +334,47 @@ func newExternalBatchStore(t *testing.T, batchSize int) *Store {
 	s.outpointBatcher = outpoints
 
 	return s
+}
+
+func TestParentOutputsForValidationCancelsExternalRead(t *testing.T) {
+	s := newExternalBatchStore(t, 1)
+	reader := &cancelAwareReadStore{
+		Store:   s.externalStore,
+		started: make(chan struct{}),
+		stopped: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(reader.release)
+	s.externalStore = reader
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	parentHash := *fanOutParent(t, 2).TxIDChainHash()
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: parentHash, Vout: 0}})
+		finished <- err
+	}()
+
+	select {
+	case <-reader.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("external read did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled call did not return")
+	}
+	select {
+	case <-reader.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("external read continued after its caller was cancelled")
+	}
 }
 
 // consolidation spends every output of parent, as the wave blocks from 823,236 do.
@@ -522,4 +587,667 @@ func TestDecorateItems_GroupsInputsByParent(t *testing.T) {
 		require.True(t, errors.Is(err, errors.ErrTxInvalid))
 		require.Nil(t, items)
 	})
+}
+
+// scriptParent is a parent whose outputs have the given scripts, the first output's value 1000
+// and each later one 1 more.
+func scriptParent(t testing.TB, scripts ...[]byte) *bt.Tx {
+	t.Helper()
+
+	parent := fanOutParent(t, 0)
+
+	for i, script := range scripts {
+		s := bscript.Script(script)
+		parent.AddOutput(&bt.Output{Satoshis: uint64(1000 + i), LockingScript: &s})
+	}
+
+	return parent
+}
+
+// spendingInputs is count inputs, each spending output vout of parent.
+func spendingInputs(parent *bt.Tx, vout uint32, count int) []*bt.Input {
+	inputs := make([]*bt.Input, count)
+
+	for i := range inputs {
+		inputs[i] = &bt.Input{PreviousTxOutIndex: vout}
+		_ = inputs[i].PreviousTxIDAdd(parent.TxIDChainHash())
+	}
+
+	return inputs
+}
+
+// almostShared is a script one byte short of sharedScriptBytes, so every lookup copies it.
+func almostShared(fill byte) []byte {
+	return bytes.Repeat([]byte{fill}, sharedScriptBytes-1)
+}
+
+// TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint pins that inputs on one external output
+// whose script is onceScriptBytes or more share one copy, across the items and transactions of a
+// batch, so many inputs on one output do not each copy its script.
+func TestPreviousOutputsDecorate_OneScriptCopyPerOutpoint(t *testing.T) {
+	ctx := context.Background()
+	s := newExternalBatchStore(t, 16)
+
+	// Output 1 is exactly onceScriptBytes; output 3 is shorter, so each input gets its own copy.
+	parentA := scriptParent(t, almostShared(0xa0), bytes.Repeat([]byte{0xa1}, onceScriptBytes), almostShared(0xa2), []byte{0x51})
+	parentB := scriptParent(t, almostShared(0xb0))
+
+	for _, parent := range []*bt.Tx{parentA, parentB} {
+		require.NoError(t, s.externalStore.Set(ctx, parent.TxIDChainHash()[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+	}
+
+	// Inputs on one outpoint are interleaved with inputs on another outpoint of the same parent and
+	// on another parent, and a second transaction spends the first outpoint too.
+	tx := bt.NewTx()
+	for range 50 {
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 0, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 1, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 2, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentB, 0, 1)...)
+		tx.Inputs = append(tx.Inputs, spendingInputs(parentA, 3, 1)...)
+	}
+
+	other := bt.NewTx()
+	other.Inputs = spendingInputs(parentA, 0, 3)
+
+	// Both transactions' items in one batch, as the batcher groups them when they arrive together.
+	var batch []*batchOutpoint
+
+	for _, spender := range []*bt.Tx{tx, other} {
+		items, err := decorateItems(spender)
+		require.NoError(t, err)
+
+		batch = append(batch, items...)
+	}
+
+	group := completion.NewGroup(int32(len(batch)))
+	for _, item := range batch {
+		item.group = group
+	}
+
+	s.sendOutpointBatch(batch)
+	requireGroupCompleted(t, group, 5*time.Second)
+
+	for _, item := range batch {
+		require.NoError(t, item.result)
+	}
+
+	parents := map[chainhash.Hash]*bt.Tx{*parentA.TxIDChainHash(): parentA, *parentB.TxIDChainHash(): parentB}
+	firstCopy := map[utxo.Outpoint]*byte{}
+
+	for _, input := range append(tx.Inputs, other.Inputs...) {
+		outpoint := utxo.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}
+		want := parents[outpoint.TxID].Outputs[outpoint.Vout]
+
+		require.NotNil(t, input.PreviousTxScript, "%v not decorated", outpoint)
+		require.Equal(t, want.Satoshis, input.PreviousTxSatoshis, "%v", outpoint)
+		require.Equal(t, []byte(*want.LockingScript), []byte(*input.PreviousTxScript), "%v", outpoint)
+
+		script := *input.PreviousTxScript
+		if len(script) < onceScriptBytes {
+			continue
+		}
+
+		if first, seen := firstCopy[outpoint]; seen {
+			require.Same(t, first, &script[0], "%v: every input on one outpoint shares one copy", outpoint)
+		} else {
+			firstCopy[outpoint] = &script[0]
+		}
+	}
+
+	require.Len(t, firstCopy, 4, "every outpoint with a script of onceScriptBytes or more was checked")
+}
+
+// BenchmarkPreviousOutputsDecorate_InputsOnOneOutpoint decorates one transaction whose inputs all
+// spend one external output with a script just under sharedScriptBytes, and, for what answering
+// each index once costs when no index repeats, a consolidation of a 20,000-output parent. B/op is
+// what one decoration allocates.
+func BenchmarkPreviousOutputsDecorate_InputsOnOneOutpoint(b *testing.B) {
+	ctx := context.Background()
+
+	onOneOutpoint := func(inputs int) func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+		return func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+			parent := scriptParent(b, almostShared(0xa0))
+
+			return parent, func() []*bt.Input { return spendingInputs(parent, 0, inputs) }
+		}
+	}
+
+	cases := []struct {
+		name  string
+		setup func(b *testing.B) (*bt.Tx, func() []*bt.Input)
+	}{
+		{"one outpoint, inputs=1", onOneOutpoint(1)},
+		{"one outpoint, inputs=100", onOneOutpoint(100)},
+		{"one outpoint, inputs=10000", onOneOutpoint(10000)},
+		{"consolidation of 20000 distinct outputs", func(b *testing.B) (*bt.Tx, func() []*bt.Input) {
+			parent := fanOutParent(b, 20000)
+
+			return parent, func() []*bt.Input { return consolidation(parent).Inputs }
+		}},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			s := newExternalBatchStore(b, 16)
+			parent, inputs := tc.setup(b)
+			require.NoError(b, s.externalStore.Set(ctx, parent.TxIDChainHash()[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			tx := bt.NewTx()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+				tx.Inputs = inputs()
+				b.StartTimer()
+
+				if err := s.PreviousOutputsDecorate(ctx, tx); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// TestExternalParentReadsCostTheOutputsUsed pins what reading a large external parent costs on each
+// route an outpoint lookup takes: the outputs it answers plus readSlack, or one read of the parent
+// where the route must read it whole, never a cost that grows with the parent per input or per batch.
+func TestExternalParentReadsCostTheOutputsUsed(t *testing.T) {
+	ctx := context.Background()
+	spent := []uint32{0, 1}
+
+	t.Run("parent outputs read by position", func(t *testing.T) {
+		s, _ := newIndexedStore(t)
+		asOutpointBatchStore(s)
+
+		parent := dataCarrierFanOut(t, 180_000, 4<<20)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.writeExternalFile(ctx, &parentHash, fileformat.FileTypeTx, parent.ExtendedBytes()))
+		s.batchOperateFn = answerExternalParent(t, parent, spent)
+
+		var batch []*batchOutpoint
+
+		before := externalReadRoutesNow()
+		allocated := allocatedBy(func() {
+			batch = parentOutputItems(parentHash, spent)
+			s.sendOutpointBatch(batch)
+		})
+		routes := externalReadRoutesNow().since(before)
+
+		t.Logf("2.0 file of %d outputs: %d bytes allocated", len(parent.Outputs), allocated)
+		require.LessOrEqual(t, int64(allocated), readSlack+scriptBytes(parent, spent...), "a lookup by position allocated by the parent's size")
+		requireParentAnswers(t, parent, batch)
+		require.Equal(t, externalReadRoutes{"indexed": 1}, routes)
+	})
+
+	t.Run("parent outputs read whole", func(t *testing.T) {
+		parent := dataCarrierFanOut(t, 180_000, 4<<20)
+
+		for _, file := range []struct {
+			name     string
+			fileType fileformat.FileType
+			blob     []byte
+		}{
+			{"tx file", fileformat.FileTypeTx, parent.ExtendedBytes()},
+			{"outputs file", fileformat.FileTypeOutputs, outputsBlob(parent, nil)},
+		} {
+			t.Run(file.name, func(t *testing.T) {
+				s := newExternalBatchStore(t, 16)
+				parentHash := *parent.TxIDChainHash()
+				require.NoError(t, s.externalStore.Set(ctx, parentHash[:], file.fileType, file.blob))
+
+				var batch []*batchOutpoint
+
+				read := func() {
+					batch = parentOutputItems(parentHash, spent)
+					s.sendOutpointBatch(batch)
+				}
+
+				before := externalReadRoutesNow()
+				objects := allocsInCall(t, 3, read)
+				allocated := allocatedBy(read)
+				routes := externalReadRoutesNow().since(before)
+
+				t.Logf("%s of %d bytes: %d bytes and %.0f objects allocated", file.name, len(file.blob), allocated, objects)
+				require.LessOrEqual(t, objects, float64(wholeReadObjects), "a whole read allocated objects by the parent's outputs")
+				require.LessOrEqual(t, int64(allocated), wholeReadBytes(s, parent, len(file.blob)), "a whole read allocated more than one read of the parent")
+				requireParentAnswers(t, parent, batch)
+				require.Equal(t, externalReadRoutes{"whole": 5}, routes)
+			})
+		}
+	})
+
+	t.Run("inputs on one output share its script", func(t *testing.T) {
+		s := newExternalBatchStore(t, 16)
+		parent := scriptParent(t, almostShared(0xa0), []byte{0x51})
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		child := bt.NewTx()
+		child.Inputs = spendingInputs(parent, 0, 2000)
+
+		items, err := decorateItems(child)
+		require.NoError(t, err)
+
+		retained := retainedBy(func() any {
+			s.sendOutpointBatch(items)
+			return child
+		})
+
+		t.Logf("%d inputs on one %d-byte script retain %d bytes", len(child.Inputs), scriptBytes(parent, 0), retained)
+		require.LessOrEqual(t, retained, readSlack+scriptBytes(parent, 0), "inputs on one output each hold a copy of its script")
+
+		for _, item := range items {
+			require.NoError(t, item.result)
+		}
+
+		for _, input := range child.Inputs {
+			require.Equal(t, parent.Outputs[0].Satoshis, input.PreviousTxSatoshis)
+		}
+	})
+
+	t.Run("outputs read through BatchDecorate", func(t *testing.T) {
+		s := newExternalBatchStore(t, 16)
+		parent := dataCarrierFanOut(t, 2, 8<<20)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		items := []*utxo.UnresolvedMetaData{{Hash: parentHash}}
+
+		var decorateErr error
+
+		retained := retainedBy(func() any {
+			decorateErr = s.BatchDecorate(ctx, items, fields.Outputs)
+			return items
+		})
+
+		t.Logf("the outputs of a data carrier retain %d bytes", retained)
+		require.LessOrEqual(t, retained, readSlack+scriptBytes(parent, spent...), "the outputs read keeps the data carrier's payload")
+		require.NoError(t, decorateErr)
+		require.NoError(t, items[0].Err)
+		require.Len(t, items[0].Data.Tx.Outputs, len(parent.Outputs))
+		require.Nil(t, items[0].Data.Tx.Outputs[2], "the OP_FALSE OP_RETURN output is not an output")
+	})
+
+	t.Run("a consolidation reads its parent once", func(t *testing.T) {
+		s := newExternalBatchStore(t, 16)
+		parent := dataCarrierFanOut(t, 180_000, 4<<20)
+		parentHash := *parent.TxIDChainHash()
+		blob := parent.ExtendedBytes()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, blob))
+
+		child := bt.NewTx()
+		for vout := range uint32(1024) {
+			input := &bt.Input{PreviousTxOutIndex: vout}
+			require.NoError(t, input.PreviousTxIDAdd(&parentHash))
+			child.Inputs = append(child.Inputs, input)
+		}
+
+		var decorateErr error
+
+		before := externalReadRoutesNow()
+		allocated := allocatedThrough(sendOutpointBatchName, func() { decorateErr = s.PreviousOutputsDecorate(ctx, child) })
+		routes := externalReadRoutesNow().since(before)
+
+		ceiling := wholeReadBytes(s, parent, len(blob)) + int64(len(child.Inputs))*decoratedInputBytes
+
+		t.Logf("%d inputs on a %d-byte parent: %d bytes allocated by the outpoint batches", len(child.Inputs), len(blob), allocated)
+		require.Greater(t, allocated, int64(len(blob)), "the measurement must see the batcher's read")
+		require.LessOrEqual(t, allocated, ceiling, "a consolidation read its parent once per batch, not once")
+		require.NoError(t, decorateErr)
+		require.Equal(t, externalReadRoutes{"whole": 1}, routes)
+	})
+
+	t.Run("a batch holds one uncached parent", func(t *testing.T) {
+		const parents = 32
+
+		s := newExternalBatchStore(t, parents)
+		live := &liveAtRead{Store: s.externalStore, anchor: sendOutpointBatchName}
+		s.externalStore = live
+
+		batch := make([]*batchOutpoint, 0, parents)
+
+		var held int64
+
+		for i := range parents {
+			parent := fanOutParent(t, 20_000)
+			parent.Inputs[0].PreviousTxOutIndex = uint32(i) //nolint:gosec // a small loop index
+			parentHash := *parent.TxIDChainHash()
+			require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			held = heldWhole(s, parent)
+
+			child := bt.NewTx()
+			child.Inputs = spendingInputs(parent, 7, 1)
+
+			items, err := decorateItems(child)
+			require.NoError(t, err)
+
+			batch = append(batch, items...)
+		}
+
+		before := externalReadRoutesNow()
+		profileEveryAllocation(t)
+		s.sendOutpointBatch(batch)
+		routes := externalReadRoutesNow().since(before)
+
+		require.Len(t, live.live, parents)
+
+		grown := live.live[parents-1] - live.live[0]
+		t.Logf("one parent holds %d bytes; the batch held %d bytes more at its last read than at its first", held, grown)
+		require.LessOrEqual(t, grown, 2*held+readSlack, "a batch held the parents it had answered")
+
+		for _, item := range batch {
+			require.NoError(t, item.result)
+		}
+
+		require.Equal(t, externalReadRoutes{"whole": parents}, routes)
+	})
+
+	t.Run("answers for a level hold only the outputs spent", func(t *testing.T) {
+		const parents = 8
+
+		s := newExternalBatchStore(t, parents)
+
+		var spent int64
+
+		hashes := make([]chainhash.Hash, 0, parents)
+		parentTxs := make([]*bt.Tx, 0, parents)
+
+		for i := range parents {
+			parent := fanOutParent(t, 20_000)
+			parent.Inputs[0].PreviousTxOutIndex = uint32(i) //nolint:gosec // a small loop index
+			parentHash := *parent.TxIDChainHash()
+			require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			spent += scriptBytes(parent, 3, 7)
+			hashes = append(hashes, parentHash)
+			parentTxs = append(parentTxs, parent)
+		}
+
+		var items [][]*batchOutpoint
+
+		before := externalReadRoutesNow()
+		retained := retainedBy(func() any {
+			batch := make([]*batchOutpoint, 0, 2*parents)
+
+			for _, parentHash := range hashes {
+				answered := parentOutputItems(parentHash, []uint32{3, 7})
+				items = append(items, answered)
+				batch = append(batch, answered...)
+			}
+
+			s.sendOutpointBatch(batch)
+
+			return items
+		})
+		routes := externalReadRoutesNow().since(before)
+
+		t.Logf("%d parents answered for %d spent script bytes retain %d bytes", parents, spent, retained)
+		require.LessOrEqual(t, retained, readSlack+spent, "a level's answers held more than the outputs they answer")
+
+		for i, parent := range parentTxs {
+			requireParentAnswers(t, parent, items[i])
+		}
+
+		require.Equal(t, externalReadRoutes{"whole": parents}, routes)
+	})
+
+	t.Run("the outputs cache keeps to its byte budget", func(t *testing.T) {
+		const parents = 16
+
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.UseExternalTxCache = true
+		tSettings.UtxoStore.ExternalTxCacheMaxItems = 1024
+
+		parentTxs := make([]*bt.Tx, parents)
+		for i := range parentTxs {
+			parentTxs[i] = fanOutParent(t, 20_000)
+			parentTxs[i].Inputs[0].PreviousTxOutIndex = uint32(i) //nolint:gosec // a small loop index
+		}
+
+		held := int64(len(parentTxs[0].Outputs))*externalOutputSlotBytes + scriptBytes(parentTxs[0])
+		budget := 2*held + held/2
+		tSettings.UtxoStore.ExternalOutputsCacheMaxBytes = budget
+
+		s, _ := newSharedTestStore(t, ulogger.TestLogger{}, tSettings, "&externalStore=file://"+t.TempDir())
+
+		for _, parent := range parentTxs {
+			parentHash := *parent.TxIDChainHash()
+			require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+			_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			require.NoError(t, err)
+		}
+
+		cached := 0
+		preGenesis := postGenesisHeight < s.settings.ChainCfgParams.GenesisActivationHeight
+
+		for _, parent := range parentTxs {
+			if _, ok := s.externalOutputsCache.Get(outpointsCacheKey{txid: *parent.TxIDChainHash(), preGenesis: preGenesis}); ok {
+				cached++
+			}
+		}
+
+		t.Logf("%d of %d parents of %d bytes each kept under a %d-byte budget", cached, parents, held, budget)
+		require.Positive(t, cached, "the cache keeps what fits")
+		require.LessOrEqual(t, int64(cached)*held, budget, "the cache kept more parents than its byte budget holds")
+	})
+}
+
+// readSlack is what an external parent read may allocate beyond the outputs it answers with:
+// buffers, a 2.0 file's index and bookkeeping.
+const readSlack = 64 << 10
+
+// wholeReadObjects bounds the objects one batch reading one parent whole may allocate: the blob,
+// the table, the slab and the answers, however many outputs the parent has.
+const wholeReadObjects = 256
+
+// decoratedInputBytes is what decorating one input from a small output may allocate: the output
+// and its own copy of the script.
+const decoratedInputBytes = 200
+
+// sendOutpointBatchName is (*Store).sendOutpointBatch's name in a stack trace, for counting what
+// the outpoint batcher allocates on its own goroutines.
+var sendOutpointBatchName = runtime.FuncForPC(reflect.ValueOf((*Store).sendOutpointBatch).Pointer()).Name()
+
+// dataCarrierFanOut is fanOutParent with one OP_FALSE OP_RETURN output of payload bytes after
+// the fan-out: a large parent of which each child spends one or two outputs.
+func dataCarrierFanOut(t testing.TB, outputs, payload int) *bt.Tx {
+	t.Helper()
+
+	tx := fanOutParent(t, outputs)
+
+	script := &bscript.Script{}
+	require.NoError(t, script.AppendOpcodes(bscript.OpFALSE, bscript.OpRETURN))
+	require.NoError(t, script.AppendPushData(make([]byte, payload)))
+	tx.AddOutput(&bt.Output{LockingScript: script})
+
+	return tx
+}
+
+// scriptBytes is the length of the locking scripts of parent's outputs at vouts, or of all its
+// outputs when vouts is empty.
+func scriptBytes(parent *bt.Tx, vouts ...uint32) int64 {
+	var n int64
+
+	if len(vouts) == 0 {
+		for _, out := range parent.Outputs {
+			n += int64(len(*out.LockingScript))
+		}
+
+		return n
+	}
+
+	for _, vout := range vouts {
+		n += int64(len(*parent.Outputs[vout].LockingScript))
+	}
+
+	return n
+}
+
+// heldWhole is what s keeps of parent read whole: a table entry per output and each script the
+// era rule keeps.
+func heldWhole(s *Store, parent *bt.Tx) int64 {
+	held := int64(len(parent.Outputs)) * externalOutputSlotBytes
+
+	for _, out := range parent.Outputs {
+		if utxo.ShouldStoreOutputAsUTXO(out, postGenesisHeight, s.settings.ChainCfgParams.GenesisActivationHeight) {
+			held += int64(len(*out.LockingScript))
+		}
+	}
+
+	return held
+}
+
+// wholeReadBytes bounds what one read of parent's blob of blobLen bytes may allocate: the blob,
+// what heldWhole keeps, and readSlack.
+func wholeReadBytes(s *Store, parent *bt.Tx, blobLen int) int64 {
+	return int64(blobLen) + heldWhole(s, parent) + readSlack
+}
+
+// asOutpointBatchStore gives s what sendOutpointBatch needs besides its records: a namespace, a
+// set, batch policies and the page size of a utxo record.
+func asOutpointBatchStore(s *Store) {
+	InitPrometheusMetrics()
+
+	s.namespace, s.setName = "test-ns", "test-set"
+	s.settings.Aerospike.UseDefaultPolicies = true
+	s.utxoBatchSize = 128
+}
+
+// answerExternalParent answers an outpoint batch's reads as Aerospike does for parent stored
+// externally and mined post-Genesis: its record, and the utxo hashes of vouts, which must be the
+// first outputs of its first page, in order.
+func answerExternalParent(t *testing.T, parent *bt.Tx, vouts []uint32) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+	t.Helper()
+
+	parentHash := *parent.TxIDChainHash()
+	slots := make([]interface{}, len(vouts))
+
+	for i, vout := range vouts {
+		require.Equal(t, uint32(i), vout) //nolint:gosec // a small loop index
+
+		hash, err := util.UTXOHash(&parentHash, vout, parent.Outputs[vout].LockingScript, parent.Outputs[vout].Satoshis)
+		require.NoError(t, err)
+
+		slots[i] = hash[:]
+	}
+
+	record := aerospike.BinMap{fields.External.String(): true, fields.BlockHeights.String(): []interface{}{postGenesisHeight}}
+	page := aerospike.BinMap{fields.Utxos.String(): slots}
+
+	return func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, batchRecord := range records {
+			bins := record
+			if read, ok := batchRecord.(*aerospike.BatchRead); ok && read.Ops != nil {
+				bins = page
+			}
+
+			batchRecord.BatchRec().Record = &aerospike.Record{Bins: bins}
+		}
+
+		return nil
+	}
+}
+
+// parentOutputItems is one parent-output item per vout of parentHash, as
+// ParentOutputsForValidation submits them.
+func parentOutputItems(parentHash chainhash.Hash, vouts []uint32) []*batchOutpoint {
+	items := make([]*batchOutpoint, len(vouts))
+
+	for i, vout := range vouts {
+		items[i] = &batchOutpoint{parent: &utxo.Outpoint{TxID: parentHash, Vout: vout}}
+	}
+
+	return items
+}
+
+// requireParentAnswers checks each parent-output item was answered with its output of parent.
+func requireParentAnswers(t *testing.T, parent *bt.Tx, items []*batchOutpoint) {
+	t.Helper()
+
+	for _, item := range items {
+		require.NoError(t, item.result)
+		require.NoError(t, item.answer.Err)
+		require.Equal(t, parent.Outputs[item.parent.Vout].Satoshis, item.answer.Satoshis)
+	}
+}
+
+// externalReadRoutes counts external parent reads by the path they took (countExternalOutputRead).
+type externalReadRoutes map[string]float64
+
+// externalReadPaths are the paths countExternalOutputRead names.
+var externalReadPaths = []string{"whole", "indexed", "indexed_reread_whole", "indexed_fault_whole"}
+
+// externalReadRoutesNow reads the counters of every path.
+func externalReadRoutesNow() externalReadRoutes {
+	routes := externalReadRoutes{}
+
+	for _, path := range externalReadPaths {
+		routes[path] = testutil.ToFloat64(prometheusExternalOutputReads.WithLabelValues(path))
+	}
+
+	return routes
+}
+
+// since is the reads on each path after before, leaving out the paths none took.
+func (r externalReadRoutes) since(before externalReadRoutes) externalReadRoutes {
+	taken := externalReadRoutes{}
+
+	for path, n := range r {
+		if n != before[path] {
+			taken[path] = n - before[path]
+		}
+	}
+
+	return taken
+}
+
+// allocatedThrough returns the bytes allocated while fn runs by calls that pass through the
+// function named anchor, on any goroutine.
+func allocatedThrough(anchor string, fn func()) int64 {
+	checkHeapAttribution()
+
+	allocated, _ := measureHeapThrough(anchor, func() any {
+		fn()
+		return nil
+	})
+
+	return allocated
+}
+
+// profileEveryAllocation records every allocation in the heap profile until t ends.
+func profileEveryAllocation(t *testing.T) {
+	rate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+
+	t.Cleanup(func() { runtime.MemProfileRate = rate })
+}
+
+// liveAtRead records, each time a blob is opened, how many bytes allocated through anchor are
+// still live: what a batch still holds of the parents it read before. It needs every allocation
+// profiled (profileEveryAllocation).
+type liveAtRead struct {
+	blob.Store
+
+	anchor string
+	live   []int64
+}
+
+func (l *liveAtRead) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	runtime.GC()
+
+	through, _ := heapRecordsThrough(l.anchor)
+
+	var live int64
+	for _, record := range through {
+		live += record.AllocBytes - record.FreeBytes
+	}
+
+	l.live = append(l.live, live)
+
+	return l.Store.GetIoReader(ctx, key, fileType, opts...)
 }

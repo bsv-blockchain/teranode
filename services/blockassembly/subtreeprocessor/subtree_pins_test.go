@@ -161,6 +161,8 @@ func TestRebuiltSubtreesStayMappedUntilTheirStoreEnds(t *testing.T) {
 // A subtree whose send to the store is abandoned because the context ended must not stay pinned,
 // on each of the three paths that send one.
 func TestSubtreeSendCancelledReleasesItsStoragePin(t *testing.T) {
+	t.Parallel()
+
 	send := map[string]func(t *testing.T, stp *SubtreeProcessor, ctx context.Context){
 		"processCompleteSubtree": func(t *testing.T, stp *SubtreeProcessor, ctx context.Context) {
 			stp.processorCtx.Store(&ctx)

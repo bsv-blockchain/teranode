@@ -588,6 +588,15 @@ func (s *HTTPBlobServer) handleSet(w http.ResponseWriter, r *http.Request, opts 
 		opts = append(opts, options.WithAllowOverwrite(true))
 	}
 
+	// A format version the file type has no header for is the caller's mistake, refused before the
+	// store sees it, so the reply does not carry the store's error.
+	if version := options.MergeOptions(nil, opts).FormatVersion; version != fileformat.FormatVersionDefault {
+		if _, headerErr := fileformat.NewHeaderVersion(fileType, version); headerErr != nil {
+			http.Error(w, headerErr.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	// The opts from QueryToFileOptions intentionally do not include DAH from the sender.
 	// Each teranode applies its own DAH via its local file store's BlockHeightRetention
 	// setting in constructFilename(). A peer's DAH is irrelevant to our retention policy.

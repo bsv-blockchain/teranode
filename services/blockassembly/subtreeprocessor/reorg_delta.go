@@ -1,7 +1,9 @@
 package subtreeprocessor
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -35,8 +37,8 @@ type reorgDelta struct {
 // buildUnionSet builds one frozen set of every leaf of the blocks' subtrees, with the
 // reading and bucketing of CreateTransactionMap. The coinbase placeholder is in it once
 // per block, so with several blocks the set has duplicates; Find and IterPositions
-// treat them as one hash.
-func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.Block) (*SortedHashSet, error) {
+// treat them as one hash. It also returns the conflicting nodes the subtrees list.
+func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, error) {
 	subtrees := make(map[chainhash.Hash]int)
 
 	var txCount uint64
@@ -52,12 +54,12 @@ func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.
 		}
 	}
 
-	set, _, err := stp.CreateTransactionMap(ctx, subtrees, len(subtrees), txCount)
+	set, conflicting, err := stp.CreateTransactionMap(ctx, subtrees, len(subtrees), txCount)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return set, nil
+	return set, conflicting, nil
 }
 
 // computeReorgDelta probes every node of the lost blocks against the frozen winners
@@ -104,6 +106,20 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 
 			defer func() { _ = reader.Close() }()
 
+			// The stored root leads the file. A file that is another subtree has leaves that could all
+			// be winners', and the lost block's own transactions in this subtree would be dropped.
+			var stored chainhash.Hash
+
+			if _, err = io.ReadFull(reader, stored[:]); err != nil {
+				return errors.NewProcessingError("error reading the root of lost subtree: %s", root.String(), err)
+			}
+
+			if stored != *root {
+				return errors.NewProcessingError("lost subtree does not match its key %s: file was built for %s", root.String(), stored.String())
+			}
+
+			body := io.MultiReader(bytes.NewReader(stored[:]), reader)
+
 			// One bucket keeps the leaves in node order. The subtree's own leaf count is only
 			// read inside the deserializer, so size by the block's average (subtrees are full
 			// but the last), bounded by what a subtree may hold, to skip the append doublings.
@@ -112,7 +128,7 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 
 			var conflicting []chainhash.Hash
 
-			if err = deserializeHashesIntoBuckets(reader, func(chainhash.Hash) uint16 { return 0 }, maxSize, &leaves, &conflicting); err != nil {
+			if err = deserializeHashesIntoBuckets(body, func(chainhash.Hash) uint16 { return 0 }, maxSize, &leaves, &conflicting); err != nil {
 				return errors.NewProcessingError("error deserializing lost subtree: %s", root.String(), err)
 			}
 
@@ -162,19 +178,7 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 		d1[j] = nil // not held twice while the rest are copied
 	}
 
-	// each partition is walked by one goroutine, and partition p holds the hashes below
-	// those of p+1, so the per-partition lists join in order
-	d2 := make([][]chainhash.Hash, winners.Partitions())
-
-	winners.IterPositions(workers, func(part int, pos uint64, h *chainhash.Hash) {
-		if bitmap[pos/64].Load()&(1<<(pos%64)) == 0 && *h != subtreepkg.CoinbasePlaceholderHashValue {
-			d2[part] = append(d2[part], *h)
-		}
-	})
-
-	for _, p := range d2 {
-		delta.D2 = append(delta.D2, p...)
-	}
+	delta.D2 = unsetPositions(winners, bitmap, workers)
 
 	// the walk does not check ctx, and with no lost subtree no read did either
 	if err := ctx.Err(); err != nil {
@@ -182,4 +186,25 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 	}
 
 	return delta, nil
+}
+
+// unsetPositions is the hashes of the set whose bit in the bitmap over its positions is unset, each
+// once, ascending, without the coinbase placeholder.
+func unsetPositions(set *SortedHashSet, bitmap []atomic.Uint64, workers int) []chainhash.Hash {
+	// each partition is walked by one goroutine, and partition p holds the hashes below
+	// those of p+1, so the per-partition lists join in order
+	parts := make([][]chainhash.Hash, set.Partitions())
+
+	set.IterPositions(workers, func(part int, pos uint64, h *chainhash.Hash) {
+		if bitmap[pos/64].Load()&(1<<(pos%64)) == 0 && *h != subtreepkg.CoinbasePlaceholderHashValue {
+			parts[part] = append(parts[part], *h)
+		}
+	})
+
+	var out []chainhash.Hash
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+
+	return out
 }

@@ -2,11 +2,13 @@
 package httpimpl
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 )
@@ -111,7 +113,7 @@ func (h *HTTP) GetTransactionMeta(mode ReadMode) func(c echo.Context) error {
 			return echo.NewHTTPError(http.StatusBadRequest, errors.NewInvalidArgumentError("invalid hash string").Error())
 		}
 
-		meta, err := h.repository.GetTxMeta(ctx, hash)
+		meta, settled, err := h.txMeta(ctx, hash)
 		if err != nil {
 			if errors.Is(err, errors.ErrNotFound) || strings.Contains(err.Error(), "not found") {
 				return echo.NewHTTPError(http.StatusNotFound, err.Error())
@@ -237,6 +239,12 @@ func (h *HTTP) GetTransactionMeta(mode ReadMode) func(c echo.Context) error {
 			"lockTime":       meta.LockTime,
 		}
 
+		// At utxostore_laneMigration lanes a transaction mined in a settled block below the lane
+		// floor lists no block: nothing names which block mined it.
+		if settled {
+			response["minedInSettledBlock"] = true
+		}
+
 		prometheusAssetHTTPGetTransaction.WithLabelValues("OK", "200").Inc()
 
 		switch mode {
@@ -246,4 +254,22 @@ func (h *HTTP) GetTransactionMeta(mode ReadMode) func(c echo.Context) error {
 			return echo.NewHTTPError(http.StatusBadRequest, errors.NewInvalidArgumentError("bad read mode").Error())
 		}
 	}
+}
+
+// byLanes reports whether this node runs at utxostore_laneMigration lanes, where the mined write has
+// stopped and the lane rows answer where a transaction was mined.
+func (h *HTTP) byLanes() bool {
+	return h.settings != nil && h.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+}
+
+// txMeta reads a transaction's metadata, at lanes with where it was mined from the lane rows
+// (repository.Interface GetTxMetaPlaced); settled is true for a settled block below the lane floor.
+func (h *HTTP) txMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, bool, error) {
+	if h.byLanes() {
+		return h.repository.GetTxMetaPlaced(ctx, hash)
+	}
+
+	md, err := h.repository.GetTxMeta(ctx, hash)
+
+	return md, false, err
 }

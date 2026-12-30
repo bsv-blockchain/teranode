@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -24,6 +25,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -399,6 +401,12 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, utxostore.StuckFlagBasisBlockIDs, basis.Basis())
 
+	// A block whose lane row takes positions 4 and 9 of lane 3, for the rows judge below.
+	_, laneBlockID := h.storeBlock(true, false)
+	laneRows, err := lane.BuildMapRows(3, roaring64.BitmapOf(4, 9))
+	require.NoError(t, err)
+	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, laneBlockID, laneRows))
+
 	// The store starts away from the tip; each judgement gives it the live tip before its clear.
 	tip, _, err := chain.GetBestHeightAndTime(h.ctx)
 	require.NoError(t, err)
@@ -419,8 +427,10 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	require.NoError(t, h.utxo.SetBlockHeight(tip+1000))
 
 	// At rows the judge waits for the lane index's first load, and a run that cannot load it stops.
+	// Under a hole budget of zero, the lane row of the block stored above spills.
 	rowsSettings := test.CreateBaseTestSettings(t)
 	rowsSettings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+	rowsSettings.UtxoStore.LaneReaderHoleBudget = 0
 
 	rowsCtx, stopRows := context.WithCancel(h.ctx)
 	defer stopRows()
@@ -432,6 +442,12 @@ func TestClearStuckFlagsForABlock(t *testing.T) {
 	_, reason, err := rows.MinedOnMainChain(h.ctx, &utxostore.StuckFlagState{LanePosition: 1})
 	require.NoError(t, err)
 	require.NotEqual(t, utxostore.StuckFlagNotReady, reason, "judged from a loaded lane index")
+
+	// 9 is above the spilled row's first hole, 5: the run waits for the row's read, as each run
+	// starts with nothing cached and would otherwise answer not_loaded every time.
+	mined, reason, err := rows.MinedOnMainChain(h.ctx, &utxostore.StuckFlagState{LanePosition: lane.Pack(3, 9)})
+	require.NoError(t, err)
+	require.Equal(t, []any{true, ""}, []any{mined, reason})
 
 	cancelled, cancel := context.WithCancel(h.ctx)
 	cancel()

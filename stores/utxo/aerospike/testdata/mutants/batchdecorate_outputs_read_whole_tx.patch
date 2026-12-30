@@ -1,0 +1,20 @@
+Undoes bsv-blockchain/teranode#2389 at get.go BatchDecorate: an outputs-only read of an external
+parent takes the whole transaction again, its data-carrier payload included.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^outputs_read_through_BatchDecorate$
+Mutant-Expect: keeps the data carrier's payload
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..5ab33289d2 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -925,7 +925,7 @@ NEXT_BATCH_RECORD:
+ 		if ok && external {
+ 			if needsFullExternalTx {
+ 				externalTxFetched++
+-				if externalTx, err = s.readExternalForFields(ctx, items[idx].Hash, items[idx].Fields, bins); err != nil {
++				if externalTx, err = s.GetTxFromExternalStore(ctx, items[idx].Hash); err != nil { // mutant
+ 					items[idx].Err = err
+
+ 					continue // because there was an error reading the transaction from the external store.
