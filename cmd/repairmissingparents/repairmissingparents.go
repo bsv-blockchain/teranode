@@ -1308,8 +1308,9 @@ func (r *Repairer) mapBlocks(ctx context.Context, pm *peerTxMeta) (infos []utxo.
 
 // checkSubtree checks the subtree the peer places the transaction in against our own copy
 // of the block: the index must exist, and the hash, when the peer gives one, must match.
-// It does not prove that the subtree contains the transaction. A block without subtrees
-// holds only its coinbase, at index 0.
+// It does not prove that the subtree contains the transaction. Nothing can be checked for a
+// block stored without subtrees: the seeder stores every block below its snapshot so, and
+// a block that holds only its coinbase has none.
 func (r *Repairer) checkSubtree(ctx context.Context, hashStr string, subtreeIdx int, subtreeHash string) error {
 	blockHash, err := chainhash.NewHashFromStr(hashStr)
 	if err != nil {
@@ -1321,11 +1322,11 @@ func (r *Repairer) checkSubtree(ctx context.Context, hashStr string, subtreeIdx 
 		return errors.NewServiceError("read block %s", blockHash.String(), err)
 	}
 
-	if subtreeIdx >= len(block.Subtrees) {
-		if subtreeIdx == 0 {
-			return nil
-		}
+	if len(block.Subtrees) == 0 {
+		return nil
+	}
 
+	if subtreeIdx >= len(block.Subtrees) {
 		return errors.NewProcessingError("block %s has %d subtrees here, peer says the transaction is in subtree %d", blockHash.String(), len(block.Subtrees), subtreeIdx)
 	}
 

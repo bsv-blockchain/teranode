@@ -793,6 +793,21 @@ func TestNonExtendedSpenderIsRejected(t *testing.T) {
 	assertNoWrites(t, store)
 }
 
+// The seeder stores the blocks below its snapshot height without subtrees, so there is
+// nothing to compare the peer's subtree with. A valid parent must not be refused for it.
+func TestSeededBlockWithoutSubtreesIsAccepted(t *testing.T) {
+	f := newFixture(t)
+
+	chain := idleChain(t, f)
+	chain.ExpectedCalls = slices.DeleteFunc(chain.ExpectedCalls, func(c *mock.Call) bool { return c.Method == "GetBlock" })
+	chain.On("GetBlock", mock.Anything, hashPtr(f.blockHash)).Return(&model.Block{TransactionCount: 5000}, nil)
+
+	r, _ := newRepairer(t, missingParentStore(f), chain, f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}, DryRun: true})
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomePlanned, res.Outcome, res.Detail)
+}
+
 // The peer cannot confirm a present record that it has pruned itself. The report says the
 // record is here, so the operator does not read it as a hole that cannot be rebuilt.
 func TestPresentRecordPrunedAtThePeerSaysItIsPresent(t *testing.T) {
