@@ -24,7 +24,7 @@ import (
 // maxShedInputsPerSecond is how many inputs a shed rollback takes on for each second of its claim.
 // One claim has to cover freeing every input, one call each, and no progress is saved, so a
 // transaction with more inputs than that is not claimed. It is an allowance of 10 ms for an input,
-// not a measurement.
+// not a measurement. The removal of a loser makes two calls for an input and takes on half as many.
 const maxShedInputsPerSecond = 100
 
 // The take-back of a transaction block assembly refused keeps its record, claimed and rolling back,
@@ -374,6 +374,12 @@ func (s *Store) removeLoser(ctx context.Context, hash *chainhash.Hash, position 
 	spends, err := spendsOf(tx)
 	if err != nil {
 		return aeropruner.LoserResult{}, err
+	}
+
+	// The finisher sends one call to free an input and one to take the name off its parent. A retry
+	// starts again from the first, so a loser that one claim cannot finish would stay half removed.
+	if 2*int64(len(spends)) > s.holdSeconds()*maxShedInputsPerSecond {
+		return result(aeropruner.LoserTooWide)
 	}
 
 	if outcome, goOn, err := s.checkLoserChildren(key, rec); err != nil || !goOn {

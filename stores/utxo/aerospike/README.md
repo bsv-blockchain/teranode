@@ -926,7 +926,9 @@ The removal uses the shed rollback's finisher. It reads the record with its body
 its `conflictingChildren` names, then claims the loser with one write filtered on the state it read.
 Before the claim, the loser is kept when a parent records a spend under its txid with an empty lane
 position slot and the loser does not owe that slot move, since nothing then says which record of that
-txid made the spend. The claim sets `creating`, `rollingBack`, and `loserSince` and `unminedSince`
+txid made the spend. It is also kept when it has more inputs than one claim covers (6,000 at the
+default `utxostore_spendRollbackTimeout` of 120 s), since a retry starts again from the first input.
+The claim sets `creating`, `rollingBack`, and `loserSince` and `unminedSince`
 to the height of the claim. The loser's own spends are told by their slot or by the owed list. A spend
 under its txid recorded at or after `loserSince` counts as the record's in any slot, which covers one
 made by a block that brings the transaction back during the claim. The finisher then,

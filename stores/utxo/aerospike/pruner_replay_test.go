@@ -805,6 +805,40 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 		}
 	}
 
+	// tooWide is a due loser with one input more than a claim of 2 s covers, two calls for each input,
+	// beside one with as many as it covers.
+	tooWide := func(position uint64) (*bt.Tx, func()) {
+		timeout := f.s.UtxoStore.SpendRollbackTimeout
+		f.s.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+		f.t.Cleanup(func() { f.s.UtxoStore.SpendRollbackTimeout = timeout })
+
+		const covered = 100
+
+		dueWithInputs := func(inputs int, position uint64) *bt.Tx {
+			parent := f.minedParent(inputs)
+			loser := loserSpending(f.t, parent, 1)
+
+			for vout := 1; vout < inputs; vout++ {
+				require.NoError(f.t, loser.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: uint32(vout),
+					LockingScript: parent.Outputs[vout].LockingScript, Satoshis: parent.Outputs[vout].Satoshis}))
+			}
+
+			f.spendAt(loser, position)
+			f.setConflicting(true, loser)
+			f.agree("marking a loser")
+
+			return loser
+		}
+
+		fits := dueWithInputs(covered, f.position())
+		before := loserOutcomes(f.t, "too_wide")
+
+		return dueWithInputs(covered+1, position), func() {
+			require.Equal(f.t, before+1, loserOutcomes(f.t, "too_wide"))
+			f.requireRemoved(fits, "a loser one claim covers")
+		}
+	}
+
 	for _, tc := range []struct {
 		name     string
 		position func() uint64
@@ -866,6 +900,13 @@ func TestPrunerKeepsALoserABlockMayHoldAtLanes(t *testing.T) {
 			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
 				mined, reason := r.MinedOnMainChain(position)
 				require.False(t, mined, "fixture: only the slot keeps it: %s", reason)
+			}},
+		{name: "more inputs than one claim covers", position: f.position, judgesOthers: true, pushed: true, twice: true,
+			loser: tooWide,
+			index: func(uint64) lanecopies.LaneIndexOptions { return base },
+			proves: func(t *testing.T, r *lanereader.Reader, position uint64) {
+				mined, reason := r.MinedOnMainChain(position)
+				require.False(t, mined, "fixture: only its width keeps it: %s", reason)
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -245,6 +245,8 @@ const (
 	// LoserNoSlot: a spend of its txid has an empty slot and it does not owe that move, so nothing says
 	// whether this record made it. Its delete height moves back.
 	LoserNoSlot LoserOutcome = "no_slot"
+	// LoserTooWide: it has more inputs than one claim of its record covers. Its delete height moves back.
+	LoserTooWide LoserOutcome = "too_wide"
 	// LoserFailed: a read or a write failed. Nothing more is written; a claim already made is finished
 	// by the pruner's creating sweep or by a block.
 	LoserFailed LoserOutcome = "failed"
@@ -429,7 +431,7 @@ func (l *laneShadow) removeLosers(ctx context.Context, losers []conflictLoser) (
 					s.logger.Warnf("[pruner] conflict loser %s kept: transaction %s, which is not a loser, spends one of its outputs", loser.txID.String(), result.Holder.String())
 					l.pushLoser(loser, string(LoserHeldOutput))
 				}
-			case LoserNoBody, LoserNoSlot:
+			case LoserNoBody, LoserNoSlot, LoserTooWide:
 				stayed[loser.txID] = struct{}{}
 
 				s.logger.Warnf("[pruner] conflict loser %s kept: %s", loser.txID.String(), result.Outcome)
