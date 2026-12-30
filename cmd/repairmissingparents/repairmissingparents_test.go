@@ -3,6 +3,7 @@ package repairmissingparents
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -218,6 +219,11 @@ func (f *fixture) spentItems() []peerUTXO {
 	}
 }
 
+// minedChildMeta is the local record of minedChild, mined one block above the parent.
+func (f *fixture) minedChildMeta() *meta.Data {
+	return &meta.Data{BlockIDs: []uint32{f.blockID + 1}, BlockHeights: []uint32{f.blockHeight + 1}}
+}
+
 // matching is the record the store holds once the fixture parent is rebuilt correctly.
 func (f *fixture) matching() *meta.Data {
 	return &meta.Data{
@@ -259,6 +265,7 @@ func chainFor(state blockchain.FSMStateType, blockHash chainhash.Hash, blockID, 
 	chain.On("GetBlockHeader", mock.Anything, hashPtr(blockHash)).
 		Return(&model.BlockHeader{}, &model.BlockHeaderMeta{ID: blockID, Height: height}, nil)
 	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{blockID}).Return(true, nil)
+	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{blockID + 1}).Return(true, nil)
 
 	return chain
 }
@@ -320,7 +327,7 @@ func missingParentStore(f *fixture) *utxo.MockUtxostore {
 // holdSpenders makes the store hold both fixture spenders: minedChild mined, unminedChild unmined.
 func holdSpenders(store *utxo.MockUtxostore, f *fixture) *utxo.MockUtxostore {
 	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).
-		Return(&meta.Data{BlockIDs: []uint32{f.blockID + 1}}, nil)
+		Return(f.minedChildMeta(), nil)
 	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).
 		Return(&meta.Data{}, nil)
 
@@ -457,9 +464,9 @@ func TestRepairsMissingParentWithExactSpentState(t *testing.T) {
 
 	var replayOpts [][]utxo.CreateOption
 
-	currentHeight := f.blockHeight + 1500
-	for _, child := range []*bt.Tx{f.minedChild, f.unminedChild} {
-		store.On("SpendAndCreate", mock.Anything, txWithID(child.TxID()), currentHeight, mock.Anything).
+	// A mined child is replayed at the height of its block, an unmined one at our tip.
+	for child, height := range map[*bt.Tx]uint32{f.minedChild: f.blockHeight + 1, f.unminedChild: f.blockHeight + tipAbove} {
+		store.On("SpendAndCreate", mock.Anything, txWithID(child.TxID()), height, mock.Anything).
 			Run(func(args mock.Arguments) { replayOpts = append(replayOpts, args.Get(3).([]utxo.CreateOption)) }).
 			Return(nil, []*utxo.Spend{}, nil).Once()
 	}
@@ -508,6 +515,72 @@ func TestRepairsMissingParentWithExactSpentState(t *testing.T) {
 	require.Contains(t, out.String(), "plan:")
 	require.Contains(t, out.String(), parentHash.String())
 	require.Contains(t, out.String(), string(OutcomeRepaired))
+}
+
+// The last replay stamps the parent's delete-at-height, so the highest spend goes last
+// whatever the output order.
+func TestReplaysRunInHeightOrder(t *testing.T) {
+	f := newFixture(t)
+	parentHash := *f.parent.TxIDChainHash()
+
+	store := baseStore()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found")).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(f.matching(), nil)
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(f.minedChildMeta(), nil)
+	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).
+		Return(&meta.Data{BlockIDs: []uint32{f.blockID}, BlockHeights: []uint32{f.blockHeight}}, nil)
+
+	var heights []uint32
+
+	store.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { heights = append(heights, args.Get(2).(uint32)) }).
+		Return(&meta.Data{}, []*utxo.Spend{}, nil).Times(3)
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomeRepaired, res.Outcome, res.Detail)
+	require.Equal(t, []uint32{f.blockHeight, f.blockHeight, f.blockHeight + 1}, heights, "create, then the replays by height")
+}
+
+// A spender's record can name blocks that are not on our chain. Its spend is replayed at
+// the height of the block that is, and at our tip when none is, because it is then unmined.
+func TestSpenderReplayHeight(t *testing.T) {
+	f := newFixture(t)
+	store := new(utxo.MockUtxostore)
+
+	chain := &blockchain.Mock{}
+	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{7}).Return(false, nil)
+	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{8}).Return(true, nil)
+	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{9}).Return(false, errors.NewServiceError("unavailable"))
+
+	r, _ := newRepairer(t, store, chain, "http://peer", Options{})
+
+	tests := []struct {
+		name    string
+		local   *meta.Data
+		want    uint32
+		wantErr string
+	}{
+		{"unmined", &meta.Data{}, 0, ""},
+		{"fork block then our block", &meta.Data{BlockIDs: []uint32{7, 8}, BlockHeights: []uint32{100, 101}}, 101, ""},
+		{"fork block only", &meta.Data{BlockIDs: []uint32{7}, BlockHeights: []uint32{100}}, 0, ""},
+		{"heights missing", &meta.Data{BlockIDs: []uint32{8}}, 0, "0 block heights for 1 blocks"},
+		{"chain check fails", &meta.Data{BlockIDs: []uint32{9}, BlockHeights: []uint32{100}}, 0, "unavailable"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := r.minedHeight(context.Background(), *f.minedChild.TxIDChainHash(), tt.local)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
 }
 
 // The read-back is the last line of defence: a store that ends up with a spent output
@@ -561,7 +634,7 @@ func TestReplayFailureRollsBack(t *testing.T) {
 
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).Return(&meta.Data{}, nil, nil).Once()
-	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), currentHeight, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Maybe()
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), f.blockHeight+1, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Maybe()
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.unminedChild.TxID()), currentHeight, mock.Anything).
 		Return(nil, nil, errors.NewStorageError("DEVICE_OVERLOAD")).Maybe()
 	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Return(nil).Once()
@@ -599,7 +672,7 @@ func TestInconsistentSpenderIsReportedAndRolledBack(t *testing.T) {
 
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).Return(&meta.Data{}, nil, nil).Once()
-	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), currentHeight, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Maybe()
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), f.blockHeight+1, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Maybe()
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.unminedChild.TxID()), currentHeight, mock.Anything).
 		Return(nil, nil, errors.NewUtxoSpentError(parentHash, 1, chainhash.Hash{}, spend.NewSpendingData(&chainhash.Hash{0xff}, 0))).Maybe()
 	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Return(nil).Once()
@@ -1645,7 +1718,7 @@ func TestCreateTxExistsIsNotRolledBack(t *testing.T) {
 func unheldUnminedChildStore(f *fixture) *utxo.MockUtxostore {
 	store := baseStore()
 	store.On("Get", mock.Anything, hashPtr(*f.parent.TxIDChainHash()), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found")).Once()
-	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{BlockIDs: []uint32{f.blockID + 1}}, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(f.minedChildMeta(), nil)
 	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
 
 	return store
@@ -1656,14 +1729,13 @@ func unheldUnminedChildStore(f *fixture) *utxo.MockUtxostore {
 func TestUnheldOffChainSpenderLeavesOutputUnspent(t *testing.T) {
 	f := newFixture(t)
 	parentHash := *f.parent.TxIDChainHash()
-	currentHeight := f.blockHeight + 1500
 
 	p := f.peer(f.spentItems())
 	p.metas[f.unminedChild.TxID()] = unminedMeta()
 
 	store := unheldUnminedChildStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).Return(&meta.Data{}, nil, nil).Once()
-	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), currentHeight, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Once()
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), f.blockHeight+1, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Once()
 
 	rebuilt := f.matching()
 	rebuilt.SpendingDatas[1] = nil
@@ -1819,7 +1891,7 @@ func TestLocalConflictingSpenderIsRefused(t *testing.T) {
 
 	store := baseStore()
 	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found")).Once()
-	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{BlockIDs: []uint32{f.blockID + 1}}, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(f.minedChildMeta(), nil)
 	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{Conflicting: true}, nil)
 
 	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
@@ -1862,7 +1934,7 @@ func TestAlreadyPresentWithOffChainSpendLeftUnspentMatches(t *testing.T) {
 
 	store := baseStore()
 	store.On("Get", mock.Anything, hashPtr(*f.parent.TxIDChainHash()), mock.Anything).Return(rebuilt, nil)
-	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{BlockIDs: []uint32{f.blockID + 1}}, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(f.minedChildMeta(), nil)
 	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
 
 	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}})
@@ -1893,7 +1965,8 @@ func TestCreateHeightComesFromTheMainChainEntry(t *testing.T) {
 
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).Return(&meta.Data{}, nil, nil).Once()
-	store.On("SpendAndCreate", mock.Anything, mock.Anything, currentHeight, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Twice()
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), f.blockHeight+1, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Once()
+	store.On("SpendAndCreate", mock.Anything, txWithID(f.unminedChild.TxID()), currentHeight, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Once()
 	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(f.matching(), nil)
 
 	r, _ := newRepairer(t, store, chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
@@ -2472,6 +2545,10 @@ func TestIntegration_RepairRestoresPrunedParentExactly(t *testing.T) {
 		require.Equal(t, before[bin.String()], after[bin.String()], "bin %s must be restored exactly", bin)
 	}
 
+	// The mined child's spend keeps its original height. The unmined child's is our tip.
+	require.Equal(t, []uint32{f.blockHeight + 1, f.blockHeight + 1}, spendHeights(t, before))
+	require.Equal(t, []uint32{f.blockHeight + 1, f.blockHeight + tipAbove}, spendHeights(t, after))
+
 	require.Nil(t, after[fields.UnminedSince.String()], "a rebuilt mined parent must not look unmined")
 
 	// The parent has a local unmined child, so it is preserved from the pruner.
@@ -2496,6 +2573,29 @@ func TestIntegration_RepairRestoresPrunedParentExactly(t *testing.T) {
 	report, err = r2.Run(ctx)
 	require.NoError(t, err)
 	require.Equal(t, OutcomeAlreadyPresent, report.Results[0].Outcome, report.Results[0].Detail)
+
+	// The mined child is pruned later. The store refuses its re-broadcast by the age of the
+	// recorded spend, so a replay stamped with our tip would let it back in as unmined.
+	require.NoError(t, store.Delete(ctx, f.minedChild.TxIDChainHash()))
+	_, _, err = store.SpendAndCreate(ctx, f.minedChild, f.blockHeight+tipAbove+1)
+	require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+	_, err = store.Get(ctx, f.minedChild.TxIDChainHash(), fields.BlockIDs)
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "the pruned child must not come back")
+}
+
+// spendHeights decodes the spendHeights bin: four little-endian bytes per output.
+func spendHeights(t *testing.T, bins aerospike.BinMap) []uint32 {
+	t.Helper()
+
+	raw, ok := bins[fields.SpendHeights.String()].([]byte)
+	require.True(t, ok, "spendHeights bin is %T", bins[fields.SpendHeights.String()])
+
+	heights := make([]uint32, 0, len(raw)/4)
+	for i := 0; i+4 <= len(raw); i += 4 {
+		heights = append(heights, binary.LittleEndian.Uint32(raw[i:]))
+	}
+
+	return heights
 }
 
 // TestIntegration_RepairRestoresPaginatedParent covers a parent whose outputs span the

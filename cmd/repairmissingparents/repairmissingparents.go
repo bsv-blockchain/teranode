@@ -26,6 +26,7 @@ package repairmissingparents
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -280,11 +281,18 @@ type plan struct {
 	tx           *bt.Tx
 	minedInfos   []utxo.MinedBlockInfo
 	createHeight uint32
-	spenders     []*bt.Tx
+	spenders     []replay
 	stale        []*aerospike.Key
 	// deletedChildren are the outputs whose spender the pruner deleted here; the
 	// spender is added to the record's deletedChildren after the replay.
 	deletedChildren []PlannedSpend
+}
+
+// replay is one spender whose spends of the parent are written after the create. height is
+// that of the spender's block on our chain, or zero when it is unmined here.
+type replay struct {
+	tx     *bt.Tx
+	height uint32
 }
 
 // Run plans every parent first, prints the plan, and then writes only the parents
@@ -696,7 +704,8 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 		}
 	}
 
-	if err := r.dropOffChainSpends(ctx, &p.res); err != nil {
+	unheld, err := r.dropOffChainSpends(ctx, &p.res)
+	if err != nil {
 		p.res.Outcome, p.res.Detail = OutcomeFailed, err.Error()
 		return p, nil
 	}
@@ -714,7 +723,7 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 		return p, nil
 	}
 
-	sp, outcome, err := r.checkSpenders(ctx, view.tx, p.res.Spends)
+	sp, outcome, err := r.checkSpenders(ctx, view.tx, p.res.Spends, unheld)
 	more := sp.more
 
 	if err != nil {
@@ -800,11 +809,19 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 	}
 
 	for _, spender := range p.spenders {
+		// The spend height decides later whether a re-broadcast of a pruned spender is
+		// refused as history (utxo.IsHistoricalSpend), so a mined spender is replayed at the
+		// height of its block. Stamping it with our tip would make an old spend look young.
+		height := spender.height
+		if height == 0 {
+			height = currentHeight
+		}
+
 		// WithSpendOnly spends every input of the spender. checkSpenders proved that each
 		// input outside this parent is already recorded as spent by this spender (an
 		// idempotent re-spend) or belongs to an absent parent of a spender we hold (the
 		// store's already-blessed fallback), so only this parent's outputs change.
-		_, _, err := r.store.SpendAndCreate(ctx, spender, currentHeight, utxo.WithSpendOnly())
+		_, _, err := r.store.SpendAndCreate(ctx, spender.tx, height, utxo.WithSpendOnly())
 		if err == nil {
 			continue
 		}
@@ -814,7 +831,7 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 			outcome = OutcomeInconsistentSpender
 		}
 
-		return fail(outcome, "spend by %s: %v", spender.TxID(), err)
+		return fail(outcome, "spend by %s: %v", spender.tx.TxID(), err)
 	}
 
 	if err := r.markDeletedChildren(parent, p.deletedChildren); err != nil {
@@ -1125,9 +1142,11 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 // output is rebuilt unspent, which is what this node would hold had it never lost the
 // parent; a block that mines the spender later writes the spend through validation.
 // Replaying it instead would record a spender this store does not contain, which
-// breaks conflict resolution when our chain mines a competitor.
-func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
+// breaks conflict resolution when our chain mines a competitor. It returns the height of
+// the block on our chain that mined each kept spender that is not held here.
+func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[chainhash.Hash]uint32, error) {
 	dropped := make(map[chainhash.Hash]bool)
+	unheld := make(map[chainhash.Hash]uint32)
 
 	for _, s := range res.Spends {
 		if _, seen := dropped[s.Spender]; seen {
@@ -1136,7 +1155,7 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
 
 		local, err := r.lookup(ctx, s.Spender, fields.BlockIDs)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		if local != nil {
@@ -1144,12 +1163,16 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
 			continue
 		}
 
-		onChain, err := r.spenderOnOurChain(ctx, s.Spender)
+		height, onChain, err := r.spenderOnOurChain(ctx, s.Spender)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		dropped[s.Spender] = !onChain
+
+		if onChain {
+			unheld[s.Spender] = height
+		}
 	}
 
 	kept := make([]PlannedSpend, 0, len(res.Spends))
@@ -1165,7 +1188,7 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
 
 	res.Spends = kept
 
-	return nil
+	return unheld, nil
 }
 
 // spenderOnOurChain asks the peer where the spender is mined and checks every block it
@@ -1175,20 +1198,20 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) error {
 // reported blocks are all unknown, invalid or off our chain here, is not on our chain.
 // A block the peer could not name, or a lookup that fails, leaves the question open
 // unless another block is on our chain, and is an error, because a wrong "no" would
-// rebuild a spent output as unspent.
-func (r *Repairer) spenderOnOurChain(ctx context.Context, spender chainhash.Hash) (bool, error) {
+// rebuild a spent output as unspent. It returns the height of the block on our chain.
+func (r *Repairer) spenderOnOurChain(ctx context.Context, spender chainhash.Hash) (uint32, bool, error) {
 	pm, err := r.peer.GetTxMeta(ctx, &spender)
 	if err != nil {
-		return false, errors.NewProcessingError("txmeta of spender %s", spender.String(), err)
+		return 0, false, errors.NewProcessingError("txmeta of spender %s", spender.String(), err)
 	}
 
 	n := len(pm.BlockHeights)
 	if n == 0 {
-		return false, nil
+		return 0, false, nil
 	}
 
 	if len(pm.BlockHashes) != n {
-		return false, errors.NewProcessingError("cannot place spender %s on a chain: peer returned %d block hashes for %d heights", spender.String(), len(pm.BlockHashes), n)
+		return 0, false, errors.NewProcessingError("cannot place spender %s on a chain: peer returned %d block hashes for %d heights", spender.String(), len(pm.BlockHashes), n)
 	}
 
 	var undetermined []string
@@ -1210,20 +1233,41 @@ func (r *Repairer) spenderOnOurChain(ctx context.Context, spender chainhash.Hash
 		}
 
 		if reason == "" && info != nil {
-			return true, nil
+			return info.BlockHeight, true, nil
 		}
 	}
 
 	if len(undetermined) > 0 {
-		return false, errors.NewProcessingError("cannot place spender %s on a chain: %s", spender.String(), strings.Join(undetermined, "; "))
+		return 0, false, errors.NewProcessingError("cannot place spender %s on a chain: %s", spender.String(), strings.Join(undetermined, "; "))
 	}
 
-	return false, nil
+	return 0, false, nil
+}
+
+// minedHeight returns the height of the block on our current chain that mined a spender
+// held here, or zero when none of its blocks is on our chain.
+func (r *Repairer) minedHeight(ctx context.Context, spender chainhash.Hash, local *meta.Data) (uint32, error) {
+	if len(local.BlockHeights) != len(local.BlockIDs) {
+		return 0, errors.NewProcessingError("spender %s is stored with %d block heights for %d blocks", spender.String(), len(local.BlockHeights), len(local.BlockIDs))
+	}
+
+	for i, id := range local.BlockIDs {
+		onChain, err := r.chain.CheckBlockIsInCurrentChain(ctx, []uint32{id})
+		if err != nil {
+			return 0, errors.NewServiceError("check block %d of spender %s is on our current chain", id, spender.String(), err)
+		}
+
+		if onChain {
+			return local.BlockHeights[i], nil
+		}
+	}
+
+	return 0, nil
 }
 
 // spenderPlan is how the spenders of one parent are written.
 type spenderPlan struct {
-	replay          []*bt.Tx
+	replay          []replay
 	deletedChildren []PlannedSpend
 	more            []chainhash.Hash
 }
@@ -1238,11 +1282,11 @@ type spenderPlan struct {
 //
 // A spender that is not held here reaches this point only when it is mined on our
 // chain (dropOffChainSpends removed the rest), so the pruner deleted it. Its spend is
-// replayed and it is recorded as a deleted child, as the pruner would have, so a
-// re-broadcast of it is refused. That is possible only when every input of it is on
+// replayed and it is recorded as a deleted child, so a re-broadcast of it is refused
+// whatever the age of the spend. That is possible only when every input of it is on
 // this parent: on a surviving other parent the store refuses the re-spend of a deleted
 // child, and on a pruned one it cannot find the parent. Such a parent is refused.
-func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []PlannedSpend) (spenderPlan, Outcome, error) {
+func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []PlannedSpend, unheld map[chainhash.Hash]uint32) (spenderPlan, Outcome, error) {
 	parent := *parentTx.TxIDChainHash()
 	sp := spenderPlan{more: make([]chainhash.Hash, 0)}
 
@@ -1274,7 +1318,7 @@ func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []
 			return sp, OutcomeFailed, errors.NewProcessingError("spender %s from peer is not extended; cannot compute utxo hashes", spenderHash.String())
 		}
 
-		local, err := r.lookup(ctx, spenderHash, fields.BlockIDs, fields.Conflicting)
+		local, err := r.lookup(ctx, spenderHash, fields.BlockIDs, fields.BlockHeights, fields.Conflicting)
 		if err != nil {
 			return sp, OutcomeFailed, err
 		}
@@ -1283,7 +1327,14 @@ func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []
 			return sp, OutcomeLocalSpendConflict, errors.NewProcessingError("spender %s of output %d is held here as conflicting; another spender won on our chain, so its spend is not replayed", spenderHash.String(), s.Vout)
 		}
 
-		if local == nil {
+		height := unheld[spenderHash]
+
+		if local != nil {
+			height, err = r.minedHeight(ctx, spenderHash, local)
+			if err != nil {
+				return sp, OutcomeFailed, err
+			}
+		} else {
 			if outcome, err := r.checkPrunedSpender(parent, spenderHash, tx); err != nil {
 				return sp, outcome, err
 			}
@@ -1338,8 +1389,12 @@ func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []
 			return sp, OutcomeUnsafeSpender, errors.NewProcessingError("peer records %d outputs as spent by %s, but it spends %d of them", perSpender[spenderHash], spenderHash.String(), matched)
 		}
 
-		sp.replay = append(sp.replay, tx)
+		sp.replay = append(sp.replay, replay{tx: tx, height: height})
 	}
+
+	// The last spend stamps the parent's delete-at-height, so it must be the highest one.
+	// An unmined spender is replayed at our tip: its height zero wraps, which sorts it last.
+	slices.SortStableFunc(sp.replay, func(a, b replay) int { return cmp.Compare(a.height-1, b.height-1) })
 
 	return sp, "", nil
 }
@@ -1514,8 +1569,9 @@ func containsBlocks(got *meta.Data, planned Result) error {
 }
 
 // markDeletedChildren records each pruned spender in the deletedChildren bin of the
-// record that holds the output it spent, as the pruner does when it deletes a child,
-// and reads it back. The store then refuses a re-broadcast of that spender.
+// record that holds the output it spent, and reads it back. The store then refuses a
+// re-broadcast of that spender. The pruner writes no such marker: the store refuses its
+// replays by the age of the recorded spend, which a recently mined spender does not have.
 func (r *Repairer) markDeletedChildren(parent chainhash.Hash, children []PlannedSpend) error {
 	if len(children) == 0 {
 		return nil
