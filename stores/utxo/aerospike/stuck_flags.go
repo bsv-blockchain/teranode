@@ -136,7 +136,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 			recordFence = fence
 		}
 
-		if err = s.clearStuckRecord(hash, record, lockExpiry, recordFence); err != nil {
+		if err = s.clearStuckRecord(hash, record, lockExpiry, recordFence, state.LanePosition); err != nil {
 			return state, cleared, err
 		}
 
@@ -414,7 +414,8 @@ func (s *Store) rawDataMissing(ctx context.Context, hash chainhash.Hash) (bool, 
 // leaves it, and creating is deleted, as clearCreatingFlag does. The write expects the generation of
 // that read and, when fence is set, a record it matches; a write that finds another generation, a
 // record the fence rejects or no record returns *utxo.StuckFlagsChangedError. The write gives up by lockExpiry, when the creation lock may be gone.
-func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time, fence *aerospike.Expression) error {
+// A page whose creating is cleared also takes the master's lane position, as clearCreatingFlag gives it.
+func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecord, lockExpiry time.Time, fence *aerospike.Expression, masterPosition uint64) error {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&hash, record.Index))
 	if err != nil {
 		return errors.NewProcessingError("[StuckFlags][%s] record %d key", hash.String(), record.Index, err)
@@ -427,13 +428,17 @@ func (s *Store) clearStuckRecord(hash chainhash.Hash, record utxo.StuckFlagRecor
 
 	policy.FilterExpression = fence
 
-	ops := make([]*aerospike.Operation, 0, 2)
+	ops := make([]*aerospike.Operation, 0, 3)
 	if record.Locked {
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false)))
 	}
 
 	if record.Creating {
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)))
+
+		if record.Index > 0 && masterPosition != lane.None {
+			ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(masterPosition))))))
+		}
 	}
 
 	operate := s.client.Operate

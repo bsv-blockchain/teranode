@@ -146,6 +146,38 @@ func (s *Store) RestoreBatchOperate() {
 	s.batchOperateFn = nil
 }
 
+// FailMasterRead makes the master reads that find the lane position for the pages fail.
+// RestoreMasterRead undoes it.
+func (s *Store) FailMasterRead() {
+	s.masterReadFn = func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error) {
+		return nil, aerospike.ErrTimeout
+	}
+}
+
+// MissMasterRead makes the master reads of the default read mode answer not found, as one replica
+// can for a record that exists while the cluster migrates. RestoreMasterRead undoes it.
+func (s *Store) MissMasterRead() {
+	s.masterReadFn = func(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+		if policy.ReadModeAP == aerospike.ReadModeAPAll {
+			return s.client.Get(policy, key, bins...)
+		}
+
+		return nil, aerospike.ErrKeyNotFound
+	}
+}
+
+// LoseMasterRead makes every master read answer not found. RestoreMasterRead undoes it.
+func (s *Store) LoseMasterRead() {
+	s.masterReadFn = func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error) {
+		return nil, aerospike.ErrKeyNotFound
+	}
+}
+
+// RestoreMasterRead removes the override of the master reads.
+func (s *Store) RestoreMasterRead() {
+	s.masterReadFn = nil
+}
+
 // SetBatcherWait sets how long a submitter waits for a batcher to deliver.
 func (s *Store) SetBatcherWait(d time.Duration) {
 	s.batcherWait = d

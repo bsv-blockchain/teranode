@@ -157,23 +157,43 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 	return (n + s.utxoBatchSize - 1) / s.utxoBatchSize
 }
 
-// masterLanePosition is the lane position of the master record of txHash, lane.None when the
-// record has none or cannot be read. The finalize of a paginated record writes it onto the pages it
-// clears, so a page holds the position of its master before it can be spent. A failed read gives
-// the pages none, as a clear by another attempt does, and is logged: the pages of that record keep
-// no position and no later clear writes one, because a clear of a record that is already final is
-// filtered out.
-//
-// It reads nothing while the store has no lane position source, where no record it writes carries
-// a position, so the finalize of a paginated record costs what it did before lane positions.
-func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) uint64 {
-	if !s.LanePositionsOn() {
-		return lane.None
+// getMaster reads a master record, asking every replica before it answers not found: one replica
+// can miss a record that exists while the cluster migrates, and pages cleared on a miss get no
+// lane position later.
+func (s *Store) getMaster(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
 	}
 
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
-	if err != nil {
-		return lane.None
+	rec, err := get(policy, key, bins...)
+	if err != nil && isKeyNotFound(err) {
+		policy.ReadModeAP = aerospike.ReadModeAPAll
+
+		return get(policy, key, bins...)
+	}
+
+	return rec, err
+}
+
+// masterLanePosition is the lane position of the master record of txHash, lane.None when the
+// record has none. A record that no replica holds is ErrTxNotFound. The finalize of a paginated
+// record writes the position onto the pages it clears, so a page holds the position of its master
+// before it can be spent. A read that fails is returned, so the finalize clears nothing and a
+// repeat of it finishes the record: a clear of a record that is already final is filtered out, so
+// no later finalize would give its pages the position.
+//
+// It reads nothing with the migration off and no lane position source, so the finalize of a
+// paginated record costs what it did before lane positions. The source alone does not decide it: a
+// pruner in a process of its own has none, and its sweep finalizes records that hold a position.
+func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) (uint64, error) {
+	if !s.laneShadow() && !s.LanePositionsOn() {
+		return lane.None, nil
+	}
+
+	key, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txHash, 0))
+	if keyErr != nil {
+		return lane.None, errors.NewProcessingError("[FinalizeTransaction][%s] failed to create the master key", txHash.String(), keyErr)
 	}
 
 	policy := util.GetAerospikeReadPolicy(s.settings)
@@ -188,22 +208,24 @@ func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) 
 		}
 	}
 
-	rec, err := s.client.Get(policy, key, fields.LanePosition.String())
+	rec, err := s.getMaster(policy, key, fields.LanePosition.String())
 	if err != nil {
-		s.logger.Warnf("[FinalizeTransaction][%s] the lane position of the master could not be read, its pages are cleared without one: %v", txHash.String(), err)
+		if isKeyNotFound(err) {
+			return lane.None, errors.NewTxNotFoundError("[FinalizeTransaction][%s] the master record was not found on any replica", txHash.String())
+		}
 
-		return lane.None
+		return lane.None, errors.NewStorageError("[FinalizeTransaction][%s] the lane position of the master could not be read, its records are left creating", txHash.String(), err)
 	}
 
 	if rec == nil {
-		return lane.None
+		return lane.None, nil
 	}
 
 	if p, ok := rec.Bins[fields.LanePosition.String()].(int); ok {
-		return lane.FromSigned(int64(p))
+		return lane.FromSigned(int64(p)), nil
 	}
 
-	return lane.None
+	return lane.None, nil
 }
 
 // removeUnminedSinceIfMinedOp returns the master-record write that removes unminedSince
@@ -267,7 +289,16 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 			// master last) so the master's creating flag stays the atomic completion
 			// indicator, exactly as at create time.
 			hash := item.tx.TxIDChainHash()
-			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, s.masterLanePosition(item.ctx, hash), item.attempt, item.lease))
+
+			pageLanePosition, err := s.masterLanePosition(item.ctx, hash)
+			if err != nil {
+				item.complete(err)
+
+				continue
+			}
+
+			item.complete(s.clearCreatingFlag(item.ctx, hash, numRecords, pageLanePosition, item.attempt, item.lease))
+
 			continue
 		}
 

@@ -292,7 +292,7 @@ func (s *Store) laneShadow() bool {
 // (pruner/lane_gate.go). The spend, unspend, setConflicting and incrementSpentExtraRecs calls send
 // it as a trailing true only then, so at off and shadow they send exactly what they did, and a
 // server that predates the argument keeps the mined test. The start-up probe logs that as an error
-// for the one server its probe key reaches; others in the cluster are not checked (reportLanesDAH).
+// for each node it probes and does not refuse to open for it (requireLaneSlotsOnEveryNode).
 func (s *Store) lanesDAH() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 }

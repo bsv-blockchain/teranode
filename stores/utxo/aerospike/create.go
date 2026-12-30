@@ -1223,9 +1223,9 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
-	// The lane position goes on the master record here. A page record gets it later, in the write
-	// that clears its creating bin (clearCreatingFlag), and only from the create that wrote the
-	// master, so a page never holds a position other than the master's. lane.None writes no bin,
+	// The lane position goes on the master record here. A page record gets the master's later, in the
+	// write that clears its creating bin (clearCreatingFlag, clearStuckRecord); the mined write's own
+	// clear gives it none. lane.None writes no bin,
 	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
@@ -1756,10 +1756,19 @@ func (s *Store) storeExternallyWithLock(
 			s.logger.Warnf("[%s] Transaction %s exists but its child records could not be given the token of its master: %v", funcName, bItem.txHash, alignErr)
 		}
 
-		if masterToken := s.masterAttempt(bItem.txHash); len(masterToken) == 0 {
-			// The master is another attempt's, so this one does not know its lane position: the
-			// pages it clears get none.
-			clearErr := unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), lane.None, masterToken, nil))
+		// This call did not write the master, so the pages it clears take the position the master
+		// holds, from the same read as its token.
+		master, readErr := s.recoveryMasterState(bItem.txHash)
+		if len(master.attempt) == 0 {
+			var clearErr error
+
+			if readErr != nil && s.laneShadow() && len(binsToStore) > 1 {
+				// A page cleared without a position gets none later, so nothing is cleared.
+				clearErr = errors.NewStorageError("[%s] the lane position of the master of %s could not be read", funcName, bItem.txHash, readErr)
+			} else {
+				clearErr = unlessAlreadyFinal(s.clearCreatingFlag(context.Background(), bItem.txHash, len(binsToStore), master.lanePosition, master.attempt, nil))
+			}
+
 			if clearErr != nil {
 				// A mined create's caller may read ErrTxExists as done: the seeder and
 				// block assembly's coinbase store do. See creatingNotClearedError.
@@ -2072,7 +2081,7 @@ func (s *Store) ensureCreatingBin(bins []*aerospike.Bin, creating bool) []*aeros
 //
 // A pageLanePosition other than lane.None is written onto each page record in the same write, so
 // a page holds the master's position before it can be spent. A create that wrote the master passes
-// its own position, and a finalize reads the position from the master.
+// its own position; the recovery of a duplicate create and a finalize read it from the master.
 func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, numRecords int, pageLanePosition uint64, attempt, lease []byte) error {
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
@@ -2401,21 +2410,22 @@ func (s *Store) masterRollingBack(txHash *chainhash.Hash) bool {
 	return getErr == nil && state.rollingBack
 }
 
-// masterAttempt returns the token of the attempt that wrote the master record of txHash, nil
-// when the record is absent, unreadable or carries none. The recovery of a duplicate create
-// completes whatever attempt wrote the records it finds, so it clears under that token.
-func (s *Store) masterAttempt(txHash *chainhash.Hash) []byte {
+// recoveryMasterState reads the master record of txHash for the recovery of a duplicate create,
+// which completes whatever attempt wrote the records it finds: it clears under that attempt's
+// token, nil when the record carries none. The state is zero when the read fails, and when no
+// replica holds the record, which is a storage error.
+func (s *Store) recoveryMasterState(txHash *chainhash.Hash) (creatingState, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if err != nil {
-		return nil
+		return creatingState{}, err
 	}
 
-	state, getErr := s.readCreatingState(key)
-	if getErr != nil {
-		return nil
+	state, getErr := s.readCreatingStateWith(s.getMaster, key)
+	if getErr == nil && state.absent {
+		return creatingState{}, errors.NewStorageError("the master of tx %s was not found on any replica", txHash.String())
 	}
 
-	return state.attempt
+	return state, getErr
 }
 
 // refuseForeignMaster returns ErrTxNotFound when the master record of txHash is rolling back or
