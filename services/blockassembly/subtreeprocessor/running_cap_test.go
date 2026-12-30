@@ -1868,6 +1868,81 @@ func TestRunningCapAtLanesJudgesOnBlockAssemblysChainNotTheIndexTip(t *testing.T
 	require.NotContains(t, f.stp.capDropped, stuck)
 }
 
+// At lanes a block can mine a record after the cap judged it unmined and before the store locks it.
+// The move onto that block unlocks it and keeps it out of the pool, for each lock of a drop the cap
+// keeps. A drop over the cap that expires is forgotten still locked, and has no row here.
+func TestRunningCapAtLanesTheMoveUnlocksARecordMinedAsTheLockLands(t *testing.T) {
+	target, root := capTxHash("target"), capTxHash("target-root")
+
+	// expired drops target a full retention below the cap published for block assembly's block
+	expired := func(_ *testing.T, fixture *capFixture) {
+		fixture.stp.RecordReloadCap(capTestTip-1-capTestKeep, fixture.testCap(), capDropsAt(capFreshPosition, target))
+		fixture.stp.RecordReloadCap(capTestTip-1, fixture.testCap(), nil)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// add leaves target where the next block's cap pass locks it
+		add func(*testing.T, *capFixture)
+		// lockCall is the LockUnmined call, counted from 1, that locks target
+		lockCall int
+		// mines is what the racing block mines, and rows the lane positions those take
+		mines []chainhash.Hash
+		rows  []uint64
+	}{
+		{"over the cap", func(t *testing.T, fixture *capFixture) {
+			fixture.pool(t, capTx{target, capTxHash("target-parent"), capOverPosition})
+		}, 1, []chainhash.Hash{target}, []uint64{capOverPosition}},
+		{"a pooled descendant", func(t *testing.T, fixture *capFixture) {
+			fixture.pool(t, capTx{root, capTxHash("root-parent"), capOverPosition}, capTx{target, root, capFreshPosition})
+		}, 2, []chainhash.Hash{root, target}, []uint64{capOverPosition, capFreshPosition}},
+		{"an arrival", func(t *testing.T, fixture *capFixture) {
+			require.Empty(t, fixture.filter(capTx{target, capTxHash("target-parent"), capOverPosition}))
+		}, 1, []chainhash.Hash{target}, []uint64{capOverPosition}},
+		{"an expired drop not over the cap", expired, 1, []chainhash.Hash{target}, []uint64{capFreshPosition}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCapFixtureAt(t, "lanes")
+			tc.add(t, fixture)
+
+			before := fixture.block(t, capTestTip, 2, capTxHash("mined-1"))
+			fixture.indexLags = true
+			mining := fixture.block(t, capTestTip+1, 3, tc.mines...)
+
+			// the racing block's rows reach the index after the judge answered and before the lock
+			calls := 0
+			fixture.store.onLock = func() {
+				calls++
+				if calls != tc.lockCall {
+					return
+				}
+
+				require.False(t, fixture.store.isLocked(target), "not locked yet as the rows land")
+				fixture.indexBlock(t, mining.Header, tc.rows...)
+			}
+
+			fixture.moveForward(t, before)
+
+			view, loaded := fixture.laneIdx.Snapshot().ViewFrom(*mining.Header.Hash())
+			require.True(t, loaded, "the rows landed")
+			require.True(t, view.Lookup(tc.rows[len(tc.rows)-1]).Mined, "the racing block mines target")
+			require.True(t, fixture.store.isLocked(target), "judged unmined, so the lock landed")
+
+			fixture.moveForward(t, mining)
+
+			require.False(t, fixture.store.isLocked(target), "target unlocked by the move onto the block that mined it")
+			fixture.requireInPool(t, false, target)
+			require.NotContains(t, fixture.stp.capDropped, target)
+
+			for _, hash := range tc.mines {
+				require.False(t, fixture.store.isLocked(hash), "%s unlocked by the move onto the block that mined it", hash)
+				fixture.requireInPool(t, false, hash)
+				require.NotContains(t, fixture.stp.capDropped, hash)
+			}
+		})
+	}
+}
+
 // At lanes a dropped hash is judged by the lane index at expiry and on arrival: one a block of block
 // assembly's chain mined is forgotten and unlocked, as the block's mined write unlocks it below lanes,
 // and one the index cannot judge is kept. A queued unlock runs with no cap published too.

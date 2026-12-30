@@ -189,7 +189,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "pruner",
 			Name:      "creating_sweep_handoff_pending",
-			Help:      "Records the creating sweep rolled forward whose announce to block assembly or unlock is still owed; they stay locked until a later pass or a block assembly reload completes them",
+			Help:      "Records the creating sweep rolled forward whose announce to block assembly or unlock is still owed; one that was locked stays so while it is on this list",
 		},
 	)
 
@@ -198,7 +198,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "pruner",
 			Name:      "creating_sweep_handoff_dropped_total",
-			Help:      "Records dropped from the full retry list of the creating sweep; block assembly's reload at start or reset still announces and unlocks them",
+			Help:      "Records dropped from the full retry list of the creating sweep; they are left to a block assembly reload, which at lanes can leave them as they are",
 		},
 	)
 

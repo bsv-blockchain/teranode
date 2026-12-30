@@ -55,6 +55,10 @@ type SpendAndCreateMultiResult struct {
 	// MultiTxFailed see SpendAndCreate's contract.
 	Spends []*Spend
 	Err    error
+	// RolledForward is set on a MultiTxExisted result when this call's SpendAndCreate completed the
+	// half-created record it found (IsRolledForward), so the caller owns its hand-off. A record a
+	// below-checkpoint list's spend wave completes is not marked.
+	RolledForward bool
 }
 
 const spendAndCreateMultiRefusedKey = "spend_and_create_multi_refused"
@@ -451,7 +455,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 		case err == nil:
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md, Spends: spends}
 		case errors.Is(err, errors.ErrTxExists):
-			results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
+			results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends, RolledForward: IsRolledForward(err)}
 		default:
 			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
 		}

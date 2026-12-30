@@ -1755,9 +1755,10 @@ func (s *Store) readCreatingRecords(ctx context.Context, hashes []*chainhash.Has
 // follows applies to it as to any final record. The roll-forward completes no record as conflicting
 // that carries the markOwed stamp or a block ID, so that answer comes only for a block off the
 // longest chain. For a stamped record the roll-forward returns a retryable error and the record
-// stays creating.
+// stays creating. At lanes a locked record that this call completed is unlocked here, and an unlock
+// that fails is returned as a storage error.
 func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingRecord, blockHeight uint32) error {
-	md, err := s.Get(ctx, &rec.hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.BlockIDs, fields.BlockHeights)
+	md, err := s.Get(ctx, &rec.hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.BlockIDs, fields.BlockHeights, fields.Locked)
 	if err != nil {
 		if errors.Is(err, errors.ErrTxNotFound) {
 			return nil
@@ -1793,8 +1794,22 @@ func (s *Store) rollForwardCreatingRecord(ctx context.Context, rec *creatingReco
 	// WithIgnoreLocked: a mined tx's parents may still be locked (e.g. their own
 	// create-first tentative lock); the roll-forward completes an already-committed
 	// spend, so a locked parent must not fail-close setMined for the whole block.
-	if _, _, err := utxo.RollForwardCreating(ctx, s.logger, s, md.Tx, md.Attempt, height, utxo.WithIgnoreLocked(true)); err != nil && !utxo.IsEndedConflicting(err) {
+	_, completed, err := utxo.RollForwardCreating(ctx, s.logger, s, md.Tx, md.Attempt, height, utxo.WithIgnoreLocked(true))
+	if err != nil && !utxo.IsEndedConflicting(err) {
 		return errors.NewProcessingError("[setMined] create-first pre-flight: roll-forward of %s failed", rec.hash.String(), err)
+	}
+
+	// At lanes the mark on the longest chain writes nothing, so it unlocks nothing. The unlock comes
+	// after the roll-forward, because a record that could not be completed may still have to be
+	// announced to block assembly, and must keep its lock until then.
+	if err == nil && completed && md.Locked && s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		// Nothing selects the record again, so the unlock runs even when the caller's context has ended.
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
+		defer cancel()
+
+		if err = s.SetLocked(unlockCtx, []chainhash.Hash{rec.hash}, false); err != nil {
+			return errors.NewStorageError("[setMined] create-first pre-flight: unlock of %s failed", rec.hash.String(), err)
+		}
 	}
 
 	return nil

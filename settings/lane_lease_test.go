@@ -316,6 +316,7 @@ var oldMinedStateReaders = map[string]string{
 	"services/legacy/rebroadcast.go: lookupRebroadcasts": branched,
 
 	"services/pruner/creating_sweep.go: Server.completeBlockOwned":         laterChange,
+	"services/pruner/creating_sweep.go: Server.newHandOff":                 laterChange,
 	"services/pruner/creating_sweep.go: Server.resumeHandOff":              laterChange,
 	"services/pruner/creating_sweep.go: Server.sweepCreatingTxs":           laterChange,
 	"services/pruner/creating_sweep.go: Server.unminedParentLanePositions": laterChange,

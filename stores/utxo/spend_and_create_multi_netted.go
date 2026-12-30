@@ -695,7 +695,7 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 	case errors.Is(err, errors.ErrTxExists):
 		// The record already exists (propagation, a sibling block, or an earlier attempt).
 		// SpendAndCreate leaves the spends in place.
-		return SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
+		return SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends, RolledForward: IsRolledForward(err)}
 	default:
 		return SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
 	}
