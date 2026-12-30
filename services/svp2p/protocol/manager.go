@@ -228,9 +228,11 @@ type PeerManager struct {
 	// returns.
 	associations map[string]*transport.Association
 
-	// configuredIPs is the IPs each legacy_connect_peers entry stands for, keyed
-	// by the entry. Written by the entry's dialLoop, guarded by mu.
+	// configuredIPs is the IPs each legacy_connect_peers entry stands for, from
+	// its last lookup, and dialedIPs the one its last dial reached, which a lookup
+	// need not repeat. Both are keyed by the entry and guarded by mu.
 	configuredIPs map[string][]net.IP
+	dialedIPs     map[string]net.IP
 
 	// admitMu guards the inbound admission counts. Every accepted connection
 	// holds one reservation from accept until its handler returns, so a silent
@@ -361,6 +363,7 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		outboundDials:   make(map[string]struct{}),
 		inboundByIP:     make(map[string]int),
 		configuredIPs:   make(map[string][]net.IP),
+		dialedIPs:       make(map[string]net.IP),
 		quit:            make(chan struct{}),
 		syncTick:        defaultSyncTick,
 		outboundTick:    defaultOpenConnectionsTick,
@@ -750,11 +753,20 @@ func (m *PeerManager) Start(ctx context.Context, listenAddresses []string) error
 	listeners := append([]net.Listener(nil), m.listeners...)
 	m.mu.Unlock()
 
+	// The accept loops wait for the first lookup of every configured peer, at most
+	// configuredLookupTimeout, or a host configured by name could connect and be
+	// banned before the node knows its IP.
+	var firstLookups sync.WaitGroup
+
+	firstLookups.Add(len(m.tSettings.Legacy.ConnectPeers))
+
 	for _, ln := range listeners {
 		m.wg.Add(1)
 
 		go func(ln net.Listener) {
 			defer m.wg.Done()
+
+			firstLookups.Wait()
 			m.acceptLoop(ctx, ln)
 		}(ln)
 	}
@@ -776,6 +788,10 @@ func (m *PeerManager) Start(ctx context.Context, listenAddresses []string) error
 
 		go func(addr string) {
 			defer m.wg.Done()
+
+			m.resolveConfiguredPeer(ctx, addr)
+			firstLookups.Done()
+
 			m.dialLoop(ctx, addr)
 		}(addr)
 	}
@@ -1012,8 +1028,6 @@ func (m *PeerManager) dialLoop(ctx context.Context, addr string) {
 	delay := dialRetryBase
 
 	for {
-		m.resolveConfiguredPeer(ctx, addr)
-
 		// A ban can expire or be lifted, so a banned peer is looked at again on
 		// the ordinary backoff rather than given up for the life of the node.
 		if m.banList.IsBanned(addr) {
@@ -1052,6 +1066,8 @@ func (m *PeerManager) dialLoop(ctx context.Context, addr string) {
 		if delay > dialRetryMax {
 			delay = dialRetryMax
 		}
+
+		m.resolveConfiguredPeer(ctx, addr)
 	}
 }
 
@@ -1189,7 +1205,10 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 	// enters the list before disconnectHost reads m.peers, so checking after the
 	// insert leaves no gap: either disconnectHost sees this peer, or this sees
 	// the ban. The closed connection ends Run below at once.
-	if m.banList.IsBanned(nc.RemoteAddr().String()) && !m.isBanExempt(nc.RemoteAddr()) {
+	//
+	// isBanExempt is not asked: it keeps a host out of automatic bans, so a ban on
+	// such a host is the operator's.
+	if m.banList.IsBanned(nc.RemoteAddr().String()) {
 		peer.Disconnect("banned while connecting")
 	}
 
@@ -2935,6 +2954,12 @@ func (m *PeerManager) isConfiguredHost(addr net.Addr) bool {
 		}
 	}
 
+	for _, dialed := range m.dialedIPs {
+		if dialed.Equal(ip) {
+			return true
+		}
+	}
+
 	return false
 }
 
@@ -2973,11 +2998,8 @@ func (m *PeerManager) addConfiguredIP(addr string, remote net.Addr) {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if !slices.ContainsFunc(m.configuredIPs[addr], ip.Equal) {
-		m.configuredIPs[addr] = append(slices.Clone(m.configuredIPs[addr]), ip)
-	}
+	m.dialedIPs[addr] = ip
+	m.mu.Unlock()
 }
 
 // DisconnectHost drops every connection of a host or subnet the operator banned.
