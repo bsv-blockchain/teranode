@@ -448,6 +448,82 @@ func TestTxMapReaders_ALastReleaseOvertakenDoesNotEmpty(t *testing.T) {
 	}
 }
 
+// The last release empties the map on a storage worker. What the processor does to the map meanwhile
+// must wait, or that empty could run on a map it has taken back and filled again.
+func TestTxMapReaders_TheProcessorWaitsForARunningEmpty(t *testing.T) {
+	newDisk := func(t *testing.T) *DiskTxMap {
+		t.Helper()
+
+		disk, err := NewDiskTxMap(DiskTxMapOptions{BasePaths: []string{t.TempDir()}})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, disk.Close()) })
+
+		return disk
+	}
+
+	// each row returns the map's readers, and an operation that must wait for their running empty
+	for name, prepare := range map[string]func(t *testing.T) (*txMapReaders, func()){
+		"end": func(*testing.T) (*txMapReaders, func()) {
+			r := &txMapReaders{}
+			return r, r.end
+		},
+		"cancelEmpty": func(*testing.T) (*txMapReaders, func()) {
+			r := &txMapReaders{}
+			return r, r.cancelEmpty
+		},
+		"a later emptyWhenUnused": func(*testing.T) (*txMapReaders, func()) {
+			r := &txMapReaders{}
+			return r, func() { r.emptyWhenUnused(func(bool) {}) }
+		},
+		"SplitTxInpointsMap.Clear": func(*testing.T) (*txMapReaders, func()) {
+			split := NewSplitTxInpointsMap(16)
+			return &split.readers, split.Clear
+		},
+		"DiskTxMap.Clear": func(t *testing.T) (*txMapReaders, func()) {
+			disk := newDisk(t)
+			return &disk.readers, disk.Clear
+		},
+		"DiskTxMap.Close": func(t *testing.T) (*txMapReaders, func()) {
+			disk := newDisk(t)
+			return &disk.readers, func() { _ = disk.Close() }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, operation := prepare(t)
+			hold := r.hold()
+			entered, unblock := make(chan struct{}), make(chan struct{})
+			released, ended := make(chan struct{}), make(chan struct{})
+
+			require.False(t, r.emptyWhenUnused(func(bool) {
+				close(entered)
+				<-unblock
+			}))
+
+			go func() {
+				hold.release()
+				close(released)
+			}()
+
+			<-entered
+
+			go func() {
+				operation()
+				close(ended)
+			}()
+
+			select {
+			case <-ended:
+				t.Error("the operation returned while the deferred empty was still running")
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			close(unblock)
+			<-released
+			<-ended
+		})
+	}
+}
+
 // Releases from storage workers race the processor's moves; run with -race.
 func TestTxMapReaders_ReleasesRaceBlockMoves(t *testing.T) {
 	for _, disk := range []bool{false, true} {
