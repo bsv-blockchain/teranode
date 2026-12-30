@@ -548,7 +548,7 @@ type scoringDispatcher struct {
 func (d *scoringDispatcher) Established(*SyncPeer, wire.ServiceFlag) []wire.Message { return nil }
 
 func (d *scoringDispatcher) Headers(*SyncPeer, *wire.MsgHeaders) ([]wire.Message, int, error) {
-	return nil, 0, nil
+	return nil, d.delta, d.err
 }
 
 func (d *scoringDispatcher) Inv(*SyncPeer, *wire.MsgInv) ([]wire.Message, error) { return nil, nil }
@@ -738,6 +738,33 @@ func TestPeerScoresAPeerFaultBlockBeforeDisconnecting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A headers message that scores and disconnects at once, as a checkpoint
+// mismatch does, must reach the ban before the connection ends.
+func TestPeerScoresAHeadersFaultBeforeDisconnecting(t *testing.T) {
+	banned := make(chan struct{}, 1)
+
+	p, far := newTestPeer(t, time.Hour, time.Hour)
+	p.cfg.Sync = &scoringDispatcher{delta: scoreCheckpoint, err: ErrCheckpointMismatch}
+	p.cfg.BanThreshold = banScoreThreshold
+	p.cfg.OnBanThreshold = func() { banned <- struct{}{} }
+
+	errCh := make(chan error, 1)
+
+	go func() { errCh <- p.Run(context.Background()) }()
+
+	completeHandshake(t, far)
+	far.write(t, wire.NewMsgHeaders())
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, ErrCheckpointMismatch)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer was never disconnected")
+	}
+
+	require.Len(t, banned, 1)
 }
 
 // orderingDispatcher records the order BlockDone is called relative to an

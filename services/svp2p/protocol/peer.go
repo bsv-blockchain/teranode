@@ -1002,12 +1002,13 @@ func (p *Peer) dispatchSync(msg wire.Message, established, firstEstablished bool
 
 		// A disconnect error still leaves the round held by this peer: the
 		// caller drops it, and PeerManager.runPeer drives PeerDisconnected,
-		// which is what releases the sync slot (headersync.go OnHeaders).
-		if err != nil {
-			return err
+		// which is what releases the sync slot (headersync.go OnHeaders). The
+		// score is applied first, or the ban it earns is lost.
+		if scoreErr := p.scoreMisbehavior(delta); scoreErr != nil && err == nil {
+			return scoreErr
 		}
 
-		if err := p.scoreMisbehavior(delta); err != nil {
+		if err != nil {
 			return err
 		}
 

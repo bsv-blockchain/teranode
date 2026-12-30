@@ -58,6 +58,12 @@ const (
 	// nDoS as Misbehaving(pfrom, nDoS, "invalid header received").
 	scoreInvalidHeader = 50
 
+	// CheckIndexAgainstCheckpoint fails a header that does not carry the pinned
+	// hash at a checkpoint height, and one that forks below the last checkpoint,
+	// with state.DoS(100, ..., "checkpoint mismatch") and
+	// state.DoS(100, ..., "bad-fork-prior-to-checkpoint").
+	scoreCheckpoint = 100
+
 	// ContextualCheckBlockHeader fails a header whose nBits is not the value
 	// GetNextWorkRequired demands with
 	// state.DoS(100, ..., REJECT_INVALID, "bad-diffbits"), which
@@ -94,20 +100,17 @@ const (
 )
 
 // ErrCheckpointMismatch reports a header at a checkpoint height whose hash is
-// not the checkpoint hash. Legacy netsync manager.go answers this with
-// DisconnectWithWarning, so the caller must drop the peer rather than score
-// it. It shares ERR_NETWORK_PEER_MALICIOUS with ErrProtocolViolation on
+// not the checkpoint hash. The caller must drop the peer, as legacy netsync
+// manager.go does with DisconnectWithWarning, and apply the score that comes
+// with the error (scoreCheckpoint), as SVNode does. It shares ERR_NETWORK_PEER_MALICIOUS with ErrProtocolViolation on
 // purpose: the teranode errors package matches errors.Is by code, and both
 // sentinels mean the same thing to a caller — disconnect this peer.
 var ErrCheckpointMismatch = errors.New(errors.ERR_NETWORK_PEER_MALICIOUS, "svp2p: header does not match checkpoint")
 
 // ErrCheckpointFork reports a header that would fork the chain below the last
 // checkpoint the index holds — validation.cpp CheckIndexAgainstCheckpoint's
-// "bad-fork-prior-to-checkpoint". SVNode scores that DoS(100), one point above
-// the ban threshold, so the peer is gone either way; this port answers with a
-// disconnect error instead, the legacy DisconnectWithWarning shape the
-// checkpoint-mismatch path above already uses, so both checkpoint refusals
-// reach the caller the same way.
+// "bad-fork-prior-to-checkpoint". It reaches the caller the way the
+// checkpoint mismatch above does: a disconnect error with scoreCheckpoint.
 //
 // It shares ERR_NETWORK_PEER_MALICIOUS with ErrCheckpointMismatch for the
 // reason documented there: the teranode errors package matches errors.Is by
@@ -818,7 +821,7 @@ func (hs *HeaderSync) acceptHeaders(peer *SyncPeer, headers []*wire.BlockHeader,
 		if !known {
 			inserted, score, ok, err := hs.acceptHeader(header, hash)
 			if err != nil {
-				return nil, 0, err
+				return nil, score, err
 			}
 
 			// A refused header stops the batch where AcceptBlockHeader fails
@@ -849,7 +852,7 @@ func (hs *HeaderSync) acceptHeaders(peer *SyncPeer, headers []*wire.BlockHeader,
 		// does not. The loop stops at the checkpoint either way.
 		if checkpointRound && node.Height == hs.nextCheckpoint.Height {
 			if !node.Hash.IsEqual(hs.nextCheckpoint.Hash) {
-				return nil, 0, checkpointMismatchError(node.Height, node.Hash, hs.nextCheckpoint.Hash)
+				return nil, scoreCheckpoint, checkpointMismatchError(node.Height, node.Hash, hs.nextCheckpoint.Hash)
 			}
 
 			reachedCheckpoint = true
@@ -970,7 +973,7 @@ func (hs *HeaderSync) acceptHeader(header *wire.BlockHeader, hash chainhash.Hash
 	// fCheckpointsEnabled && !CheckIndexAgainstCheckpoint(...).
 	fence := hs.lastCheckpointInIndex()
 	if !checkIndexAgainstCheckpoint(parent, fence) {
-		return HeaderNode{}, 0, false, errors.New(errors.ERR_NETWORK_PEER_MALICIOUS,
+		return HeaderNode{}, scoreCheckpoint, false, errors.New(errors.ERR_NETWORK_PEER_MALICIOUS,
 			"svp2p: header at height %d forks below the last checkpoint we hold at height %d",
 			parent.Height+1, fence.Height, ErrCheckpointFork)
 	}
@@ -980,7 +983,7 @@ func (hs *HeaderSync) acceptHeader(header *wire.BlockHeader, hash chainhash.Hash
 	// the index tip, where the next peer's round would find the checkpoint
 	// passed and skip its check.
 	if cp := hs.checkpointAtHeight(parent.Height + 1); cp != nil && !hash.IsEqual(cp.Hash) {
-		return HeaderNode{}, 0, false, checkpointMismatchError(parent.Height+1, hash, cp.Hash)
+		return HeaderNode{}, scoreCheckpoint, false, checkpointMismatchError(parent.Height+1, hash, cp.Hash)
 	}
 
 	// ContextualCheckBlockHeader (validation.cpp:5896-5901): "Check proof of

@@ -1237,7 +1237,7 @@ func TestHeaderSync_Checkpoints(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.Is(err, ErrCheckpointMismatch))
 		require.Nil(t, msgs)
-		require.Zero(t, misbehavior)
+		require.Equal(t, scoreCheckpoint, misbehavior)
 
 		// errors.Is matches by code alone, so pin the rendered message too: it
 		// must name the offending height, the hash we got, and the checkpoint
@@ -1832,7 +1832,7 @@ func TestHeaderSync_CheckpointFence(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.Is(err, ErrCheckpointFork))
 		require.Nil(t, msgs)
-		require.Zero(t, misbehavior)
+		require.Equal(t, scoreCheckpoint, misbehavior)
 
 		require.Contains(t, err.Error(), "height 31")
 		require.Contains(t, err.Error(), "60")

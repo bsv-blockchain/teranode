@@ -108,6 +108,7 @@ Sites and their ported values:
 | Site | Value | SVNode source |
 |---|---|---|
 | `scoreInvalidBlock` | 100 | `block_download_tracker.cpp:113-127`, `validation.cpp` DoS(100) sites |
+| `scoreCheckpoint` | 100 | `validation.cpp` `CheckIndexAgainstCheckpoint`, "checkpoint mismatch" and "bad-fork-prior-to-checkpoint" |
 | `scoreTooManyHeaders` | 20 | `Misbehaving(pfrom, 20, "too-many-headers")` |
 | `scoreNonContinuousHeaders` | 20 | `Misbehaving(pfrom, 20, "disconnected headers")` |
 | `scoreTooManyUnconnectedHeaders` | 20 | `Misbehaving(pfrom, 20, "too-many-unconnected-headers")` |
