@@ -70,6 +70,7 @@ func TestDB_QueryWithRetry(t *testing.T) {
 		require.NoError(t, err)
 		count++
 	}
+	require.NoError(t, rows.Err())
 	assert.Equal(t, 2, count, "Should retrieve 2 rows")
 }
 
@@ -94,6 +95,7 @@ func TestDB_QueryContextWithRetry(t *testing.T) {
 	defer rows.Close()
 
 	assert.True(t, rows.Next(), "Should have at least one row")
+	require.NoError(t, rows.Err())
 }
 
 func TestDB_ExecWithRetry(t *testing.T) {
@@ -203,7 +205,7 @@ func TestDB_RetryDisabled(t *testing.T) {
 	require.NoError(t, err)
 
 	// Query with invalid SQL should fail immediately without retry
-	_, err = db.Query("SELECT * FROM nonexistent_table")
+	_, err = db.Query("SELECT * FROM nonexistent_table") //nolint:rowserrcheck // the query fails, so it returns no rows
 	assert.Error(t, err, "Should fail on invalid query")
 }
 
@@ -235,7 +237,7 @@ func TestDB_ContextCancellation(t *testing.T) {
 	// This query should respect context cancellation
 	// We use a non-existent table to trigger an error, but since it's not retriable,
 	// it should fail immediately
-	_, err = db.QueryContext(ctx, "SELECT * FROM nonexistent_table")
+	_, err = db.QueryContext(ctx, "SELECT * FROM nonexistent_table") //nolint:rowserrcheck // the query fails, so it returns no rows
 	assert.Error(t, err)
 }
 
@@ -377,6 +379,9 @@ func BenchmarkDB_QueryWithRetry(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
+		if err := rows.Err(); err != nil {
+			b.Fatal(err)
+		}
 		rows.Close()
 	}
 }
@@ -404,6 +409,9 @@ func BenchmarkDB_QueryWithoutRetry(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		rows, err := db.Query("SELECT id, name FROM test WHERE id = ?", 1)
 		if err != nil {
+			b.Fatal(err)
+		}
+		if err := rows.Err(); err != nil {
 			b.Fatal(err)
 		}
 		rows.Close()
@@ -588,6 +596,7 @@ func TestDB_Query(t *testing.T) {
 		rows, err := db.Query(query)
 		assert.NoError(t, err)
 		assert.NotNil(t, rows)
+		assert.NoError(t, rows.Err())
 		rows.Close()
 	})
 
@@ -596,6 +605,7 @@ func TestDB_Query(t *testing.T) {
 		rows, err := db.Query(query, 1)
 		assert.NoError(t, err)
 		assert.NotNil(t, rows)
+		assert.NoError(t, rows.Err())
 		rows.Close()
 	})
 
@@ -609,6 +619,7 @@ func TestDB_Query(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, rows)
 		assert.Greater(t, duration.Nanoseconds(), int64(0))
+		assert.NoError(t, rows.Err())
 		rows.Close()
 	})
 }
@@ -628,6 +639,7 @@ func TestDB_QueryContext(t *testing.T) {
 		rows, err := db.QueryContext(ctx, query)
 		assert.NoError(t, err)
 		assert.NotNil(t, rows)
+		assert.NoError(t, rows.Err())
 		rows.Close()
 	})
 
@@ -640,6 +652,7 @@ func TestDB_QueryContext(t *testing.T) {
 		// The behavior depends on the driver implementation
 		// Some drivers might return an error, others might not
 		if err == nil && rows != nil {
+			t.Logf("rows.Err: %v", rows.Err())
 			rows.Close()
 		}
 	})
@@ -791,6 +804,7 @@ func TestDB_ConcurrentOperations(t *testing.T) {
 				rows, err := db.Query(query, id)
 				assert.NoError(t, err)
 				if rows != nil {
+					assert.NoError(t, rows.Err())
 					rows.Close()
 				}
 				done <- true
@@ -827,6 +841,9 @@ func BenchmarkQuery(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		rows, err := db.Query("SELECT * FROM users WHERE id = ?", i)
 		if err != nil {
+			b.Fatal(err)
+		}
+		if err := rows.Err(); err != nil {
 			b.Fatal(err)
 		}
 		rows.Close()

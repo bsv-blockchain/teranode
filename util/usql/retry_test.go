@@ -326,6 +326,7 @@ func TestRetryQueryOperation_Success(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedRows, rows)
+	assert.NoError(t, rows.Err())
 	assert.Equal(t, 1, callCount, "Operation should be called once on success")
 }
 
@@ -351,6 +352,7 @@ func TestRetryQueryOperation_SuccessAfterRetries(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedRows, rows)
+	assert.NoError(t, rows.Err())
 	assert.Equal(t, 2, callCount, "Operation should succeed on second attempt")
 }
 

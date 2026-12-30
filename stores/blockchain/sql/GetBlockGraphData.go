@@ -188,5 +188,9 @@ func (s *SQL) GetBlockGraphData(ctx context.Context, periodMillis uint64) (*mode
 		blockDataPoints.DataPoints = append(blockDataPoints.DataPoints, dataPoint)
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read block data", err)
+	}
+
 	return blockDataPoints, nil
 }

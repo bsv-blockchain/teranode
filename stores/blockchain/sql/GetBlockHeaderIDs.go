@@ -169,6 +169,10 @@ func (s *SQL) GetBlockHeaderIDs(ctx context.Context, blockHashFrom *chainhash.Ha
 		ids = append(ids, id)
 	}
 
+	if err = rows.Err(); err != nil {
+		return nil, errors.NewStorageError("failed to read header ids", err)
+	}
+
 	// Only cache non-empty results. Empty results can occur when GetBlockHeaderIDs
 	// is called for a block hash that hasn't been stored yet (e.g., checkOldBlockIDs
 	// during ValidateBlock runs before AddBlock). Caching empty results in chainWalkCache

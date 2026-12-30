@@ -1176,6 +1176,11 @@ RETURNING id
 
 	rowFound := rows.Next()
 	if !rowFound {
+		// A failed fetch also ends Next. Returned raw, as the query's own error is above.
+		if err = rows.Err(); err != nil {
+			return 0, 0, nil, false, 0, err
+		}
+
 		return 0, 0, nil, false, 0, errors.NewBlockExistsError("block already exists: %s", block.Hash())
 	}
 
