@@ -107,6 +107,15 @@ func noopEndFn(...error) {}
 
 // addLogMessage adds a log message to the trace options
 func (s *TraceOptions) addLogMessage(logger ulogger.Logger, message, level string, args []interface{}) {
+	// A message below the logger's level would never be written, at span start
+	// or at span end. Dropping it here keeps Logger nil when nothing is left, so
+	// the span skips the logger Duplicate, the trace-context enrichment and the
+	// "DONE in" formatting. On the validator hot path that work ran for every
+	// transaction for DEBUG messages that a logger at INFO then discarded.
+	if logger != nil && !logLevelEnabled(logger, level) {
+		return
+	}
+
 	if s.Logger == nil && logger != nil {
 		// duplicate the logger so that the skip frame is correct
 		s.Logger = logger.Duplicate(ulogger.WithSkipFrame(1))
@@ -116,6 +125,25 @@ func (s *TraceOptions) addLogMessage(logger ulogger.Logger, message, level strin
 		s.LogMessages = []logMessage{{message: message, args: args, level: level}}
 	} else {
 		s.LogMessages = append(s.LogMessages, logMessage{message: message, args: args, level: level})
+	}
+}
+
+// logLevelEnabled reports whether a span log message at the given level can
+// reach the logger, at span start or at span end.
+//
+// logTraceMessage may promote a DEBUG or WARN message to Errorf when the span
+// ends with an error, but only when the logger runs at exactly that level, so a
+// DEBUG message below a DEBUG logger, or a WARN message below a WARN logger, is
+// never written. INFO messages are always kept: on error they become Errorf,
+// which a logger at WARN or ERROR still writes.
+func logLevelEnabled(logger ulogger.Logger, level string) bool {
+	switch level {
+	case "DEBUG":
+		return logger.LogLevel() <= ulogger.LogLevelDebug
+	case "WARN":
+		return logger.LogLevel() <= ulogger.LogLevelWarning
+	default:
+		return true
 	}
 }
 
@@ -446,30 +474,9 @@ func (u *UTracer) Start(ctx context.Context, spanName string, opts ...Options) (
 		ctx, cancelFunc = context.WithTimeout(ctx, options.Timeout)
 	}
 
-	// Create gocore.Stat (only when tracing is enabled).
-	//
-	// The gocore.Stat tree is consumed by the /stats perf endpoint via
-	// WithParentStat. Creating it allocates a Stat (each with its own RWMutex and
-	// child sync.Map) and takes the parent's child-map lock on every span. On the
-	// hot sync path the validator opens several spans per transaction across
-	// millions of transactions per block, so this allocation + lock is a dominant,
-	// contended cost. When tracing is disabled (the documented "zero overhead"
-	// state) skip it; start is still computed for metrics/log durations and for the
+	// start is used for metrics/log durations, the gocore.Stat time and the
 	// StartTime context value when a caller opts in via WithStartTime.
-	var (
-		start time.Time
-		stat  *gocore.Stat
-	)
-
-	if tracingEnabled {
-		if options.ParentStat != nil {
-			start, stat, ctx = NewStatFromContext(ctx, spanName, options.ParentStat)
-		} else {
-			start, stat, ctx = NewStatFromContext(ctx, spanName, defaultStat)
-		}
-	} else {
-		start = gocore.CurrentTime()
-	}
+	start := gocore.CurrentTime()
 
 	// add the start time to the context only when a caller opts in (read downstream,
 	// e.g. blockvalidation catchup). Skipped by default to avoid the context.WithValue
@@ -527,6 +534,34 @@ func (u *UTracer) Start(ctx context.Context, spanName string, opts ...Options) (
 		span = trace.SpanFromContext(ctx)
 	}
 
+	// ownsSpan is true only for a span this call started and that records. A
+	// short-circuited span is the parent, which must not be ended here, and an
+	// unsampled root is a non-recording span whose End, RecordError and
+	// SetStatus are no-ops, so neither needs any finalisation.
+	ownsSpan := tracingEnabled && !shortCircuited && span.IsRecording()
+
+	// Create the gocore.Stat only for a sampled span.
+	//
+	// The gocore.Stat tree is consumed by the /stats perf endpoint via
+	// WithParentStat. Creating it allocates a Stat (each with its own RWMutex and
+	// child sync.Map), takes the parent's child-map lock on every span and adds a
+	// context value, and ending it takes the stat lock again. On the hot path the
+	// validator opens several spans per transaction at over a million
+	// transactions per second, so building it for every span cost ~4% of the
+	// validator's CPU with tracing on, even at a 1% sample rate. When tracing is
+	// disabled no Stat is built at all, so /stats already depended on tracing;
+	// it now follows the sample rate, which keeps its per-call timings
+	// representative while its counts become a sample.
+	var stat *gocore.Stat
+
+	if ownsSpan {
+		if options.ParentStat != nil {
+			_, stat, ctx = NewStatFromContext(ctx, spanName, options.ParentStat)
+		} else {
+			_, stat, ctx = NewStatFromContext(ctx, spanName, defaultStat)
+		}
+	}
+
 	// Log start messages (only if logging is enabled)
 	// This is done AFTER starting the span so that WithTraceContext can extract
 	// traceId/spanId from the context for log-trace correlation.
@@ -544,13 +579,14 @@ func (u *UTracer) Start(ctx context.Context, spanName string, opts ...Options) (
 		}
 	}
 
-	// Fast path: when the end function would do nothing — tracing disabled and no
-	// gocore.Stat, metrics, log messages or context timeout to finalise — return a
-	// shared no-op and recycle the options immediately. This eliminates both the
-	// per-span end-closure allocation and (via the pool) the TraceOptions
-	// allocation for the common zero-finalisation disabled span (e.g.
-	// aerospike:Create, which passes no options at all).
-	if !tracingEnabled && cancelFunc == nil && stat == nil &&
+	// Fast path: when the end function would do nothing — no owned recording
+	// span, and no gocore.Stat, metrics, log messages or context timeout to
+	// finalise — return a shared no-op and recycle the options immediately. This
+	// eliminates both the per-span end-closure allocation and (via the pool) the
+	// TraceOptions allocation for the common zero-finalisation span (e.g.
+	// aerospike:Create, which passes no options at all), whether tracing is
+	// disabled or the span is unsampled.
+	if !ownsSpan && cancelFunc == nil && stat == nil &&
 		options.Histogram == nil && options.Counter == nil &&
 		!(options.Logger != nil && len(options.LogMessages) > 0) {
 		traceOptionsPool.Put(options)
@@ -581,9 +617,9 @@ func (u *UTracer) Start(ctx context.Context, spanName string, opts ...Options) (
 			err = optionalError[0]
 		}
 
-		// Only interact with the OTel span if we own it (not short-circuited).
-		// When short-circuited, span points to the parent — we must not End() it.
-		if tracingEnabled && !shortCircuited {
+		// Only interact with the OTel span if we own it and it records. When
+		// short-circuited, span points to the parent — we must not End() it.
+		if ownsSpan {
 			if err != nil {
 				span.RecordError(err)
 				span.SetStatus(codes.Error, err.Error())
