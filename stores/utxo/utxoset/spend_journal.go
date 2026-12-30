@@ -357,7 +357,8 @@ SELECT c.relname,
 // an independent choice. It records which losing transactions contest a parent's UTXO, and
 // what conflict resolution DOES with that answer is restore the losing spends out of the
 // journal. A note whose journal leaf has been dropped names a race that can no longer be
-// undone, so keeping it past the journal would be keeping an answer nothing can act on.
+// undone. Where the pruner removes losers it still needs the names of stored children, so
+// carryLoserNotes copies those forward before their partition drops.
 var journalLeafParents = []string{"spend_journal", "conflict_children"}
 
 // leafState is one partition of one of those parents, and which of the three states it is in.
@@ -407,15 +408,16 @@ func (s *Store) listPartitionLeaves(ctx context.Context, parent string) ([]leafS
 // DropSpendJournalPartitionsBelow drops journal leaves entirely below height, and returns how
 // many it dropped.
 //
-// This is the whole story: DROP TABLE, O(1), no scan, no vacuum, no per-row work to fall
-// behind on. It is idempotent, which is what lets the caller treat a crash as nothing worse
+// The drop itself is O(1), with no vacuum. Before it, each retiring journal leaf has the spends of
+// transactions still waiting to be mined copied forward (copyForwardFrom), and at lanes each
+// retiring conflict partition is read whole and the names of stored children are copied forward
+// (carryLoserNotes). It is idempotent, which is what lets the caller treat a crash as nothing worse
 // than a repeat: every leaf below the cutoff is dropped on every call, in whatever state the
 // last attempt left it, so a partial run is simply redone.
 //
 // The journal is undo insurance and nothing else. It used to be the prune engine as well --
 // a retiring leaf was the work list of parents to re-examine -- and the ordering of a pruner
-// session was built around that. Nothing reads a retiring leaf now, so it can be dropped in
-// any order with respect to the rest of the session.
+// session was built around that.
 func (s *Store) DropSpendJournalPartitionsBelow(ctx context.Context, height uint32) (int, error) {
 	return s.dropSpendJournalPartitionsBelow(ctx, height)
 }
