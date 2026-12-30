@@ -327,10 +327,8 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 	if !sameHost(nc.RemoteAddr(), a.RemoteAddr()) {
 		to := hostOf(a.RemoteAddr())
 
-		if !m.isWhitelisted(nc.RemoteAddr()) {
-			if err := m.banList.Add(from, time.Now().Add(misbehavingBanDuration)); err != nil {
-				m.logger.Errorf("[svp2p] cannot ban %s: %v", from, err)
-			}
+		if !m.isBanExempt(nc.RemoteAddr()) {
+			m.banHost(from, nil)
 		}
 
 		return streamSetupFailure(reasonOtherAddress,

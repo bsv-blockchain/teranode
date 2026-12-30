@@ -102,6 +102,32 @@ func (b *BanList) Add(host string, until time.Time) error {
 	return b.persistLocked()
 }
 
+// AddAtLeast bans one IP until the given time, and reports whether it changed
+// the list. A ban that already covers the IP for as long is left as it is, so an
+// operator's longer ban is never cut. As with Add, an error from the write
+// leaves the ban in force in this process.
+func (b *BanList) AddAtLeast(host string, until time.Time) (bool, error) {
+	entry, err := parseBanHost(host)
+	if err != nil {
+		return false, err
+	}
+
+	entry.until = until
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for _, e := range b.entries {
+		if !e.until.Before(until) && e.matches(entry.ip) {
+			return false, nil
+		}
+	}
+
+	b.entries[host] = entry
+
+	return true, b.persistLocked()
+}
+
 func (b *BanList) Remove(host string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

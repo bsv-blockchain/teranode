@@ -121,7 +121,8 @@ drops every other connection from that address. The ban is saved in `banlist.jso
 `legacy_workingDir`. Three kinds of peer are exempt:
 
 - A local address, such as 127.0.0.1, is disconnected but not banned.
-- A `legacy_connect_peers` peer is disconnected but not banned, and svp2p dials it again.
+- A `legacy_connect_peers` host is disconnected but not banned, whichever side opened the connection,
+  and svp2p dials it again. For an entry that is a name, this covers the IP addresses it resolves to.
 - An address in `legacy_whitelists` gets no score. The service refuses to start when an entry is not
   a valid IP address or CIDR network.
 

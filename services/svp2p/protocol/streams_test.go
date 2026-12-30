@@ -112,6 +112,17 @@ func requireEOF(t *testing.T, nc net.Conn, timeout time.Duration) {
 	require.False(t, isTimeout(err), "the node did not close the connection: %v", err)
 }
 
+// requireClosed is requireEOF for a connection that may still hold bytes the
+// node sent before it closed.
+func requireClosed(t *testing.T, nc net.Conn) {
+	t.Helper()
+
+	require.NoError(t, nc.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	_, err := io.Copy(io.Discard, nc)
+	require.False(t, err != nil && isTimeout(err), "the node did not close the connection: %v", err)
+}
+
 func isTimeout(err error) bool {
 	var ne net.Error
 
