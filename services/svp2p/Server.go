@@ -764,6 +764,11 @@ func (s *Server) startSync(ctx context.Context) error {
 // validation of those blocks, scripts included. The bridge creates and spends
 // them inline with no script checks, so it would not honour the setting.
 //
+// Under strict lane input the mined step refuses a block whose subtrees have no
+// lane bitmaps file. The inline route writes none, so such a block would never
+// get its lane rows and the sync would stall. The refusal covers a node already
+// past the checkpoint too: it can still be asked for a block below it.
+//
 // Failing at startup says so once instead.
 func refuseUnsupportedCheckpointRoute(tSettings *settings.Settings, store utxo.Store) error {
 	if tSettings == nil || tSettings.ChainCfgParams == nil || len(tSettings.ChainCfgParams.Checkpoints) == 0 {
@@ -776,6 +781,10 @@ func refuseUnsupportedCheckpointRoute(tSettings *settings.Settings, store utxo.S
 
 	if !tSettings.BlockValidation.QuickValidateBelowCheckpoint {
 		return errors.NewConfigurationError("[svp2p] blockvalidation_quick_validate_below_checkpoint is false, which asks for full validation below the checkpoint, and svp2p only quick-validates those blocks; run the legacy service, or set it to true")
+	}
+
+	if tSettings.UtxoStore.LaneStrict() {
+		return errors.NewConfigurationError("[svp2p] utxostore_laneMigration=%s has strict lane input, which needs a lane bitmaps file for each subtree, and svp2p writes none for the blocks below the checkpoint; run the legacy service", tSettings.UtxoStore.LaneMigration)
 	}
 
 	return nil

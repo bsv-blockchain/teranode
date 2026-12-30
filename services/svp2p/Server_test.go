@@ -622,12 +622,23 @@ func TestRefuseUnsupportedCheckpointRoute(t *testing.T) {
 		return tSettings
 	}
 
+	atLaneStep := func(tSettings *settings.Settings, step settings.LaneMigration, converted bool) *settings.Settings {
+		tSettings.UtxoStore.LaneMigration = step
+		tSettings.UtxoStore.SetLaneConversionFinished(converted)
+
+		return tSettings
+	}
+
 	cases := []struct {
 		name        string
 		tSettings   *settings.Settings
 		store       utxo.Store
 		wantRefused string
 	}{
+		{name: "lanes with a checkpoint is refused", tSettings: atLaneStep(withCheckpoints(true, 1000), settings.LaneMigrationLanes, true), store: plainSQLStore{&nullstore.NullStore{}}, wantRefused: "strict lane input"},
+		{name: "converted shadow with a checkpoint is refused", tSettings: atLaneStep(withCheckpoints(true, 1000), settings.LaneMigrationShadow, true), store: plainSQLStore{&nullstore.NullStore{}}, wantRefused: "strict lane input"},
+		{name: "shadow before the conversion is accepted", tSettings: atLaneStep(withCheckpoints(true, 1000), settings.LaneMigrationShadow, false), store: plainSQLStore{&nullstore.NullStore{}}},
+		{name: "lanes with no checkpoint is accepted", tSettings: atLaneStep(withCheckpoints(true), settings.LaneMigrationLanes, true), store: plainSQLStore{&nullstore.NullStore{}}},
 		{name: "netting store with a checkpoint is refused", tSettings: withCheckpoints(true, 1000), store: nettingStore{&nullstore.NullStore{}}, wantRefused: "nets the blocks below the checkpoint"},
 		{name: "a store that does not net is accepted", tSettings: withCheckpoints(true, 1000), store: plainSQLStore{&nullstore.NullStore{}}},
 		{name: "no checkpoint, no netted blocks, nothing to refuse", tSettings: withCheckpoints(true), store: nettingStore{&nullstore.NullStore{}}},

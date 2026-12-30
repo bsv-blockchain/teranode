@@ -126,13 +126,16 @@ drops every other connection from that address. The ban is saved in `banlist.jso
   a valid IP address or CIDR network.
 
 On a network with hardcoded checkpoints, svp2p takes the blocks below the highest one only by
-quick validation, and it produces no header proof. The service therefore refuses to start, with a
-configuration error, in two cases:
+quick validation. It produces no header proof, and it writes no lane bitmaps file for those blocks.
+The service therefore refuses to start, with a configuration error, in three cases:
 
 - `blockvalidation_quick_validate_below_checkpoint` is false.
 - The UTXO store nets the blocks below the checkpoint (utxoset).
+- Lane input is strict: `utxostore_laneMigration` is `lanes`, or it is `shadow` and the historical
+  lane conversion is complete.
 
-Run the legacy service in either case.
+This limit applies to a node that is already past the checkpoint too. Run the legacy service in these
+cases. A network with no checkpoints has no such limit.
 
 ### Compact blocks (svp2p)
 
