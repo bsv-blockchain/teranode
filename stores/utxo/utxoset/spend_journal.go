@@ -873,8 +873,8 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 }
 
 // carryLoserNotes copies from a retiring conflict partition into partition leaf, the oldest the
-// pass keeps, the names of a stored child under a stored loser, which removeLoser reads to remove
-// the child first. A copy is stamped at leaf's first height, at least the journal keep below the
+// pass keeps, the names of a stored child under a parent with an identity row, which removeLoser reads
+// to remove the child first. The parent need not be a loser yet: it can still become one. A copy is stamped at leaf's first height, at least the journal keep below the
 // pruner's height, so it does not make the child look recently used. A rerun copies nothing twice.
 func (s *Store) carryLoserNotes(ctx context.Context, partition string, leaf uint32) error {
 	if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
@@ -890,7 +890,7 @@ func (s *Store) carryLoserNotes(ctx context.Context, partition string, leaf uint
 
 	keepFrom := int32(leaf * s.widths.SpendJournal) //nolint:gosec // a height fits int32
 
-	if _, err := tx.Exec(ctx, fmt.Sprintf(carryLoserNotesSQL, partition), keepFrom, FlagConflicting); err != nil {
+	if _, err := tx.Exec(ctx, fmt.Sprintf(carryLoserNotesSQL, partition), keepFrom); err != nil {
 		return errors.NewStorageError("[utxoset] carry the conflict names of %s", partition, err)
 	}
 
@@ -902,8 +902,8 @@ func (s *Store) carryLoserNotes(ctx context.Context, partition string, leaf uint
 }
 
 // carryLoserNotesSQL reads one retiring conflict partition (%s) whole and copies at height $1 the
-// names whose parent has an identity row flagged $2 and whose child the store holds. Each probe is
-// fenced, one primary-key descent per name.
+// names whose parent has an identity row and whose child the store holds. Each probe is fenced, one
+// primary-key descent per name.
 const carryLoserNotesSQL = `
 INSERT INTO conflict_children (noted_height, parent_txid, child_txid)
 SELECT $1::int, c.parent_txid, c.child_txid
@@ -911,8 +911,7 @@ SELECT $1::int, c.parent_txid, c.child_txid
  CROSS JOIN LATERAL (
        SELECT 1 FROM tx_ident p
         WHERE p.leaf = (get_byte(c.parent_txid, 0) & 7)::smallint AND p.txid = c.parent_txid
-          AND (p.flags & $2::smallint) <> 0
-        LIMIT 1 OFFSET 0) AS loser
+        LIMIT 1 OFFSET 0) AS waiting
   LEFT JOIN LATERAL (
        SELECT 1 AS hit FROM tx_ident i
         WHERE i.leaf = (get_byte(c.child_txid, 0) & 7)::smallint AND i.txid = c.child_txid

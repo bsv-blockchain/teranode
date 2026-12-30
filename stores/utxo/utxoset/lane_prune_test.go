@@ -2360,8 +2360,10 @@ func TestLanesPrunerNamesOutliveTheConflictPartition(t *testing.T) {
 
 	require.NoError(t, s.pool.QueryRow(ctx, "SELECT to_regclass('conflict_children_3') IS NULL").Scan(&gone))
 	require.True(t, gone, "the partition that held the name dropped")
-	require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children"),
-		"neither the name of the gone child nor the name under the parent that did not lose is carried")
+	require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children WHERE parent_txid = $1", hashBytes(loser)),
+		"the name of the gone child is not carried")
+	require.Equal(t, 1, countWhere(t, s, ctx, "SELECT count(*) FROM conflict_children WHERE parent_txid = $1", hashBytes(parent)),
+		"a name under a parent that has not lost is")
 	require.True(t, isStored(t, s, ctx, loser))
 	require.Equal(t, before["has_child"]+1, losersCounted(t, "has_child"))
 
@@ -2377,6 +2379,44 @@ func TestLanesPrunerNamesOutliveTheConflictPartition(t *testing.T) {
 	copies.require(t, ctx, "the second pass")
 	require.False(t, isStored(t, s, ctx, child))
 	require.False(t, isStored(t, s, ctx, loser))
+}
+
+// TestLanesPrunerKeepsAParentThatLosesAfterItsChildsNameRetired: a parent that becomes a loser only
+// after the partition with its losing child's name dropped still stays while the child is stored.
+func TestLanesPrunerKeepsAParentThatLosesAfterItsChildsNameRetired(t *testing.T) {
+	s, ctx := newLoserStore(t)
+	grandparent := loserParent(t, s, ctx, 1)
+	parent := childOf(t, grandparent, 0)
+	spendAt(t, s, ctx, parent, loserPos(1), loserPos(0))
+	child := childAfter(t, parent, 0)
+	conflictingAt(t, s, ctx, child, loserPos(2), loserPos(1))
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true))
+
+	copies := newLaneCopiesCheck(s, grandparent, parent, child)
+
+	require.NoError(t, prune(s, ctx, 1_728))
+
+	var gone bool
+
+	require.NoError(t, s.pool.QueryRow(ctx, "SELECT to_regclass('conflict_children_3') IS NULL").Scan(&gone))
+	require.True(t, gone, "the partition that held the name dropped")
+	require.True(t, isStored(t, s, ctx, parent), "fixture: the parent has not lost")
+
+	markConflicting(t, s, ctx, parent)
+
+	before := losersCounted(t, "has_child")
+
+	require.NoError(t, prune(s, ctx, 2_100))
+	copies.require(t, ctx, "the pass after the parent lost")
+	require.True(t, isStored(t, s, ctx, child), "fixture: the locked child stays")
+	require.True(t, isStored(t, s, ctx, parent), "a loser with a stored child stays")
+	require.Equal(t, before+1, losersCounted(t, "has_child"))
+
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*child.TxIDChainHash()}, false))
+	require.NoError(t, prune(s, ctx, 2_148))
+	copies.require(t, ctx, "the pass after the child is unlocked")
+	require.False(t, isStored(t, s, ctx, child))
+	require.False(t, isStored(t, s, ctx, parent))
 }
 
 // TestLanesPrunerGivesBackTheInputsALoserHolds: a removed loser restores the inputs it still holds
