@@ -64,6 +64,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -148,8 +149,9 @@ const (
 )
 
 // DeleteComplete removes a transaction and all of its associated records: the
-// master record, every pagination (child) record counted by TotalExtraRecs, and
-// any external blob(s) (.tx and .outputs). Delete only removes the master record
+// master record, every pagination (child) record counted by TotalExtraRecs, the
+// part records of a parent lane-position list stored in parts, and any external
+// blob(s) (.tx and .outputs). Delete only removes the master record
 // (a partial deletion — see Delete), which leaves the pagination records of a
 // paginated transaction behind with locked=true; a descendant spending a
 // high-numbered output then addresses a surviving locked record and gets
@@ -165,7 +167,7 @@ const (
 // behind.
 //
 // Ordering and failure semantics: the MASTER record is deleted FIRST, then the
-// pagination children, then the blob(s). The master is the only record that can
+// pagination children, the list's parts and the blob(s). The master is the only record that can
 // be read back by Get, enumerated by the unmined iterator or lifted into a mining
 // template, so it is the first thing that must go — and it is the record
 // verifyRecordDeleted reads, so a failure of this first step leaves the whole
@@ -228,8 +230,13 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 		return errors.NewProcessingError("error in aerospike NewKey", err)
 	}
 
-	// Read TotalExtraRecs from the master to discover how many pagination children exist.
-	masterRecord, aErr := s.client.Get(policy, key, fields.TotalExtraRecs.String())
+	// Read TotalExtraRecs from the master to discover how many pagination children exist, and the
+	// head of its parent lane-position bin, which names the parts of a list stored in parts.
+	headPolicy := util.GetAerospikeWritePolicy(s.settings, 0)
+	headPolicy.BasePolicy = *policy
+
+	masterRecord, aErr := s.client.Operate(headPolicy, key,
+		aerospike.GetBinOp(fields.TotalExtraRecs.String()), pruner.ParentLaneHeadOp())
 	if aErr != nil {
 		// Nothing addressable is left: the child count lived on the master, so an
 		// absent master means the tx never existed, the cascade completed, or it
@@ -243,12 +250,19 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 		return errors.NewStorageError("error reading master record for complete delete", aErr)
 	}
 
-	childCount := 0
+	childCount, laneParts := 0, 0
 
 	if masterRecord != nil && masterRecord.Bins != nil {
 		if v, ok := masterRecord.Bins[fields.TotalExtraRecs.String()].(int); ok {
 			childCount = v
 		}
+
+		marker, _, markerErr := pruner.ParentLaneMarker(masterRecord.Bins[fields.ParentLanePositions.String()])
+		if markerErr != nil {
+			s.logger.Warnf("[DeleteComplete][%s] any parts of its parent lane positions are left behind: %v", hash.String(), markerErr)
+		}
+
+		laneParts = marker.Parts
 	}
 
 	// 1. Delete the master record first, so any failure from here on leaves nothing
@@ -257,7 +271,7 @@ func (s *Store) deleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 		return err
 	}
 
-	return s.deleteCompleteTail(ctx, hash, childCount)
+	return s.deleteCompleteTail(ctx, hash, childCount, laneParts)
 }
 
 // deleteMasterWithNoSpender deletes the master record of a complete delete, and refuses while a
@@ -295,9 +309,9 @@ func (s *Store) deleteMasterWithNoSpender(key *aerospike.Key, hash *chainhash.Ha
 	return errors.NewStorageError("error in aerospike delete key", err)
 }
 
-// deleteCompleteTail removes the pagination children and external blob(s) of a
-// transaction whose master record has already been deleted.
-func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, childCount int) error {
+// deleteCompleteTail removes the pagination children, the parts of its parent lane positions and
+// the external blob(s) of a transaction whose master record has already been deleted.
+func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, childCount, laneParts int) error {
 	// 2. Delete pagination children (records 1..childCount).
 	if childCount > 0 {
 		if err := s.deleteChildRecordsWithRetry(ctx, hash, childCount, nil); err != nil {
@@ -305,8 +319,60 @@ func (s *Store) deleteCompleteTail(ctx context.Context, hash *chainhash.Hash, ch
 		}
 	}
 
-	// 3. Delete external blob(s).
+	// 3. Delete the parts of a parent list stored in parts.
+	if laneParts > 0 {
+		if err := s.deleteMasterlessLaneParts(ctx, hash, laneParts); err != nil {
+			return errors.NewStorageError("complete delete removed the master record for %s but not the %d part(s) of its parent lane positions, which a retry does not find: they stay until the same transaction is stored and deleted again", hash.String(), laneParts, err)
+		}
+	}
+
+	// 4. Delete external blob(s).
 	return s.deleteExternalBlobs(ctx, hash)
+}
+
+// deleteMasterlessLaneParts deletes the parts of both sides of a master record just deleted, under
+// the creation lock and only while there is still no master: a create of the same transaction writes
+// its parts under that lock, before its master. With the lock held the parts are left, and the
+// create that holds it replaces those of side 0. No delete starts after ctx has ended or the lock's
+// life, since a later create may then write fresh parts.
+func (s *Store) deleteMasterlessLaneParts(ctx context.Context, hash *chainhash.Hash, parts int) error {
+	if err := ctx.Err(); err != nil {
+		return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", hash.String(), err)
+	}
+
+	// Taken before the acquire, so the deletes end no later than the lock does.
+	locked := time.Now()
+
+	lockKey, lockToken, err := s.acquireLock(hash, 1+parts)
+	if err != nil {
+		if errors.Is(err, errors.ErrTxExists) {
+			s.logger.Warnf("[DeleteComplete][%s] the creation lock is held, so the %d part(s) of its parent lane positions are left: %v", hash.String(), parts, err)
+			return nil
+		}
+
+		return err
+	}
+
+	defer func() {
+		if releaseErr := s.releaseLock(lockKey, lockToken); releaseErr != nil {
+			s.logger.Warnf("[DeleteComplete][%s] failed to release the lock: %v", hash.String(), releaseErr)
+		}
+	}()
+
+	master, err := s.recoveryMasterState(hash)
+	if err != nil {
+		return errors.NewStorageError("reading the master record of %s before deleting its parts", hash.String(), err)
+	}
+
+	// A master written since the delete owns the parts.
+	if !master.absent {
+		return nil
+	}
+
+	deleteCtx, cancel := lockBoundContext(ctx, locked, 1+parts)
+	defer cancel()
+
+	return s.deleteAllParentLaneParts(deleteCtx, hash, parts)
 }
 
 // deleteExternalBlobs deletes the external blob(s) of a transaction. Del treats a missing blob as

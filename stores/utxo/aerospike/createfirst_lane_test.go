@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -17,6 +18,72 @@ import (
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
+
+// A create-first call creates the record before it spends, so at lanes it corrects the record's list
+// of its parents' positions before it finishes it. A list that is already right costs no write.
+func TestCreateFirstLane_TheParentListIsRightBeforeTheRecordIsFinished(t *testing.T) {
+	const height = 101
+
+	ctx := context.Background()
+	stored, wrong := lane.Pack(2, 101), lane.Pack(2, 999)
+
+	store := newMultiStore(t, true, settings.LaneMigrationLanes, func(s *settings.Settings) { s.UtxoStore.UseCreateFirstOrder = true })
+	client := store.GetClient()
+	spy := watchListWrites(client, store)
+
+	for _, tc := range []struct {
+		name    string
+		seed    uint32
+		outputs int
+		carried []uint64
+		writes  int
+	}{
+		{name: "a right list from the caller", seed: 0x7c00, outputs: 1, carried: []uint64{stored}},
+		{name: "a list the spends contradict", seed: 0x7c10, outputs: 1, carried: []uint64{wrong}, writes: 1},
+		{name: "no list from the caller", seed: 0x7c20, outputs: 1},
+		{name: "a right list and a page parent that answers no position", seed: 0x7c30, outputs: 130, carried: []uint64{stored}},
+		{name: "no list and a page parent", seed: 0x7c40, outputs: 130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := storedParent(t, client, store, tc.seed, stored, tc.outputs)
+			child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{uint32(tc.outputs - 1)}) //nolint:gosec // a small test count
+
+			var opts []utxo.CreateOption
+			if tc.carried != nil {
+				opts = append(opts, utxo.WithParentLanePositions(tc.carried))
+			}
+
+			_, _, err := store.SpendAndCreate(ctx, child, height, opts...)
+			require.NoError(t, err)
+
+			require.False(t, isCreating(t, client, store, child))
+			require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+			require.Equal(t, tc.writes, spy.count(t, store, child))
+		})
+	}
+
+	t.Run("a list that cannot be written leaves the record creating, for a repeat of the call", func(t *testing.T) {
+		parent := storedParent(t, client, store, 0x7c50, stored, 1)
+		child := childSpending(t, 1, []*bt.Tx{parent}, []uint32{0})
+		spy.failFor(t, store, child, true)
+
+		md, _, err := store.SpendAndCreate(ctx, child, height, utxo.WithParentLanePositions([]uint64{wrong}))
+		require.Error(t, err)
+		require.NotNil(t, md)
+		require.True(t, isCreating(t, client, store, child))
+
+		live, err := store.SpendLeasesLive(ctx, child.TxIDChainHash(), md.Attempt)
+		require.NoError(t, err)
+		require.False(t, live, "the call let go of its lease")
+
+		spy.failFor(t, store, child, false)
+
+		_, _, err = store.SpendAndCreate(ctx, child, height)
+		require.True(t, utxo.IsRolledForward(err), "%v", err)
+		require.False(t, isCreating(t, client, store, child))
+		require.Equal(t, signedPositions([]uint64{stored}), listCopy(t, client, store, child))
+	})
+}
 
 // A create-first call takes one lane position and every exit either leaves it on a record, burns it,
 // or hands it back to the source. These tests drive the whole call on a real Aerospike and pin each

@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -82,8 +83,9 @@ const (
 //  2. Each chained parent gets its claims, the outputs its chained children spend, written spent by
 //     them under the parent's token, and each chained transaction spends its other inputs. No spend
 //     starts after the leases the creates wrote may have gone stale.
-//  3. Every chained transaction whose spends landed, and whose parents in the list are good, is
-//     finalized with its own token.
+//  3. Every chained transaction whose spends landed, and whose parents in the list are good, has its
+//     list of its parents' lane positions corrected where it is wrong (correctChained) and is
+//     finalized with its own token. At lanes one whose list cannot be made right is not finalized.
 //
 // A chained transaction that fails is left tentative, as a create-first attempt that stopped is
 // left, and create-first's healers end it. Its lease is released unless a spend, claim or finalize
@@ -172,6 +174,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 			lanes.created(i, err == nil)
 			results[i] = levelResult(md, spends, err)
 
+			if err == nil {
+				lanes.finished(i)
+			}
+
 			return
 		}
 
@@ -222,6 +228,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 		err = writeLevels(ctx, widths.Level, members, parentsInList, txids, results, func(callCtx context.Context, i int) {
 			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 			lanes.created(i, err == nil)
+
+			if err == nil || IsRolledForward(err) {
+				lanes.finished(i)
+			}
 
 			switch {
 			case attempt[i] != nil && IsRolledForward(err):
@@ -410,6 +420,19 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 
 		markChainedParentFailed(role, parentsInList, txids, results)
 
+		// A record whose list could not be made right is not finalized. Its write may still land, so it
+		// and its parents in the list keep their leases, as after a failed finalize, and no descendant
+		// of it in the list becomes final.
+		for _, i := range lanes.correctChained(ctx, s, spendDeadline, chained, attempt, results) {
+			inDoubt[i] = true
+
+			for _, p := range parentsInList[i] {
+				inDoubt[p] = true
+			}
+		}
+
+		markChainedParentFailed(role, parentsInList, txids, results)
+
 		finalize := make([]int, 0, len(chained))
 
 		for _, i := range chained {
@@ -481,11 +504,100 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
 		lanes.created(i, err == nil)
 		results[i] = levelResult(md, spends, err)
+
+		if err == nil || IsRolledForward(err) {
+			lanes.finished(i)
+		}
 	})
 
 	lanes.settle(ctx, results)
 
 	return results, err
+}
+
+// correctChained writes, before the finalize round, the list of its parents' positions of each
+// chained record still created, when the right one differs from the copy it was created with. No
+// write starts after deadline. At lanes a record whose list cannot be made right is answered failed,
+// keeping its Meta and Spends, and is returned; below lanes it is finalized with its copy as it is,
+// for settle to try.
+func (l *listLanes) correctChained(ctx context.Context, s any, deadline time.Time, chained []int, attempt [][]byte,
+	results []SpendAndCreateMultiResult) []int {
+	writer, ok := parentListsWriter(s)
+	if l == nil || !ok {
+		return nil
+	}
+
+	writeCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+
+	members := make([]int, 0, len(chained))
+	wants := make([]parentListWant, 0, len(chained))
+
+	for _, i := range chained {
+		if results[i].Status == MultiTxCreated {
+			members = append(members, i)
+			wants = append(wants, parentListWant{tx: l.txs[i], spends: results[i].Spends})
+		}
+	}
+
+	lists, errs := wantedParentLanes(writeCtx, s, wants, false)
+
+	unbuilt := 0
+	differs := make([]int, 0, len(members))
+
+	var (
+		txids    []chainhash.Hash
+		attempts [][]byte
+		written  [][]uint64
+	)
+
+	for k, i := range members {
+		switch {
+		case errs[k] != nil:
+			unbuilt++
+		case lists[k] == nil:
+		case slices.Equal(lists[k], l.copies[i]):
+			l.right[i] = true
+		default:
+			differs = append(differs, k)
+			txids = append(txids, l.list.TxIDs[i])
+			attempts = append(attempts, attempt[i])
+			written = append(written, lists[k])
+		}
+	}
+
+	if unbuilt > 0 {
+		writer.CountParentLaneListFailures(unbuilt)
+	}
+
+	if len(differs) > 0 {
+		writeErrs := writer.WriteCreatingParentLanePositions(writeCtx, txids, attempts, written)
+
+		for n, k := range differs {
+			if errs[k] = writeErrs[n]; errs[k] == nil {
+				i := members[k]
+				l.copies[i], l.right[i] = lists[k], true
+			}
+		}
+	}
+
+	if !laneStrictNow(s) {
+		return nil
+	}
+
+	var left []int
+
+	for k, i := range members {
+		if errs[k] == nil {
+			continue
+		}
+
+		results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
+			Err: errors.NewProcessingError("SpendAndCreateMulti: the parent lane positions of %s could not be written, it is left creating for recovery", l.list.TxIDs[i], parentListWriteError(&l.list.TxIDs[i], errs[k]))}
+		left = append(left, i)
+	}
+
+	return left
 }
 
 // nettedRoles gives each transaction of the list its role.

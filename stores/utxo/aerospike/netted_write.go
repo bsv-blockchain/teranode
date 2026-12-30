@@ -30,9 +30,10 @@ func (s *Store) NetsAboveCheckpoint() bool {
 
 // ClaimableRecord implements utxo.NettedListWriter: tx has at least one output, every output fits
 // the master record, and its body is stored inline (storesExternally), so its record is one record
-// a claim write reaches.
+// a claim write reaches. It has no more inputs than one record's parent list holds: a longer list
+// is stored in parts, which only the ordinary create writes.
 func (s *Store) ClaimableRecord(tx *bt.Tx) bool {
-	return len(tx.Outputs) > 0 && len(tx.Outputs) <= s.utxoBatchSize && !s.storesExternally(tx)
+	return len(tx.Outputs) > 0 && len(tx.Outputs) <= s.utxoBatchSize && len(tx.Inputs) <= maxParentLanePositions && !s.storesExternally(tx)
 }
 
 // storesExternally reports whether sendStoreBatch keeps tx's body in the blob store, as it decides it.

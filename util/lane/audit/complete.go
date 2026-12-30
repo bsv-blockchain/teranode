@@ -31,7 +31,10 @@ var emptySegmentAccepts = map[Count]bool{
 	// The conversion's fill writes this marker; its caller checks the genesis row that covers it.
 	SlotConversionMarker: true,
 	PageWithOwn:          true, PageWithoutOwn: true,
-	PageNoMaster:     true,
+	PageNoMaster: true,
+	// The parts of a parent copy too long for its record. A master that holds a marker has the list
+	// judged from them as an inline one is; one with no such master is left over and nothing reads it.
+	PartRecords: true, PartOrphan: true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
 	CoverCoinQueued: true, CoverCoinSkipped: true,
