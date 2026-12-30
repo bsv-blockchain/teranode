@@ -2,13 +2,18 @@ package pruner
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo/packedsql/pgtx"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,6 +24,7 @@ type Service struct {
 	pool             *pgxpool.Pool
 	safetyWindow     uint32
 	defensiveEnabled bool
+	reapConflicting  func(ctx context.Context, txHash chainhash.Hash, blockHeight, stableHorizon int64) (bool, error)
 	observers        []pruner.Observer
 	observersMu      sync.Mutex
 }
@@ -26,6 +32,11 @@ type Service struct {
 type Options struct {
 	Logger ulogger.Logger
 	Pool   *pgxpool.Pool
+
+	// ReapConflicting deletes one expired conflicting record and the spends its parents record for
+	// it, in one transaction. It returns false when it keeps the record. Defensive mode uses it for
+	// every conflicting record; without it they are deleted like the others.
+	ReapConflicting func(ctx context.Context, txHash chainhash.Hash, blockHeight, stableHorizon int64) (bool, error)
 }
 
 func NewService(tSettings *settings.Settings, opts Options) (*Service, error) {
@@ -46,6 +57,7 @@ func NewService(tSettings *settings.Settings, opts Options) (*Service, error) {
 		pool:             opts.Pool,
 		safetyWindow:     tSettings.GlobalBlockHeightRetention,
 		defensiveEnabled: tSettings.Pruner.UTXODefensiveEnabled,
+		reapConflicting:  opts.ReapConflicting,
 	}, nil
 }
 
@@ -84,28 +96,22 @@ func (s *Service) Prune(ctx context.Context, height uint32, blockHashStr string)
 	return deleted, nil
 }
 
-const victimsSQL = `SELECT hash FROM packed_txs
-WHERE delete_at_height IS NOT NULL AND delete_at_height <= $1
-AND (unmined_since IS NULL OR (flags & 4) <> 0)
-LIMIT $2`
-
 const clearUnminedDAHSQL = `UPDATE packed_txs SET delete_at_height = NULL
 WHERE delete_at_height IS NOT NULL AND delete_at_height <= $1
 AND unmined_since IS NOT NULL AND (flags & 4) = 0 AND preserve_until IS NULL`
 
-const lockVictimsSQL = `SELECT hash FROM packed_txs
-WHERE hash = ANY($1::bytea[]) AND delete_at_height IS NOT NULL AND delete_at_height <= $2
-AND (unmined_since IS NULL OR (flags & 4) <> 0)
-ORDER BY hash FOR UPDATE`
+// expiredFilter selects the records the pruner may delete at height $1.
+const expiredFilter = `t.delete_at_height IS NOT NULL AND t.delete_at_height <= $1
+AND (t.unmined_since IS NULL OR (t.flags & 4) <> 0)`
 
-// defensiveVictimsSQL only tombstones a row once every spender recorded in its slots is
-// itself stably mined. Slots are addressed by vout, so the slot count must come from the
-// physical length of the spends blob (page0_count counts only *spendable* outputs and is
-// smaller whenever the transaction has an unspendable output). Overflow pages carry their
-// own spend slots and are checked alongside page 0.
-const defensiveVictimsSQL = `SELECT t.hash FROM packed_txs t
-WHERE t.delete_at_height IS NOT NULL AND t.delete_at_height <= $1
-AND (t.unmined_since IS NULL OR (t.flags & 4) <> 0)
+// DefensiveFilter selects the records the defensive pruner may delete at height $1: a row goes only
+// once every spender recorded in its slots is itself mined at or below the stable horizon $2. It
+// expects packed_txs aliased as t.
+//
+// Slots are addressed by vout, so the slot count must come from the physical length of the spends
+// blob (page0_count counts only *spendable* outputs and is smaller whenever the transaction has an
+// unspendable output). Overflow pages carry their own spend slots and are checked alongside page 0.
+const DefensiveFilter = expiredFilter + `
 AND NOT EXISTS (
   SELECT 1 FROM (
     SELECT substring(t.spends FROM g.slot * 40 + 1 FOR 32) AS spender
@@ -126,84 +132,144 @@ AND NOT EXISTS (
           WHERE (get_byte(child.block_refs, b.i * 12 + 4)
                + get_byte(child.block_refs, b.i * 12 + 5) * 256
                + get_byte(child.block_refs, b.i * 12 + 6) * 65536
-               + get_byte(child.block_refs, b.i * 12 + 7) * 16777216) <= $3
+               + get_byte(child.block_refs, b.i * 12 + 7) * 16777216) <= $2
         )
     )
-)
-LIMIT $2`
+)`
+
+// filter returns the filter for the service's mode and its arguments.
+func (s *Service) filter(blockHeight uint32) (string, []any) {
+	if s.defensiveEnabled {
+		return DefensiveFilter, []any{int64(blockHeight), s.stableHorizon(blockHeight)}
+	}
+
+	return expiredFilter, []any{int64(blockHeight)}
+}
+
+func (s *Service) stableHorizon(blockHeight uint32) int64 {
+	return int64(blockHeight) - int64(s.safetyWindow)
+}
+
+func (s *Service) reapsConflicting() bool {
+	return s.defensiveEnabled && s.reapConflicting != nil
+}
 
 func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int64, error) {
 	var total int64
 
 	s.clearUnminedDeleteAtHeight(ctx, blockHeight)
 
+	filter, args := s.filter(blockHeight)
+	victimsSQL := `SELECT t.hash FROM packed_txs t WHERE ` + filter
+
+	if s.reapsConflicting() {
+		victimsSQL += ` AND (t.flags & 4) = 0`
+	}
+
+	victimsSQL += fmt.Sprintf(` LIMIT $%d`, len(args)+1)
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
 
-		var (
-			victims [][]byte
-			err     error
-		)
-
-		if s.defensiveEnabled {
-			stableHorizon := int64(blockHeight) - int64(s.safetyWindow)
-			victims, err = s.selectVictims(ctx, defensiveVictimsSQL, int64(blockHeight), stableHorizon)
-		} else {
-			victims, err = s.selectVictims(ctx, victimsSQL, int64(blockHeight), 0)
-		}
-
+		victims, err := selectHashes(ctx, s.pool, victimsSQL, append(slices.Clone(args), deleteChunkSize)...)
 		if err != nil {
 			return total, err
 		}
 
-		if len(victims) == 0 {
-			return total, nil
-		}
+		if len(victims) > 0 {
+			deleted, err := s.deleteVictims(ctx, victims, filter, args)
+			if err != nil {
+				return total, err
+			}
 
-		deleted, err := s.deleteVictims(ctx, victims, int64(blockHeight))
-		if err != nil {
-			return total, err
+			total += deleted
 		}
-
-		total += deleted
 
 		if len(victims) < deleteChunkSize {
-			return total, nil
+			break
 		}
 	}
+
+	if !s.reapsConflicting() {
+		return total, nil
+	}
+
+	reaped, err := s.reapExpiredConflicting(ctx, blockHeight)
+
+	return total + reaped, err
+}
+
+// reapExpiredConflicting reaps the expired conflicting records, each in its own transaction. A
+// record that cannot be reaped is kept and tried again at the next block.
+func (s *Service) reapExpiredConflicting(ctx context.Context, blockHeight uint32) (int64, error) {
+	height, horizon := int64(blockHeight), s.stableHorizon(blockHeight)
+
+	victims, err := selectHashes(ctx, s.pool,
+		`SELECT t.hash FROM packed_txs t WHERE (t.flags & 4) <> 0 AND `+DefensiveFilter, height, horizon)
+	if err != nil {
+		return 0, err
+	}
+
+	var reaped int64
+
+	for _, victim := range victims {
+		if err = ctx.Err(); err != nil {
+			return reaped, err
+		}
+
+		hash := chainhash.Hash(victim)
+
+		ok, reapErr := s.reapConflicting(ctx, hash, height, horizon)
+		if reapErr != nil {
+			s.logger.Errorf("[packedsql pruner] keeping conflicting transaction %s: %v", hash, reapErr)
+			continue
+		}
+
+		if ok {
+			reaped++
+		}
+	}
+
+	return reaped, nil
 }
 
 // clearUnminedDeleteAtHeight drops a stale delete_at_height from unmined, non-conflicting, non-preserved
 // rows (a reorg moves a fully spent tx off the main chain without touching its DAH). A failure is only
 // logged: nothing is deleted on its account, because the victim queries skip unmined rows too.
 func (s *Service) clearUnminedDeleteAtHeight(ctx context.Context, blockHeight uint32) {
-	ct, err := s.pool.Exec(ctx, clearUnminedDAHSQL, int64(blockHeight))
+	var cleared int64
+
+	err := pgtx.Retry(ctx, func() error {
+		ct, err := s.pool.Exec(ctx, clearUnminedDAHSQL, int64(blockHeight))
+		cleared = ct.RowsAffected()
+
+		return err
+	})
 	if err != nil {
 		s.logger.Errorf("[packedsql pruner] failed to clear delete_at_height of unmined records: %v", err)
 		return
 	}
 
-	if ct.RowsAffected() > 0 {
-		s.logger.Infof("[packedsql pruner] cleared delete_at_height of %d unmined records", ct.RowsAffected())
+	if cleared > 0 {
+		s.logger.Infof("[packedsql pruner] cleared delete_at_height of %d unmined records", cleared)
 	}
 }
 
-func (s *Service) selectVictims(ctx context.Context, query string, height, extra int64) ([][]byte, error) {
-	args := []any{height, deleteChunkSize}
-	if query == defensiveVictimsSQL {
-		args = append(args, extra)
-	}
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
 
-	rows, err := s.pool.Query(ctx, query, args...)
+func selectHashes(ctx context.Context, q querier, query string, args ...any) ([][]byte, error) {
+	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
 		return nil, errors.NewStorageError("packedsql pruner: victim query failed", err)
 	}
 
 	defer rows.Close()
 
-	var victims [][]byte
+	var hashes [][]byte
 
 	for rows.Next() {
 		var h []byte
@@ -211,68 +277,63 @@ func (s *Service) selectVictims(ctx context.Context, query string, height, extra
 			return nil, errors.NewStorageError("packedsql pruner: victim scan failed", err)
 		}
 
-		victims = append(victims, h)
+		hashes = append(hashes, h)
 	}
-
-	return victims, rows.Err()
-}
-
-// deleteVictims re-checks eligibility under a row lock in the delete transaction, so a concurrent
-// Unspend, SetConflicting or lock that cleared delete_at_height after the victim select keeps its
-// row and pages.
-func (s *Service) deleteVictims(ctx context.Context, victims [][]byte, height int64) (int64, error) {
-	dbTx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return 0, errors.NewStorageError("packedsql pruner: failed to begin delete transaction", err)
-	}
-
-	defer func() { _ = dbTx.Rollback(ctx) }()
-
-	rows, err := dbTx.Query(ctx, lockVictimsSQL, victims, height)
-	if err != nil {
-		return 0, errors.NewStorageError("packedsql pruner: victim lock failed", err)
-	}
-
-	var confirmed [][]byte
-
-	for rows.Next() {
-		var h []byte
-		if err = rows.Scan(&h); err != nil {
-			rows.Close()
-			return 0, errors.NewStorageError("packedsql pruner: victim lock scan failed", err)
-		}
-
-		confirmed = append(confirmed, h)
-	}
-
-	rows.Close()
 
 	if err = rows.Err(); err != nil {
-		return 0, errors.NewStorageError("packedsql pruner: victim lock rows failed", err)
+		return nil, errors.NewStorageError("packedsql pruner: victim rows failed", err)
 	}
 
-	if len(confirmed) == 0 {
-		return 0, nil
-	}
+	return hashes, nil
+}
 
-	for _, stmt := range []string{
-		`DELETE FROM packed_tx_pages WHERE hash = ANY($1::bytea[])`,
-		`DELETE FROM utxo_overrides WHERE hash = ANY($1::bytea[])`,
-		`DELETE FROM conflicting_children WHERE hash = ANY($1::bytea[]) OR child_hash = ANY($1::bytea[])`,
-	} {
-		if _, err = dbTx.Exec(ctx, stmt, confirmed); err != nil {
-			return 0, errors.NewStorageError("packedsql pruner: side-table delete failed", err)
+// deleteVictims locks the victims and then selects them again with the same filter. The second
+// statement reads what committed while the first one waited, so a row that an Unspend, SetConflicting
+// or lock made ineligible after the victim select is kept, and so is one whose spender a reorg unmined.
+func (s *Service) deleteVictims(ctx context.Context, victims [][]byte, filter string, args []any) (int64, error) {
+	var deleted int64
+
+	err := pgtx.Run(ctx, s.pool, "packedsql pruner delete", func(dbTx pgx.Tx) error {
+		deleted = 0
+
+		if _, err := dbTx.Exec(ctx,
+			`SELECT 1 FROM packed_txs WHERE hash = ANY($1::bytea[]) ORDER BY hash FOR UPDATE`, victims); err != nil {
+			return errors.NewStorageError("packedsql pruner: victim lock failed", err)
 		}
-	}
 
-	ct, err := dbTx.Exec(ctx, `DELETE FROM packed_txs WHERE hash = ANY($1::bytea[])`, confirmed)
+		confirmed, err := selectHashes(ctx, dbTx,
+			fmt.Sprintf(`SELECT t.hash FROM packed_txs t WHERE t.hash = ANY($%d::bytea[]) AND `, len(args)+1)+filter,
+			append(slices.Clone(args), victims)...)
+		if err != nil {
+			return err
+		}
+
+		if len(confirmed) == 0 {
+			return nil
+		}
+
+		for _, stmt := range []string{
+			`DELETE FROM packed_tx_pages WHERE hash = ANY($1::bytea[])`,
+			`DELETE FROM utxo_overrides WHERE hash = ANY($1::bytea[])`,
+			`DELETE FROM conflicting_children WHERE hash = ANY($1::bytea[]) OR child_hash = ANY($1::bytea[])`,
+		} {
+			if _, err = dbTx.Exec(ctx, stmt, confirmed); err != nil {
+				return errors.NewStorageError("packedsql pruner: side-table delete failed", err)
+			}
+		}
+
+		ct, err := dbTx.Exec(ctx, `DELETE FROM packed_txs WHERE hash = ANY($1::bytea[])`, confirmed)
+		if err != nil {
+			return errors.NewStorageError("packedsql pruner: master delete failed", err)
+		}
+
+		deleted = ct.RowsAffected()
+
+		return nil
+	})
 	if err != nil {
-		return 0, errors.NewStorageError("packedsql pruner: master delete failed", err)
+		return 0, err
 	}
 
-	if err = dbTx.Commit(ctx); err != nil {
-		return 0, errors.NewStorageError("packedsql pruner: failed to commit delete transaction", err)
-	}
-
-	return ct.RowsAffected(), nil
+	return deleted, nil
 }

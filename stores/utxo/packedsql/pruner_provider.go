@@ -36,8 +36,9 @@ func (s *Store) GetPrunerService() (pruner.Service, error) {
 	}
 
 	prunerService, err := packedpruner.NewService(s.settings, packedpruner.Options{
-		Logger: s.logger,
-		Pool:   s.pool,
+		Logger:          s.logger,
+		Pool:            s.pool,
+		ReapConflicting: s.reapConflicting,
 	})
 	if err != nil {
 		return nil, err
