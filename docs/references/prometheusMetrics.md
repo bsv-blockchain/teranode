@@ -102,7 +102,7 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_coinbase_divergence_total`                        | CounterVec   | Coinbase-divergence events by outcome (label: `outcome`); every detection records exactly one follow-up outcome, so `detected == repaired + no_gap + escalated + aborted` |
 | `teranode_blockassembly_conflict_intents_pending`                         | Gauge        | Number of pending conflict-resolution WAL intents found at startup (interrupted ProcessConflicting/ReverseProcessConflicting operations awaiting replay) |
 | `teranode_blockassembly_conflict_intent_replay_total`                     | CounterVec   | Total conflict-resolution WAL intent replays at startup, by result (label: `result`) |
-| `teranode_blockassembly_subtree_store_step_seconds` | HistogramVec | Wall time of each step of storing a subtree: meta_build, meta_write, subtree_write (label: `step`) |
+| `teranode_blockassembly_subtree_store_step_seconds` | HistogramVec | Wall time of each step of storing a subtree: meta_build, positions_write, meta_write, subtree_write (label: `step`) |
 | `teranode_blockassembly_last_mining_candidate_timestamp_seconds` | Gauge | Unix time at which block assembly last served a mining candidate |
 
 ## Blockchain Service Metrics

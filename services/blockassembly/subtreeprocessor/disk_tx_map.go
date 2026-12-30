@@ -1084,6 +1084,77 @@ func (m *DiskTxMap) Position(hash chainhash.Hash) uint64 {
 	return position
 }
 
+// AppendSerialized is SplitTxInpointsMap.AppendSerialized for the disk map: it copies the inpoints
+// bytes of hash's record to dst without decoding them, and returns the lane position the same
+// record keeps. A read error is returned, not recorded on the map, as GetWithErr does.
+func (m *DiskTxMap) AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error) {
+	return m.appendStored(dst, hash, false)
+}
+
+// AppendMetaInpoints is AppendSerialized, refusing inpoints without parents, which a disk map reads
+// back as never set, with subtreepkg.ErrCannotSerializeSubtreeNotSet.
+func (m *DiskTxMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error) {
+	return m.appendStored(dst, hash, true)
+}
+
+func (m *DiskTxMap) appendStored(dst []byte, hash chainhash.Hash, requireParents bool) ([]byte, uint64, bool, error) {
+	s, g, entry, exists := m.pinEntry(hash)
+	if !exists {
+		return dst, 0, false, nil
+	}
+
+	// the record can alias a mapped log file, so it is copied before the generation is unpinned
+	defer unpin(s, g)
+
+	logIdx := g.logOf(hash)
+
+	payload, magic, err := readRecord(g, logIdx, entryOffset(entry))
+	if err != nil {
+		return dst, 0, false, err
+	}
+
+	serialized, position := splitPositioned(payload, magic)
+
+	parents, size, ok := serializedInpointsSize(serialized)
+	if !ok {
+		return dst, 0, false, errors.NewStorageError("disk tx map: decoding inpoints of %s on log segment %d", hash.String(), logIdx)
+	}
+
+	if requireParents && parents == 0 {
+		return dst, 0, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
+	}
+
+	return append(dst, serialized[:size]...), position, true, nil
+}
+
+// serializedInpointsSize returns the number of parents of the inpoints at the start of b, in
+// TxInpoints.Serialize's wire format, and the bytes they take. ok is false when b is shorter than
+// its counts say.
+func serializedInpointsSize(b []byte) (parents uint32, size int, ok bool) {
+	if len(b) < 4 {
+		return 0, 0, false
+	}
+
+	parents = binary.LittleEndian.Uint32(b)
+
+	// in 64 bits, so no count can wrap the offset
+	offset := 4 + uint64(parents)*chainhash.HashSize
+
+	for i := uint32(0); i < parents; i++ {
+		if offset+4 > uint64(len(b)) {
+			return 0, 0, false
+		}
+
+		offset += 4 + 4*uint64(binary.LittleEndian.Uint32(b[offset:]))
+	}
+
+	if offset > uint64(len(b)) {
+		return 0, 0, false
+	}
+
+	return parents, int(offset), true //nolint:gosec // at most len(b)
+}
+
 // PositionWithErr is Position returning a read error instead of recording it on the map. A caller
 // that runs beside the processor, such as the subtree storage worker, uses it, so a read error it
 // causes is not taken by the processor's next check for its own, as GetWithErr does for Get.

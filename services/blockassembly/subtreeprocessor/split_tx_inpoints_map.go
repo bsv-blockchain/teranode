@@ -384,21 +384,22 @@ func (s *SplitTxInpointsMap) Get(hash chainhash.Hash) (*subtreepkg.TxInpoints, b
 }
 
 // AppendSerialized appends the inpoints of hash to dst in TxInpoints.Serialize's
-// wire format, without decoding them. found reports whether hash is in the map;
+// wire format, without decoding them, and returns the lane position the same
+// record keeps, 0 for none. found reports whether hash is in the map;
 // err is what Serialize would have returned for the stored inpoints (they cannot
 // be serialized, or are nil), in which case dst is returned unchanged.
-func (s *SplitTxInpointsMap) AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error) {
+func (s *SplitTxInpointsMap) AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error) {
 	return s.appendPayload(dst, hash, false)
 }
 
 // AppendMetaInpoints is AppendSerialized with the check subtreepkg.Meta.Serialize
 // makes on every node but the first: inpoints whose parent hashes were never set
 // (nil, as opposed to empty) are refused with subtreepkg.ErrCannotSerializeSubtreeNotSet.
-func (s *SplitTxInpointsMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error) {
+func (s *SplitTxInpointsMap) AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error) {
 	return s.appendPayload(dst, hash, true)
 }
 
-func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, requireParents bool) ([]byte, bool, error) {
+func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, requireParents bool) ([]byte, uint64, bool, error) {
 	b := s.bucket(hash)
 
 	b.mu.Lock()
@@ -406,21 +407,21 @@ func (s *SplitTxInpointsMap) appendPayload(dst []byte, hash chainhash.Hash, requ
 
 	h, ok := b.handle(hash)
 	if !ok {
-		return dst, false, nil
+		return dst, 0, false, nil
 	}
 
 	rec := b.record(h)
 
 	switch flags := rec[2]; {
 	case flags&recordNil != 0:
-		return dst, true, errNilInpoints
+		return dst, 0, true, errNilInpoints
 	case flags&recordNoVouts != 0:
-		return dst, true, subtreepkg.ErrParentTxHashesMismatch
+		return dst, 0, true, subtreepkg.ErrParentTxHashesMismatch
 	case requireParents && flags&recordParentsSet == 0:
-		return dst, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
+		return dst, 0, true, subtreepkg.ErrCannotSerializeSubtreeNotSet
 	}
 
-	return append(dst, recordPayload(rec)...), true, nil
+	return append(dst, recordPayload(rec)...), recordPosition(rec), true, nil
 }
 
 // Position returns the lane position kept with hash, or 0 when the map does not hold hash or

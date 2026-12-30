@@ -1,12 +1,15 @@
 package blockvalidation
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -2340,6 +2344,413 @@ func TestMinedStepAtLanes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// reorgFilesBlock is a block whose subtrees' files are in a file store that schedules its deletions
+// in a blockchain SQL store, as the pruner reads them.
+type reorgFilesBlock struct {
+	quickLaneCommitFixture
+	deletions *blockchainsql.SQL
+}
+
+func newReorgFilesBlock(t *testing.T, seed string) reorgFilesBlock {
+	t.Helper()
+
+	f := newQuickLaneCommitFixture(t, seed)
+	withSubtreeFiles(t, f)
+
+	_, deletions := realSubtreeStore(t, f.bv.logger, f.bv.settings)
+	f.bv.subtreeStore = fileSubtreeStoreFrom(t, f.bv.subtreeStore, f.block.Subtrees, sqlScheduler{deletions})
+
+	return reorgFilesBlock{quickLaneCommitFixture: f, deletions: deletions}
+}
+
+// write stores fileType of each subtree due at height due, or permanent at 0.
+func (f reorgFilesBlock) write(t *testing.T, fileType fileformat.FileType, due uint32) {
+	t.Helper()
+
+	opts := []options.FileOption{options.WithAllowOverwrite(true)}
+	if due > 0 {
+		opts = append(opts, options.WithDeleteAt(due))
+	}
+
+	for _, hash := range f.block.Subtrees {
+		require.NoError(t, f.bv.subtreeStore.Set(context.Background(), hash[:], fileType, []byte("reorg file"), opts...))
+	}
+}
+
+// requireDue checks the scheduled deletion height of each subtree's fileType, 0 for none.
+func (f reorgFilesBlock) requireDue(t *testing.T, fileType fileformat.FileType, want uint32) {
+	t.Helper()
+
+	scheduled, _, err := f.deletions.ListScheduledBlobDeletions(context.Background(), &blockchainsql.ListFilters{Limit: 100})
+	require.NoError(t, err)
+
+	for i, hash := range f.block.Subtrees {
+		got := uint32(0)
+
+		for _, d := range scheduled {
+			if bytes.Equal(d.BlobKey, hash[:]) && d.FileType == string(fileType) {
+				got = d.DeleteAtHeight
+			}
+		}
+
+		require.Equal(t, want, got, "deletion height of subtree %d's %s file", i, fileType)
+	}
+}
+
+// atLanes moves the fixture to stage lanes, with the lane reader the daemon starts.
+func (f reorgFilesBlock) atLanes(t *testing.T) {
+	t.Helper()
+
+	f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+	withLaneReader(t, f.quickLaneCommitFixture)
+}
+
+// retentions sets what the keep height is counted from, with coinbase maturity 100. It also drops
+// the fixture's checkpoint, which block 1 is below, so that a missing file is counted.
+func (f reorgFilesBlock) retentions(global uint32, utxoAdjustment, subtreeAdjustment int32) {
+	params := *f.bv.settings.ChainCfgParams
+	params.CoinbaseMaturity = 100
+	params.Checkpoints = nil
+	f.bv.settings.ChainCfgParams = &params
+
+	f.bv.settings.GlobalBlockHeightRetention = global
+	f.bv.settings.UtxoStore.BlockHeightRetentionAdjustment = utxoAdjustment
+	f.bv.settings.SubtreeValidation.BlockHeightRetentionAdjustment = subtreeAdjustment
+}
+
+func (f reorgFilesBlock) minedSet(t *testing.T) bool {
+	t.Helper()
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	return meta.MinedSet
+}
+
+// reorgFileCallStore records the Exists and SetDAH calls on the files a reorg undoes a block from,
+// and fails them when told to.
+type reorgFileCallStore struct {
+	blob.Store
+	failExists, failSetDAH, claimExists atomic.Bool
+	calls                               atomic.Int64
+}
+
+func isReorgFile(fileType fileformat.FileType) bool {
+	return fileType == fileformat.FileTypeSubtreeMeta || fileType == fileformat.FileTypeSubtreeLanePositions
+}
+
+func (s *reorgFileCallStore) Exists(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (bool, error) {
+	if isReorgFile(fileType) {
+		s.calls.Add(1)
+
+		if s.failExists.Load() {
+			return false, errors.NewStorageError("the subtree store cannot say")
+		}
+
+		if s.claimExists.Load() {
+			return true, nil
+		}
+	}
+
+	return s.Store.Exists(ctx, key, fileType, opts...)
+}
+
+func (s *reorgFileCallStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if isReorgFile(fileType) {
+		s.calls.Add(1)
+
+		if s.failSetDAH.Load() {
+			return errors.NewStorageError("the subtree store refuses the deletion height")
+		}
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+// At lanes the mined step moves the deletion of a block's lane positions and meta files to a height
+// counted from the block, so they outlive any reorg that can undo it. It never shortens one.
+func TestMinedStepAtLanesKeepsReorgFiles(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		// due is the files' deletion height before the step, 0 for permanent.
+		due                 uint32
+		global              uint32
+		utxoAdj, subtreeAdj int32
+		rowsStored, unmoved bool
+		keep                uint32
+	}{
+		{name: "stored well before its block, kept for the UTXO retention", due: 3, global: 5, utxoAdj: 5, keep: 10},
+		{name: "UTXO retention 0, kept for the coinbase maturity", due: 3, global: 5, utxoAdj: -5, keep: 100},
+		{name: "the subtree retention is the longest", due: 3, global: 5, subtreeAdj: 20, keep: 25},
+		{name: "the global retention is the longest", due: 3, global: 20, utxoAdj: -15, subtreeAdj: -15, keep: 20},
+		{name: "already due later", due: 1000, global: 5, utxoAdj: 5, unmoved: true},
+		{name: "permanent", global: 5, utxoAdj: 5, unmoved: true},
+		// A process that died after the rows and before mined_set runs the step again.
+		{name: "lane rows already stored", due: 3, global: 5, utxoAdj: 5, rowsStored: true, keep: 10},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newReorgFilesBlock(t, "REORG_FILES_"+c.name)
+
+			if c.rowsStored {
+				storeWithRows(t, f.quickLaneCommitFixture)
+			} else {
+				storeWithBitmaps(t, f.quickLaneCommitFixture)
+			}
+
+			f.write(t, fileformat.FileTypeSubtreeLanePositions, c.due)
+			f.write(t, fileformat.FileTypeSubtreeMeta, c.due)
+			f.retentions(c.global, c.utxoAdj, c.subtreeAdj)
+			f.atLanes(t)
+
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.True(t, f.minedSet(t))
+
+			want := f.block.Height + c.keep
+			if c.unmoved {
+				want = c.due
+			}
+
+			f.requireDue(t, fileformat.FileTypeSubtreeLanePositions, want)
+			f.requireDue(t, fileformat.FileTypeSubtreeMeta, want)
+		})
+	}
+}
+
+// A store that fails to keep the reorg files leaves the block not mined, for the retry, however
+// often it fails; once it answers, the files are kept and mined_set is set.
+func TestMinedStepAtLanesWaitsForItsReorgFiles(t *testing.T) {
+	ctx := context.Background()
+
+	for _, c := range []struct {
+		name  string
+		fault func(s *reorgFileCallStore) *atomic.Bool
+	}{
+		{name: "SetDAH fails", fault: func(s *reorgFileCallStore) *atomic.Bool { return &s.failSetDAH }},
+		{name: "Exists fails", fault: func(s *reorgFileCallStore) *atomic.Bool { return &s.failExists }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newReorgFilesBlock(t, "REORG_FAULT_"+c.name)
+			storeWithBitmaps(t, f.quickLaneCommitFixture)
+			f.write(t, fileformat.FileTypeSubtreeLanePositions, 3)
+			f.write(t, fileformat.FileTypeSubtreeMeta, 3)
+			f.retentions(5, -5, 0)
+			f.atLanes(t)
+
+			store := &reorgFileCallStore{Store: f.bv.subtreeStore}
+			f.bv.subtreeStore = store
+			c.fault(store).Store(true)
+
+			for range 2 {
+				require.ErrorIs(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()), errors.ErrStorageError)
+				require.False(t, f.minedSet(t))
+			}
+
+			c.fault(store).Store(false)
+
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.True(t, f.minedSet(t))
+			f.requireDue(t, fileformat.FileTypeSubtreeLanePositions, f.block.Height+100)
+			f.requireDue(t, fileformat.FileTypeSubtreeMeta, f.block.Height+100)
+		})
+	}
+}
+
+// Subtrees stored before the upgrade have no lane positions or meta file: each is counted, the
+// block is mined, and the file that is there is still kept.
+func TestMinedStepAtLanesPassesOverMissingReorgFiles(t *testing.T) {
+	ctx := context.Background()
+	failures := func(t *testing.T, file string) float64 {
+		return membershipMetric(t, "teranode_lane_reorg_file_failures_total", map[string]string{"file": file, "reason": lane.ReorgFileNotExtended})
+	}
+
+	for _, c := range []struct {
+		name            string
+		positions, meta bool
+		// goneAfterExists is a file that goes between Exists and SetDAH, on a store whose SetDAH
+		// says so; the other rows' store accepts a missing file, as the memory and S3 stores do.
+		goneAfterExists bool
+		// belowCheckpoint is where quick validation stores no positions file: nothing is counted.
+		belowCheckpoint bool
+	}{
+		{name: "no lane positions file", meta: true},
+		{name: "no meta file", positions: true},
+		{name: "neither"},
+		{name: "gone between Exists and SetDAH", meta: true, goneAfterExists: true},
+		{name: "below the checkpoint", meta: true, belowCheckpoint: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newReorgFilesBlock(t, "REORG_MISSING_"+c.name)
+			storeWithBitmaps(t, f.quickLaneCommitFixture)
+
+			present := map[fileformat.FileType]bool{fileformat.FileTypeSubtreeLanePositions: c.positions, fileformat.FileTypeSubtreeMeta: c.meta}
+			for fileType, there := range present {
+				for _, hash := range f.block.Subtrees {
+					// quick validation may have written one.
+					err := f.bv.subtreeStore.Del(ctx, hash[:], fileType)
+					if !errors.Is(err, errors.ErrNotFound) {
+						require.NoError(t, err)
+					}
+				}
+
+				if there {
+					f.write(t, fileType, 3)
+				}
+			}
+
+			f.retentions(5, 5, 0)
+			f.atLanes(t)
+
+			if c.belowCheckpoint {
+				f.bv.settings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{0x01}}}
+			}
+
+			if c.goneAfterExists {
+				store := &reorgFileCallStore{Store: f.bv.subtreeStore}
+				store.claimExists.Store(true)
+				f.bv.subtreeStore = store
+			} else {
+				f.bv.subtreeStore = missAcceptingSetDAHStore{Store: f.bv.subtreeStore}
+			}
+
+			positionsBefore, metaBefore := failures(t, lane.ReorgFilePositions), failures(t, lane.ReorgFileMeta)
+			warns := &warnCaptureLogger{Logger: f.bv.logger}
+			f.bv.logger = warns
+
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.True(t, f.minedSet(t))
+
+			wantWarnings := 1
+			if c.belowCheckpoint {
+				wantWarnings = 0
+			}
+
+			require.Len(t, slices.DeleteFunc(slices.Clone(warns.warnings), func(w string) bool {
+				return !strings.Contains(w, "files a reorg needs are missing")
+			}), wantWarnings, "at most one warning for the block")
+
+			missing := func(there bool) float64 {
+				if there || c.belowCheckpoint {
+					return 0
+				}
+
+				return float64(len(f.block.Subtrees))
+			}
+			require.Equal(t, missing(c.positions), failures(t, lane.ReorgFilePositions)-positionsBefore, "positions files counted")
+			require.Equal(t, missing(c.meta), failures(t, lane.ReorgFileMeta)-metaBefore, "meta files counted")
+
+			for fileType, there := range present {
+				if there {
+					f.requireDue(t, fileType, f.block.Height+10)
+				}
+			}
+		})
+	}
+}
+
+// Only a block a reorg can undo at lanes has its reorg files looked at: not an invalid one, a run
+// that unmarks it, or a step below lanes. A block below the checkpoint can be undone while syncing.
+func TestMinedStepLeavesReorgFilesAlone(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		migration settings.LaneMigration
+		looks     bool
+		run       func(t *testing.T, f reorgFilesBlock) error
+	}{
+		{name: "lanes, the control", migration: settings.LaneMigrationLanes, looks: true},
+		{name: "below the checkpoint", migration: settings.LaneMigrationLanes, looks: true, run: func(t *testing.T, f reorgFilesBlock) error {
+			params := *f.bv.settings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{0x01}}}
+			f.bv.settings.ChainCfgParams = &params
+
+			return f.bv.setTxMinedStatus(ctx, f.block.Hash())
+		}},
+		{name: "an invalidated block", migration: settings.LaneMigrationLanes, run: func(t *testing.T, f reorgFilesBlock) error {
+			_, err := f.client.InvalidateBlock(ctx, f.block.Hash())
+			require.NoError(t, err)
+
+			return f.bv.setTxMinedStatus(ctx, f.block.Hash(), true)
+		}},
+		// The mined step is never given one without the other, so each is also pinned alone.
+		{name: "an invalid block alone", migration: settings.LaneMigrationLanes, run: func(t *testing.T, f reorgFilesBlock) error {
+			return f.laneStep(t, true, false)
+		}},
+		{name: "a run that unmarks the block alone", migration: settings.LaneMigrationLanes, run: func(t *testing.T, f reorgFilesBlock) error {
+			return f.laneStep(t, false, true)
+		}},
+		{name: "off", migration: settings.LaneMigrationOff},
+		{name: "shadow", migration: settings.LaneMigrationShadow},
+		{name: "rows", migration: settings.LaneMigrationRows},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newReorgFilesBlock(t, "REORG_ALONE_"+c.name)
+			storeWithBitmaps(t, f.quickLaneCommitFixture)
+			f.write(t, fileformat.FileTypeSubtreeLanePositions, 3)
+			f.write(t, fileformat.FileTypeSubtreeMeta, 3)
+			f.retentions(5, 5, 0)
+			f.atLanes(t)
+			f.bv.settings.UtxoStore.LaneMigration = c.migration
+
+			store := &reorgFileCallStore{Store: f.bv.subtreeStore}
+			f.bv.subtreeStore = store
+
+			if c.run == nil {
+				require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			} else {
+				require.NoError(t, c.run(t, f))
+			}
+
+			require.True(t, f.minedSet(t))
+			require.Equal(t, c.looks, store.calls.Load() > 0, "calls on the reorg files")
+		})
+	}
+}
+
+// A subtree listed twice is kept once, nil and coinbase placeholder entries are skipped, and the
+// keep height stops at the largest height and does not wrap.
+func TestKeepReorgFilesListAndHeightLimits(t *testing.T) {
+	f := newSetMinedFixture(t, 4)
+	store := &reorgFileCallStore{Store: f.bv.subtreeStore}
+	f.bv.subtreeStore = store
+
+	params := *f.bv.settings.ChainCfgParams
+	params.Checkpoints = nil
+	f.bv.settings.ChainCfgParams = &params
+
+	hash := f.subtree.RootHash()
+	placeholder := subtreepkg.CoinbasePlaceholderHashValue
+	block := &model.Block{Header: f.block.Header, Height: 1, Subtrees: []*chainhash.Hash{hash, nil, &placeholder, hash}}
+
+	require.NoError(t, f.bv.keepReorgFiles(context.Background(), block, &model.BlockHeaderMeta{}, false))
+	// Exists for both files of the one subtree; neither is there, so no SetDAH.
+	require.Equal(t, int64(2), store.calls.Load())
+	require.Equal(t, uint32(math.MaxUint32), f.bv.reorgFileKeepHeight(math.MaxUint32-1))
+}
+
+// laneStep runs the lanes mined step on the stored block with its invalid flag and unset as given.
+func (f reorgFilesBlock) laneStep(t *testing.T, invalid, unset bool) error {
+	t.Helper()
+
+	block, err := f.client.GetBlock(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	altered := *meta
+	altered.Invalid = invalid
+
+	return f.bv.setLaneMinedStatus(context.Background(), block, &altered, altered.MinedSetGeneration, unset)
 }
 
 // strictGateStores counts what a strict refusal must not do: rows inserted, lane bitmaps files

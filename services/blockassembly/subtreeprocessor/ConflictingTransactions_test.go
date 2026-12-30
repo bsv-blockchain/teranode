@@ -561,6 +561,12 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 			{fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: 100 + retention, extendOnly: true},
 			{fileType: fileformat.FileTypeLaneProof, dah: 100 + retention, extendOnly: true},
 		}},
+		{"lanes at lanes", lanesettings.LaneMigrationLanes, []laneBitmapsDAH{
+			{fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: 100 + retention, extendOnly: true},
+			{fileType: fileformat.FileTypeSubtreeLanePositions, dah: 100 + retention, extendOnly: true},
+			{fileType: fileformat.FileTypeSubtreeMeta, dah: 100 + retention, extendOnly: true},
+			{fileType: fileformat.FileTypeLaneProof, dah: 100 + retention, extendOnly: true},
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// This test requires extensive setup and mocking
@@ -633,7 +639,19 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 				BlockIDs: []uint32{123},
 			}
 
-			mockUtxoStore.On("Get", mock.Anything, &tx1Hash, []fields.FieldName{fields.BlockIDs}).Return(tx1Meta, nil)
+			read := []fields.FieldName{fields.BlockIDs}
+
+			// at lanes the blocks a loser is in are also the lane rows that took its position
+			if c.lanes == lanesettings.LaneMigrationLanes {
+				lanetest.Install(t, lanetest.Options{})
+
+				read = append(read, fields.LanePosition)
+				tx1Meta.LanePosition = lanetest.FloorPos
+
+				mockBlockchainClient.On("GetChainTips", mock.Anything).Return([]*model.ChainTip{}, nil)
+			}
+
+			mockUtxoStore.On("Get", mock.Anything, &tx1Hash, read).Return(tx1Meta, nil)
 			mockBlockchainClient.On("GetBlockByID", mock.Anything, uint64(123)).Return(block, nil)
 
 			// Call the method under test
@@ -655,8 +673,8 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 			// Note: IsConflicting is not a field or method on subtree.Subtree, so we need to check another way
 			// For example, we could check if the node is still in the subtree or if its status has changed
 
-			// The lane bitmaps and proof files keep the rewritten subtree file's delete-at height, never
-			// shortened, and are extended before the subtree file is written, so a stop between keeps them longer.
+			// The companion files keep the rewritten subtree file's delete-at height, never shortened, and are
+			// extended before the subtree file is written, so a stop between keeps them longer.
 			require.Equal(t, c.bitmapsDAHs, blobStore.dahs)
 			require.Equal(t, []int{len(c.bitmapsDAHs)}, blobStore.subtreeWrites)
 
@@ -667,15 +685,15 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 	}
 }
 
-// laneBitmapsDAH is one delete-at height given to a lane bitmaps or proof file.
+// laneBitmapsDAH is one delete-at height given to a companion file of a subtree or block.
 type laneBitmapsDAH struct {
 	fileType   fileformat.FileType
 	dah        uint32
 	extendOnly bool
 }
 
-// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps or proof file, and for
-// each subtree file write how many of those came before it.
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps, lane positions, meta or
+// proof file, and for each subtree file write how many of those came before it.
 type laneBitmapsDAHStore struct {
 	blob.Store
 
@@ -695,7 +713,7 @@ func (s *laneBitmapsDAHStore) Set(ctx context.Context, key []byte, fileType file
 }
 
 func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...blobOptions.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps || fileType == fileformat.FileTypeLaneProof {
+	if fileType != fileformat.FileTypeSubtree {
 		s.mu.Lock()
 		s.dahs = append(s.dahs, laneBitmapsDAH{fileType: fileType, dah: dah, extendOnly: blobOptions.MergeOptions(nil, opts).ExtendOnly})
 		s.mu.Unlock()

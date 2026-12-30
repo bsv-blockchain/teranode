@@ -659,7 +659,7 @@ func TestStoreQueue_ADroppedRequestsDeletedTxsAreCleanedUp(t *testing.T) {
 	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
 
 	hash := stp.chainedSubtrees[3].Nodes[1].Hash
-	stp.deletedTxs.Set(hash, subtreepkg.TxInpoints{})
+	stp.deletedTxs.Set(hash, DeletedTx{})
 
 	before := q.Len()
 	stp.retireChainedSubtrees() // at the limit: the waiting requests of the retired chain are dropped
@@ -797,7 +797,7 @@ func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testi
 	require.True(t, x.IsMmapBacked(), "precondition: mmap mode")
 
 	hash := x.Nodes[1].Hash
-	stp.deletedTxs.Set(hash, subtreepkg.TxInpoints{})
+	stp.deletedTxs.Set(hash, DeletedTx{})
 
 	stp.retireChainedSubtrees() // no pressure: its request stays queued
 	stp.precomputedMiningData.Store(nil)
@@ -1240,7 +1240,7 @@ func TestStoreQueue_ACancelledRequestsCleanupRunsBeforeItsSubtreeIsUnmapped(t *t
 	require.True(t, x.IsMmapBacked(), "precondition: mmap mode")
 
 	hash := x.Nodes[1].Hash
-	stp.deletedTxs.Set(hash, subtreepkg.TxInpoints{})
+	stp.deletedTxs.Set(hash, DeletedTx{})
 
 	stp.retireChainedSubtrees() // no pressure: its request stays queued, stale
 	stp.precomputedMiningData.Store(nil)

@@ -7,18 +7,26 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// serializedInpointsMap is a parent tx map that keeps inpoints serialized (the
-// in-memory SplitTxInpointsMap). It copies a record into dst while holding its
-// own lock, so the bytes stay valid whatever the owner does to the map next.
+// serializedInpointsMap is a parent tx map that keeps inpoints serialized (SplitTxInpointsMap in
+// memory, DiskTxMap on disk). It copies a record into dst before it releases the record, so the
+// bytes stay valid whatever the owner does to the map next, and returns the lane position that
+// record keeps, 0 for none.
 type serializedInpointsMap interface {
 	// AppendSerialized appends TxInpoints.Serialize's output for hash.
-	AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error)
+	AppendSerialized(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error)
 	// AppendMetaInpoints is AppendSerialized, refusing inpoints whose parent
 	// hashes were never set, as Meta.Serialize does for every node but the first.
-	AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, found bool, err error)
+	AppendMetaInpoints(dst []byte, hash chainhash.Hash) (out []byte, position uint64, found bool, err error)
 }
+
+var (
+	_ serializedInpointsMap = (*subtreeprocessor.SplitTxInpointsMap)(nil)
+	_ serializedInpointsMap = (*subtreeprocessor.DiskTxMap)(nil)
+)
 
 var emptyInpointsWire = [4]byte{} // TxInpoints.Serialize of inpoints without parents
 
@@ -34,7 +42,12 @@ var emptyInpointsWire = [4]byte{} // TxInpoints.Serialize of inpoints without pa
 // Meta and serializing it fails: a node with no inpoints anywhere, inpoints
 // that cannot be serialized, or parent hashes that were never set on any node
 // but the first.
-func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpointsMap, deletedTxs *txmap.SyncedMap[chainhash.Hash, subtreepkg.TxInpoints]) ([]byte, error) {
+//
+// A node whose record cannot be read, a storage error, is reported to readFailed, when not nil, and
+// then looked up in deletedTxs as a node the map does not have is. When positions is not nil it
+// has one element per node and receives each node's lane position from the same read, 0 for the
+// coinbase placeholder, and a node without a valid one fails the build.
+func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpointsMap, deletedTxs *txmap.SyncedMap[chainhash.Hash, subtreeprocessor.DeletedTx], positions []uint64, readFailed func(node chainhash.Hash, err error)) ([]byte, error) {
 	nodes := subtree.Nodes
 
 	// root hash, node count, and for a typical tx one parent with a vout or two
@@ -50,44 +63,65 @@ func buildSubtreeMetaBytes(subtree *subtreepkg.Subtree, parents serializedInpoin
 
 			out = append(out, emptyInpointsWire[:]...)
 
+			if positions != nil {
+				positions[idx] = lane.None
+			}
+
 			continue
 		}
 
 		var (
-			found bool
-			err   error
+			position uint64
+			found    bool
+			err      error
 		)
 
 		if idx == 0 {
-			out, found, err = parents.AppendSerialized(out, node.Hash)
+			out, position, found, err = parents.AppendSerialized(out, node.Hash)
 		} else {
-			out, found, err = parents.AppendMetaInpoints(out, node.Hash)
+			out, position, found, err = parents.AppendMetaInpoints(out, node.Hash)
 		}
 
 		if err != nil {
-			return nil, errors.NewProcessingError("inpoints of node %s cannot be serialized", node.Hash.String(), err)
+			if !errors.Is(err, errors.ErrStorageError) {
+				return nil, errors.NewProcessingError("inpoints of node %s cannot be serialized", node.Hash.String(), err)
+			}
+
+			if readFailed != nil {
+				readFailed(node.Hash, err)
+			}
+
+			found = false
 		}
 
-		if found {
-			continue
-		}
-
-		if deletedTxs == nil {
-			return nil, errors.NewProcessingError("inpoints of node %s not found", node.Hash.String())
-		}
-
-		deleted, found := deletedTxs.Get(node.Hash)
 		if !found {
-			return nil, errors.NewProcessingError("inpoints of node %s not found in the parent tx map or the deleted txs", node.Hash.String())
+			if deletedTxs == nil {
+				return nil, errors.NewProcessingError("inpoints of node %s not found", node.Hash.String())
+			}
+
+			deleted, ok := deletedTxs.Get(node.Hash)
+			if !ok {
+				return nil, errors.NewProcessingError("inpoints of node %s not found in the parent tx map or the deleted txs", node.Hash.String())
+			}
+
+			if idx != 0 && deleted.Inpoints.ParentTxHashes == nil {
+				return nil, errors.NewProcessingError("parent tx hashes are not set for node %s", node.Hash.String())
+			}
+
+			out, err = deleted.Inpoints.AppendSerialized(out)
+			if err != nil {
+				return nil, errors.NewProcessingError("inpoints of node %s cannot be serialized", node.Hash.String(), err)
+			}
+
+			position = deleted.LanePosition
 		}
 
-		if idx != 0 && deleted.ParentTxHashes == nil {
-			return nil, errors.NewProcessingError("parent tx hashes are not set for node %s", node.Hash.String())
-		}
+		if positions != nil {
+			if !lane.Valid(position) {
+				return nil, errors.NewProcessingError("node %s has no valid lane position", node.Hash.String())
+			}
 
-		out, err = deleted.AppendSerialized(out)
-		if err != nil {
-			return nil, errors.NewProcessingError("inpoints of node %s cannot be serialized", node.Hash.String(), err)
+			positions[idx] = position
 		}
 	}
 

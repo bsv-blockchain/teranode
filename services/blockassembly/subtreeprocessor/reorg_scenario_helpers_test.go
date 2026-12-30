@@ -1,6 +1,7 @@
 package subtreeprocessor
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"math"
@@ -25,8 +26,11 @@ import (
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -187,6 +191,16 @@ type reorgScenarioConfig struct {
 	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
 	// difference unless it is set, and a success as one when it is.
 	expectErr bool
+
+	// laneStep, when set, runs the processor at that utxostore_laneMigration step with
+	// blockassembly_storeTxInpointsForSubtreeMeta off, loads the pool as lanePositions does, stores
+	// every block with its meta and lane positions files, the latter holding a position of its own
+	// per tx (sc.filePositions), and counts the UTXO store reads by field (sc.reads).
+	laneStep settings.LaneMigration
+
+	// lostSharedFirst puts the lost-block transactions the winners have first in the block, so the
+	// ones they lack sit in its later subtrees.
+	lostSharedFirst bool
 }
 
 type reorgScenario struct {
@@ -207,8 +221,12 @@ type reorgScenario struct {
 	winnerIDs  []scenarioID
 	rawD1Txs   []*bt.Tx
 
-	// laneKeeper is set with cfg.lanePositions.
+	// laneKeeper is set with cfg.lanePositions and cfg.laneStep.
 	laneKeeper *recordingLaneKeeper
+
+	// filePositions and reads are set with cfg.laneStep.
+	filePositions map[chainhash.Hash]uint64
+	reads         *fieldReadStore
 
 	// cbChildTxs are the pending transactions that spend the lost block's coinbase, and
 	// lostCoinbase is that coinbase.
@@ -485,6 +503,12 @@ func newReorgScenario(t testing.TB, cfg reorgScenarioConfig) *reorgScenario {
 
 	rng.Shuffle(len(sc.lostIDs), func(i, j int) { sc.lostIDs[i], sc.lostIDs[j] = sc.lostIDs[j], sc.lostIDs[i] })
 	sc.orderLostChildrenAfterParents()
+
+	if cfg.lostSharedFirst {
+		slices.SortStableFunc(sc.lostIDs, func(a, b scenarioID) int {
+			return cmp.Compare(a.kind(), b.kind()) // kindLostShared is the lowest
+		})
+	}
 
 	// The pending set, with the first lostAlsoPending raw D1 transactions spread through it.
 	sc.pendingIDs = make([]scenarioID, 0, cfg.pending)
@@ -1012,6 +1036,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 
 	ctx := context.Background()
 	size := sc.cfg.subtreeSize
+	writeMeta := meta || sc.cfg.laneStep != ""
 	block := &model.Block{
 		Height:           height,
 		Header:           header,
@@ -1027,7 +1052,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 		require.NoError(t, err)
 
 		var stMeta *subtreepkg.Meta
-		if meta {
+		if writeMeta {
 			stMeta = subtreepkg.NewSubtreeMeta(st)
 		}
 
@@ -1035,7 +1060,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 		if first {
 			require.NoError(t, st.AddCoinbaseNode())
 
-			if meta {
+			if writeMeta {
 				require.NoError(t, stMeta.SetTxInpoints(0, subtreepkg.NewTxInpoints()))
 			}
 
@@ -1050,7 +1075,7 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 				require.NoError(t, st.AddConflictingNode(tx.node.Hash))
 			}
 
-			if meta {
+			if writeMeta {
 				require.NoError(t, stMeta.SetTxInpoints(st.Length()-1, tx.inpoints))
 			}
 		}
@@ -1059,10 +1084,14 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 		require.NoError(t, err)
 		require.NoError(t, sc.blobStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 
-		if meta {
+		if writeMeta {
 			metaBytes, err := stMeta.Serialize()
 			require.NoError(t, err)
 			require.NoError(t, sc.blobStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
+		}
+
+		if sc.cfg.laneStep != "" {
+			sc.storePositions(t, st)
 		}
 
 		block.Subtrees = append(block.Subtrees, st.RootHash())
@@ -1070,6 +1099,35 @@ func (sc *reorgScenario) storeBlock(t testing.TB, height uint32, header *model.B
 	}
 
 	return block
+}
+
+// storePositions stores st's lane positions file, giving each of its txs a position no other tx of
+// the scenario's blocks has, and records it in filePositions.
+func (sc *reorgScenario) storePositions(t testing.TB, st *subtreepkg.Subtree) {
+	t.Helper()
+
+	if sc.filePositions == nil {
+		sc.filePositions = make(map[chainhash.Hash]uint64)
+	}
+
+	positions := make([]uint64, len(st.Nodes))
+
+	for i, node := range st.Nodes {
+		if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+			continue
+		}
+
+		if _, ok := sc.filePositions[node.Hash]; !ok {
+			// lane 7: the pool's and the store's positions (scenarioLanePosition) are in lanes 1 to 5
+			sc.filePositions[node.Hash] = lane.Pack(7, uint64(len(sc.filePositions)+1))
+		}
+
+		positions[i] = sc.filePositions[node.Hash]
+	}
+
+	data, err := lane.EncodeSubtreePositionsFor(st, positions)
+	require.NoError(t, err)
+	require.NoError(t, sc.blobStore.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, data))
 }
 
 // buildProcessor starts block assembly on the lost block with the pending set loaded in order.
@@ -1092,11 +1150,20 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 
 	var opts []Options
 
-	if sc.cfg.lanePositions {
+	positioned := sc.cfg.lanePositions || sc.cfg.laneStep != ""
+
+	if positioned {
 		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 		sc.utxo.Store = &scenarioLaneStore{Store: sc.utxo.Store}
 		sc.laneKeeper = newRecordingLaneKeeper()
 		opts = append(opts, WithLaneBitmapsKeeper(sc.laneKeeper))
+	}
+
+	if sc.cfg.laneStep != "" {
+		tSettings.UtxoStore.LaneMigration = sc.cfg.laneStep
+		tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
+		sc.reads = &fieldReadStore{Store: sc.utxo.Store}
+		sc.utxo.Store = sc.reads
 	}
 
 	if sc.cfg.diskTxMap {
@@ -1156,7 +1223,7 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 			txs[i] = sc.tx(t, id)
 			batch[i] = &utxo.UnminedTransaction{Node: &txs[i].node, TxInpoints: &txs[i].inpoints, CreatedAt: start + i}
 
-			if sc.cfg.lanePositions {
+			if positioned {
 				batch[i].LanePosition = scenarioLanePosition(txs[i].node.Hash)
 			}
 		}
@@ -1638,6 +1705,80 @@ func (s *markSpyStore) MarkTransactionsOnLongestChain(ctx context.Context, txHas
 	}
 
 	return s.Store.MarkTransactionsOnLongestChain(ctx, txHashes, onLongestChain)
+}
+
+// fieldReadStore records, per field, the txs a BatchDecorate or Get asked it of.
+type fieldReadStore struct {
+	utxo.Store
+
+	mu    sync.Mutex
+	reads map[fields.FieldName]map[chainhash.Hash]struct{}
+}
+
+// Unwrap lets utxo.As reach the wrapped store's optional methods.
+func (s *fieldReadStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *fieldReadStore) record(hash chainhash.Hash, names []fields.FieldName) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.reads == nil {
+		s.reads = make(map[fields.FieldName]map[chainhash.Hash]struct{})
+	}
+
+	// a read that names no field reads them all
+	if len(names) == 0 {
+		names = []fields.FieldName{""}
+	}
+
+	for _, name := range names {
+		if s.reads[name] == nil {
+			s.reads[name] = make(map[chainhash.Hash]struct{})
+		}
+
+		s.reads[name][hash] = struct{}{}
+	}
+}
+
+func (s *fieldReadStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	for _, item := range items {
+		s.record(item.Hash, fieldNames)
+	}
+
+	return s.Store.BatchDecorate(ctx, items, fieldNames...)
+}
+
+func (s *fieldReadStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {
+	s.record(*hash, fieldNames)
+
+	return s.Store.Get(ctx, hash, fieldNames...)
+}
+
+// readOf returns the txs of hashes that field was read of.
+func (s *fieldReadStore) readOf(field fields.FieldName, hashes []chainhash.Hash) []chainhash.Hash {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var out []chainhash.Hash
+
+	for _, hash := range hashes {
+		_, named := s.reads[field][hash]
+		_, all := s.reads[""][hash]
+
+		if named || all {
+			out = append(out, hash)
+		}
+	}
+
+	return out
+}
+
+// forget drops what was recorded so far.
+func (s *fieldReadStore) forget() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.reads = nil
 }
 
 // markCount is how many hashes were marked with onLongestChain so far.

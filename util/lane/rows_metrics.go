@@ -49,6 +49,35 @@ func knownBlock(block string) bool {
 	return block == BlockPeer || block == BlockOwn
 }
 
+// The files a reorg undoes a block from, the file label of teranode_lane_reorg_file_failures_total.
+const (
+	ReorgFilePositions = "positions"
+	ReorgFileMeta      = "meta"
+)
+
+// What went wrong with one of those files, the reason label.
+const (
+	// ReorgFileBuildFailed: the file could not be built from what the service holds.
+	ReorgFileBuildFailed = "build_failed"
+	// ReorgFileWriteFailed: the subtree store did not take the file, or its delete-at update.
+	ReorgFileWriteFailed = "write_failed"
+	// ReorgFileMissing, ReorgFileReadFailed and ReorgFileDamaged: a reorg found no file, could not
+	// read it, or read one that failed its checks. A reorg counts a file twice when its fast path
+	// declines on it and its slow path reads it again.
+	ReorgFileMissing    = "missing"
+	ReorgFileReadFailed = "read_failed"
+	ReorgFileDamaged    = "damaged"
+	// ReorgFileNotExtended: the mined step found no file whose deletion height it could move.
+	ReorgFileNotExtended = "not_extended"
+)
+
+// CountReorgFileFailure counts a failure on a subtree's file, ReorgFilePositions or ReorgFileMeta,
+// for reason.
+func CountReorgFileFailure(file, reason string) {
+	initRowsMetrics()
+	prometheusLaneReorgFileFailure.WithLabelValues(file, reason).Inc()
+}
+
 // Directions of a count mismatch: the rows hold fewer members than the block has transactions with
 // a record, its coinbase included, or more.
 const (
@@ -66,6 +95,7 @@ var (
 	prometheusLaneRowInsertFailure *prometheus.CounterVec
 	prometheusLaneCoinbaseNoID     *prometheus.CounterVec
 	prometheusLaneProofFileFailure *prometheus.CounterVec
+	prometheusLaneReorgFileFailure *prometheus.CounterVec
 
 	rowsMetricsInitOnce sync.Once
 )
@@ -129,6 +159,12 @@ func initRowsMetrics() {
 			Name:      "proof_file_failures_total",
 			Help:      "Blocks whose proof file block validation's mined step could not build, write or keep as long as the block's subtree files, under block peer, for every block, this node's own included. At strict lane input teranode_lane_strict_refusals_total also counts it, with reason proof_file",
 		}, []string{"block"})
+		prometheusLaneReorgFileFailure = promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "reorg_file_failures_total",
+			Help:      "Failures to store, keep or read the subtree positions and meta files a reorg undoes a block from, at utxostore_laneMigration lanes, by file and reason",
+		}, []string{"file", "reason"})
 	})
 }
 

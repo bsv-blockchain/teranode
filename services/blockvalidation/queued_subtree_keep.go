@@ -66,13 +66,14 @@ var queuedKeepTimeout = 5 * time.Second
 var queuedKeepWait = 5 * time.Second
 
 // queuedSubtreeFileTypes are the subtree store files, written with a delete-at height, that a
-// block's validation and its mined marking can read.
+// block's validation and its mined marking can read, and the lane positions file.
 var queuedSubtreeFileTypes = []fileformat.FileType{
 	fileformat.FileTypeSubtree,
 	fileformat.FileTypeSubtreeMeta,
 	fileformat.FileTypeSubtreeToCheck,
 	fileformat.FileTypeSubtreeData,
 	fileformat.FileTypeSubtreeLaneBitmaps,
+	fileformat.FileTypeSubtreeLanePositions,
 	fileformat.FileTypeSubtreeConflicting,
 }
 
