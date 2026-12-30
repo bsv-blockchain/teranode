@@ -1,0 +1,23 @@
+Undoes the floor on delete_at_height (commit 990dc6e5b4) at sql.go flooredDAHSQL: the stamp comes from
+the cached tip alone, which can lag the block the transaction was mined in.
+Mutant-Package: ./stores/utxo/sql
+Mutant-Run: ^TestRandomOperations$/^sqlite$
+Mutant-Expect: pruned too early
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/sql/sql.go b/stores/utxo/sql/sql.go
+index 0f3946378c..1122a8ef9b 100644
+--- a/stores/utxo/sql/sql.go
++++ b/stores/utxo/sql/sql.go
+@@ -4457,9 +4457,9 @@ func minedFloorSQL(txIDExpr string, retention uint32) string {
+ // and the pruner deletes purely on the stamp, so a record could be pruned inside the
+ // retention window of the block it was mined in. The floor only ever raises a stamp.
+ func flooredDAHSQL(txIDExpr, newDAHExpr string, retention uint32) string {
+-	floor := minedFloorSQL(txIDExpr, retention)
++	_, _ = txIDExpr, retention // mutant: no floor
+
+-	return fmt.Sprintf("CASE WHEN %[1]s > %[2]s THEN %[1]s ELSE %[2]s END", floor, newDAHExpr)
++	return newDAHExpr
+ }
+
+ // setDAHBeforeWrite runs between the eligibility read and the write in setDAH. It is nil

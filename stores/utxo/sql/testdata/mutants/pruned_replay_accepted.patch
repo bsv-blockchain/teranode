@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#1702 at sql.go classifyIdempotentMatch: no match counts as historical, so
+the replay of a pruned transaction is accepted as an earlier attempt of its own.
+Mutant-Package: ./stores/utxo/sql
+Mutant-Run: ^TestRandomOperations$/^sqlite$
+Mutant-Expect: replay of a pruned transaction was accepted
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/sql/sql.go b/stores/utxo/sql/sql.go
+index 0f3946378c..1b2ae46435 100644
+--- a/stores/utxo/sql/sql.go
++++ b/stores/utxo/sql/sql.go
+@@ -3286,6 +3286,6 @@ type spendSelectResult struct {
+ // earlier attempt at this call and reports not historical.
+ func (s *Store) classifyIdempotentMatch(item *batchSpend, recorded sql.NullInt64, spenderExists bool) (historical bool, refused error) {
+ 	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+-	if !utxo.IsHistoricalSpend(uint32(recorded.Int64), recorded.Valid, item.blockHeight, retention) {
++	if true || !utxo.IsHistoricalSpend(uint32(recorded.Int64), recorded.Valid, item.blockHeight, retention) { // mutant
+ 		return false, nil
+ 	}

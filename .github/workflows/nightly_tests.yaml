@@ -250,6 +250,58 @@ jobs:
           SETTINGS_CONTEXT: test
           BV_CRASH_CASES: all
 
+  # Random operations against a model of the UTXO store contract, ten minutes of random seeds on each engine
+  # of the SQL store. A PR runs only the fixed seeds on SQLite.
+  utxo-random-model:
+    name: utxo random model (${{ matrix.store }})
+    # arm64: the postgres image publishes arm64.
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'bsva-aws-arm64-8-od' || 'bsva-aws-arm64-8' }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [sqlite, postgres]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+
+      # Pull the Docker Hub images the tests start from their ghcr.io copies (.github/ci-images.txt).
+      - name: Use the CI image mirror
+        uses: ./.github/actions/ci-image-mirror
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      # Plain go test (no -race): module cache only.
+      - name: Restore Go caches
+        uses: ./.github/actions/go-cache
+        with:
+          build_cache: 'false'
+
+      - name: Run the random model tests
+        run: |
+          set -o pipefail
+          go test -v -count=1 -tags testtxmetacache -timeout=30m -run '^TestRandom(Operations|Races)$/^${{ matrix.store }}$' ./stores/utxo/sql 2>&1 | tee utxo-random-model.log
+        env:
+          SETTINGS_CONTEXT: test
+          UTXO_MODEL_BUDGET: 10m
+
+      - name: Check no image came from Docker Hub
+        if: always()
+        run: .github/scripts/check-no-docker-hub-images.sh
+
+      # The log holds the seed and the operation list of a failed run.
+      - name: Upload the log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: utxo-random-model-${{ matrix.store }}
+          path: utxo-random-model.log
+          if-no-files-found: warn
+
   chaostest:
     name: chaostest
     # arm64: no SV Node; postgres, redpanda and toxiproxy all publish arm64 images.
