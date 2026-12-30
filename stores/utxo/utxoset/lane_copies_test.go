@@ -1,7 +1,11 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -12,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -886,4 +891,149 @@ func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
 			requireLaneValue(t, lane.Pack(2, uint64(round)), v, ok, "a spent output keeps its parent's position, never a spender's") //nolint:gosec // a small round
 		}
 	}
+}
+
+// laneCopiesCheck checks what stored records hold about each other, the twin of
+// stores/utxo/tests/lanecopies. It remembers which transactions it saw conflicting, so it can tell a
+// removed loser from a settled parent.
+type laneCopiesCheck struct {
+	s      *Store
+	txs    []*bt.Tx
+	losers map[chainhash.Hash]bool
+}
+
+func newLaneCopiesCheck(s *Store, txs ...*bt.Tx) *laneCopiesCheck {
+	return &laneCopiesCheck{s: s, txs: txs, losers: map[chainhash.Hash]bool{}}
+}
+
+// ownLane is the position of hash's record, stored false when the store holds no record of it.
+func (c *laneCopiesCheck) ownLane(t *testing.T, ctx context.Context, hash chainhash.Hash) (position *int64, stored bool) {
+	t.Helper()
+
+	var flags int16
+
+	err := c.s.pool.QueryRow(ctx, "SELECT flags, lane_position FROM tx_ident WHERE txid = $1", hash[:]).Scan(&flags, &position)
+	if err == nil {
+		c.losers[hash] = c.losers[hash] || flags&FlagConflicting != 0
+
+		return position, true
+	}
+
+	require.ErrorIs(t, err, pgx.ErrNoRows)
+
+	for _, table := range []string{"tx_mined", "preserved_parent"} {
+		if position, stored = nullableLane(t, c.s, ctx, "SELECT lane_position FROM "+table+" WHERE txid = $1", hash[:]); stored {
+			return position, true
+		}
+	}
+
+	return nil, false
+}
+
+// traces counts the rows that show the store still holds something of hash.
+func (c *laneCopiesCheck) traces(t *testing.T, ctx context.Context, hash chainhash.Hash) int {
+	t.Helper()
+
+	return countWhere(t, c.s, ctx, `SELECT (SELECT count(*) FROM tx_ident WHERE txid = $1) + (SELECT count(*) FROM tx_mined WHERE txid = $1)
+		+ (SELECT count(*) FROM preserved_parent WHERE txid = $1) + (SELECT count(*) FROM utxo WHERE txid = $1)
+		+ (SELECT count(*) FROM spend_journal WHERE txid = $1)`, hash[:])
+}
+
+// disagreements lists every copy that does not agree with what it copies.
+func (c *laneCopiesCheck) disagreements(t *testing.T, ctx context.Context) []string {
+	t.Helper()
+
+	var out []string
+
+	for _, tx := range c.txs {
+		c.ownLane(t, ctx, *tx.TxIDChainHash())
+	}
+
+	for _, tx := range c.txs {
+		hash := *tx.TxIDChainHash()
+		own, stored := c.ownLane(t, ctx, hash)
+
+		if stored {
+			var parents []chainhash.Hash
+
+			for _, in := range tx.Inputs {
+				parent := *in.PreviousTxIDChainHash()
+				if !slices.Contains(parents, parent) {
+					parents = append(parents, parent)
+				}
+			}
+
+			copied, _ := parentLanes(t, c.s, ctx, "tx_ident", tx)
+
+			if copied != nil && len(copied) != len(parents)*lane.PositionSize {
+				out = append(out, fmt.Sprintf("%s copies %d bytes for %d parents", hash, len(copied), len(parents)))
+				copied = nil
+			}
+
+			for i, parent := range parents {
+				position, parentStored := c.ownLane(t, ctx, parent)
+
+				switch {
+				case parentStored && copied != nil && position != nil:
+					want := lane.AppendPositions(nil, []uint64{lane.FromSigned(*position)})
+					if got := copied[i*lane.PositionSize : (i+1)*lane.PositionSize]; !bytes.Equal(got, want) {
+						out = append(out, fmt.Sprintf("%s copies another position for parent %s", hash, parent))
+					}
+				case !parentStored && c.losers[parent] && c.traces(t, ctx, parent) == 0:
+					out = append(out, fmt.Sprintf("%s is stored and its loser parent %s is gone", hash, parent))
+				}
+			}
+		}
+
+		rows, err := c.s.pool.Query(ctx, `SELECT 'coin', ukey, lane_position, NULL::bytea FROM utxo WHERE txid = $1
+			UNION ALL SELECT 'journal', ukey, lane_position, spending_txid FROM spend_journal WHERE txid = $1`, hash[:])
+		require.NoError(t, err)
+
+		type copyRow struct {
+			kind     string
+			position *int64
+			spender  []byte
+		}
+
+		var found []copyRow
+
+		for rows.Next() {
+			var (
+				r    copyRow
+				ukey [16]byte
+			)
+
+			require.NoError(t, rows.Scan(&r.kind, &ukey, &r.position, &r.spender))
+			found = append(found, r)
+		}
+
+		rows.Close()
+		require.NoError(t, rows.Err())
+
+		for _, r := range found {
+			if stored && !reflect.DeepEqual(own, r.position) {
+				out = append(out, fmt.Sprintf("a %s row of %s holds another position", r.kind, hash))
+			}
+
+			if r.spender == nil {
+				continue
+			}
+
+			var spender chainhash.Hash
+
+			copy(spender[:], r.spender)
+
+			if _, spenderStored := c.ownLane(t, ctx, spender); !spenderStored && c.losers[spender] {
+				out = append(out, fmt.Sprintf("output of %s names the removed loser %s", hash, spender))
+			}
+		}
+	}
+
+	return out
+}
+
+func (c *laneCopiesCheck) require(t *testing.T, ctx context.Context, step string) {
+	t.Helper()
+
+	require.Empty(t, c.disagreements(t, ctx), "after %s: the lane position copies disagree", step)
 }

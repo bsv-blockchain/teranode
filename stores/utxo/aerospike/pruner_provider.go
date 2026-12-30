@@ -54,6 +54,7 @@ func (s *Store) prunerOptions() aeropruner.Options {
 			return utxo.ClearParentRefs(ctx, s, txHash)
 		},
 		MoveOwedSlots: s.MoveOwedSlots,
+		RemoveLoser:   s.removeLoser,
 	}
 }
 

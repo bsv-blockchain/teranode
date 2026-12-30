@@ -59,6 +59,11 @@ type Options struct {
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
 
+	// SingleAttempt makes a delete send its request at most once (FileOption). The S3 store turns its
+	// client's retries off for it and the HTTP store carries it to the blob server. The other stores
+	// send no request, so they ignore it.
+	SingleAttempt bool
+
 	// FormatVersion selects the header magic a write gives the file (fileformat.NewHeaderVersion).
 	// Zero is each file type's default magic.
 	FormatVersion int
@@ -250,6 +255,13 @@ func WithNoDAH() FileOption {
 	}
 }
 
+// WithSingleAttempt makes a delete send its request at most once. See Options.SingleAttempt.
+func WithSingleAttempt() FileOption {
+	return func(s *Options) {
+		s.SingleAttempt = true
+	}
+}
+
 // WithFilename configures the filename for the file.
 func WithFilename(name string) FileOption {
 	return func(s *Options) {
@@ -391,8 +403,16 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 		query.Set(FormatVersionQueryParam, strconv.Itoa(options.FormatVersion))
 	}
 
+	if options.SingleAttempt {
+		query.Set(SingleAttemptQueryParam, "true")
+	}
+
 	return query
 }
+
+// SingleAttemptQueryParam carries WithSingleAttempt to an HTTP blob server. A server that predates
+// it ignores it and deletes with its store's retries.
+const SingleAttemptQueryParam = "singleAttempt"
 
 // FormatVersionQueryParam carries WithFormatVersion to an HTTP blob server, so the file it writes
 // has the header of the body it was sent. A server that predates it ignores it and writes the
@@ -455,6 +475,10 @@ func QueryToFileOptions(query url.Values) ([]FileOption, error) {
 		}
 
 		opts = append(opts, WithFormatVersion(fileformat.FormatVersion2))
+	}
+
+	if query.Get(SingleAttemptQueryParam) == "true" {
+		opts = append(opts, WithSingleAttempt())
 	}
 
 	return opts, nil

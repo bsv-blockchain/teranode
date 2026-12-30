@@ -3,15 +3,18 @@ package aerospike_test
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -20,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -1298,4 +1302,242 @@ func writeChildSpend(t *testing.T, client *uaerospike.Client, store *teranode_ae
 		aerospike.AddOp(aerospike.NewBin(fields.SpentUtxos.String(), 1)),
 	)
 	require.Nil(t, aErr)
+}
+
+// lanePositionOf is the lane position tx's record holds.
+func (f *lanesLosers) lanePositionOf(tx *bt.Tx) uint64 {
+	return lane.FromSigned(int64(f.record(tx, 0)[fields.LanePosition.String()].(int)))
+}
+
+// deadCreator stores child as a conflicting record whose creator wrote its names and was never
+// heard from again, expires its lease and returns the attempt. parentPositions are the positions
+// the create copied.
+func (f *lanesLosers) deadCreator(child *bt.Tx, parentPositions ...uint64) []byte {
+	f.t.Helper()
+
+	f.store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		err := f.client.Client.BatchOperate(policy, records)
+
+		for _, r := range records {
+			if write, ok := r.(*aerospike.BatchWrite); ok && write.Policy != nil && write.Policy.FilterExpression != nil && write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY {
+				return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+			}
+		}
+
+		return err
+	})
+
+	_, _, err := f.store.SpendAndCreate(f.ctx, child, 1001, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+		utxo.WithLanePosition(f.position()), utxo.WithParentLanePositions(parentPositions))
+	f.store.SetBatchOperateFn(nil)
+	require.Error(f.t, err)
+
+	bins := f.record(child, 0)
+	require.NotNil(f.t, bins[fields.Creating.String()], "precondition: the record is unfinished")
+
+	f.expireLeases(child)
+
+	attempt, ok := bins[fields.Attempt.String()].([]byte)
+	require.True(f.t, ok)
+
+	return attempt
+}
+
+// expireClaim puts the claim on tx's record past the time its holder is treated as live.
+func (f *lanesLosers) expireClaim(tx *bt.Tx) {
+	f.t.Helper()
+
+	key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+	require.NoError(f.t, err)
+
+	policy := util.GetAerospikeWritePolicy(f.s, 0)
+	policy.Expiration = aerospike.TTLDontUpdate
+	past := int(time.Now().Add(-3 * f.store.SpendRollbackTimeout()).Unix())
+	require.NoError(f.t, f.client.PutBins(policy, key, aerospike.NewBin(fields.HoldUntil.String(), past)))
+}
+
+// The rollback of an unfinished conflicting record at lanes takes its name off its parents' lists
+// before it is recorded as reversed, so a crash repeats that step and no name outlives the record.
+func TestRollbackOfAConflictingRecordTakesItsNameOffAtLanes(t *testing.T) {
+	f := newLanesLosers(t)
+	logger := ulogger.NewErrorTestLogger(t)
+
+	// failName makes the removal of a name answer err, after it has been applied when landed is set.
+	failName := func(err aerospike.Error, landed bool) {
+		f.store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+			if step != "name" {
+				return write()
+			}
+
+			if landed {
+				if writeErr := write(); writeErr != nil {
+					return writeErr
+				}
+			}
+
+			return err
+		})
+		t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
+	}
+
+	for _, tc := range []struct {
+		name   string
+		err    aerospike.Error
+		landed bool
+		// kept says that the claim stays, because the removal may still land.
+		kept bool
+	}{
+		{name: "the server refuses the removal", err: &aerospike.AerospikeError{ResultCode: types.FAIL_FORBIDDEN}},
+		{name: "the removal is not heard of", err: aerospike.ErrNetwork, kept: true},
+		{name: "the answer to the removal is lost", err: aerospike.ErrNetwork, landed: true, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.use(t)
+
+			parent := f.minedParent(1)
+			child := loserSpending(t, parent, 1)
+			attempt := f.deadCreator(child, f.lanePositionOf(parent))
+			f.requireListed(parent, child)
+
+			failName(tc.err, tc.landed)
+			err := utxo.RollBackCreating(f.ctx, logger, f.store, child, attempt)
+			require.True(t, errors.IsRetryableError(err), "%v", err)
+			f.store.SetShedWriteFn(nil)
+
+			bins := f.record(child, 0)
+			require.Equal(t, true, bins[fields.RollingBack.String()])
+			require.Nil(t, bins[fields.Reversed.String()], "it is not recorded as reversed before its name is off")
+			require.Equal(t, tc.kept, bins[fields.Busy.String()] != nil, "the claim")
+
+			if tc.kept {
+				ended, err := utxo.FinishRollBackCreating(f.ctx, logger, f.store, child, attempt, false)
+				require.NoError(t, err)
+				require.False(t, ended, "no other caller ends it while the removal may land")
+				f.expireClaim(child)
+			}
+
+			ended, err := utxo.FinishRollBackCreating(f.ctx, logger, f.store, child, attempt, false)
+			require.NoError(t, err)
+			require.True(t, ended)
+			f.requireNotStored(child, "the rolled back child")
+			f.requireNotListed(parent, child)
+			f.agree("the rolled back child")
+		})
+	}
+
+	t.Run("one parent is gone and one is a hold", func(t *testing.T) {
+		f.use(t)
+
+		gone, held, kept := f.minedParent(1), f.minedParent(1), f.minedParent(1)
+		child := loserSpending(t, gone, 1)
+
+		for _, parent := range []*bt.Tx{held, kept} {
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				LockingScript: parent.Outputs[0].LockingScript,
+				Satoshis:      parent.Outputs[0].Satoshis,
+			}))
+		}
+
+		attempt := f.deadCreator(child, f.lanePositionOf(gone), f.lanePositionOf(held), f.lanePositionOf(kept))
+
+		remove := func(tx *bt.Tx) {
+			key, err := aerospike.NewKey(f.store.GetNamespace(), f.store.GetName(), tx.TxIDChainHash().CloneBytes())
+			require.NoError(t, err)
+			_, err = f.client.Delete(nil, key)
+			require.NoError(t, err)
+		}
+		remove(gone)
+		remove(held)
+		_, err := f.store.Create(f.ctx, held, 1000, utxo.WithLanePosition(f.position()), utxo.WithCreating(true))
+		require.NoError(t, err)
+		f.expireLeases(held)
+		require.NoError(t, utxo.RollBackCreating(f.ctx, logger, f.store, held, f.record(held, 0)[fields.Attempt.String()].([]byte)))
+		require.Equal(t, true, f.record(held, 0)[fields.Hold.String()], "precondition")
+
+		require.NoError(t, utxo.RollBackCreating(f.ctx, logger, f.store, child, attempt))
+		f.requireNotStored(child, "the rolled back child")
+		f.requireNotListed(kept, child)
+	})
+
+	t.Run("a parent refuses its name", func(t *testing.T) {
+		f.use(t)
+
+		first, second := f.minedParent(1), f.minedParent(1)
+		child := loserSpending(t, first, 1)
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{
+			TxIDHash:      second.TxIDChainHash(),
+			LockingScript: second.Outputs[0].LockingScript,
+			Satoshis:      second.Outputs[0].Satoshis,
+		}))
+
+		_, _, err := f.store.SpendAndCreate(f.ctx, child, 1001, utxo.WithConflicting(true), utxo.WithCreateOnly(),
+			utxo.WithLanePosition(f.position()), utxo.WithParentLanePositions([]uint64{f.lanePositionOf(first), f.position()}))
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		f.requireNotStored(child, "the refused child")
+		f.requireNotListed(first, child)
+		f.requireNotListed(second, child)
+	})
+
+	t.Run("a reverse on a shared parent picks the older counter", func(t *testing.T) {
+		f.use(t)
+
+		parent, loser, _, call := arrangeReversibleWinner(t, f)
+		second := loserSpending(t, parent, 1)
+		second.Outputs[0].Satoshis--
+		f.deadCreator(second, f.lanePositionOf(parent))
+		f.requireListed(parent, second)
+
+		// the ending with no conflict run, as the pruner's creating sweep makes it
+		data := &meta.Data{}
+		require.NoError(t, f.store.GetMeta(f.ctx, second.TxIDChainHash(), data))
+		ended, err := utxo.SettleTentativeInTheWay(f.ctx, logger, f.store, second, data, 1001)
+		require.NoError(t, err)
+		require.True(t, ended)
+		f.requireNotListed(parent, second)
+
+		require.NoError(t, call(f.store))
+		require.Equal(t, loser.TxIDChainHash(), f.spenderOf(parent, 0))
+		f.agree("the reverse")
+	})
+
+	// Only a conflicting record at lanes takes the step. Below lanes its name stays, as it always has.
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationLanes, settings.LaneMigrationShadow} {
+		for _, conflicting := range []bool{true, false} {
+			if migration == settings.LaneMigrationLanes && conflicting {
+				continue
+			}
+
+			t.Run(fmt.Sprintf("no removal at %s conflicting %v", migration, conflicting), func(t *testing.T) {
+				f.use(t)
+				f.s.UtxoStore.LaneMigration = migration
+				t.Cleanup(func() { f.s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+
+				parent := f.minedParent(1)
+				child := loserSpending(t, parent, 1)
+
+				_, err := f.store.Create(f.ctx, child, 1001, utxo.WithConflicting(conflicting), utxo.WithCreating(true), utxo.WithLanePosition(f.position()))
+				require.NoError(t, err)
+
+				var removals atomic.Int32
+
+				f.store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+					if step == "name" {
+						removals.Add(1)
+					}
+
+					return write()
+				})
+				t.Cleanup(func() { f.store.SetShedWriteFn(nil) })
+
+				f.expireLeases(child)
+				require.NoError(t, utxo.RollBackCreating(f.ctx, logger, f.store, child, f.record(child, 0)[fields.Attempt.String()].([]byte)))
+				require.Zero(t, removals.Load())
+
+				if conflicting {
+					f.requireListed(parent, child)
+				}
+			})
+		}
+	}
 }

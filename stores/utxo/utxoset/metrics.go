@@ -147,6 +147,10 @@ var (
 		Name: "utxoset_prune_identities_retired_total",
 		Help: "Identity rows the prune pass deleted at utxostore_laneMigration lanes because the lane index says their transaction is settled on the main chain",
 	})
+	losersPruned = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "utxoset_prune_losers_total",
+		Help: "Conflict losers the prune pass judged unmined at utxostore_laneMigration lanes, by how the pass left each",
+	}, []string{"outcome"})
 	carriedBodiesReclaimed = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "utxoset_prune_carried_bodies_reclaimed_total",
 		Help: "Bodies deleted from tx_body_carry once their transaction was mined past the body horizon",
@@ -187,6 +191,10 @@ func init() {
 
 	for _, reason := range []string{"unmined", "recently_mined"} {
 		bodiesCarried.WithLabelValues(reason)
+	}
+
+	for _, outcome := range loserOutcomes {
+		losersPruned.WithLabelValues(string(outcome))
 	}
 
 	for _, marker := range []string{"set", "null"} {

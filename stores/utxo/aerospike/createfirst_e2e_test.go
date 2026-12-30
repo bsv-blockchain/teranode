@@ -17,8 +17,10 @@ import (
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -1773,4 +1775,125 @@ func TestRollBack_KeepsTheHistoricalSpendsThatPredateTheRecord(t *testing.T) {
 			})
 		}
 	}
+}
+
+// An unfinished conflicting record is only ever rolled back: a roll-forward refuses it with an error
+// that reads as retryable and as unwinnable, and a block that brings it rolls it back and stores it.
+func TestUnfinishedConflictingRecordIsOnlyRolledBack(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+	atLaneStep(t, tSettings, settings.LaneMigrationLanes)
+
+	// unfinished is a child of a new parent, stored unfinished and conflicting with its input unspent,
+	// and the attempt token its creator's lease is under.
+	seed := 7300
+	unfinished := func(t *testing.T) (parent, child *bt.Tx, attempt []byte) {
+		seed++
+		// At lanes a spend needs the lane position of its parent.
+		parent = bt.NewTx()
+		require.NoError(t, parent.From(fmt.Sprintf("%064x", seed), 0, "51", 1_000_000))
+		require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(6, uint64(seed))))
+		require.NoError(t, err)
+
+		child = spendableChildTx(t, parent, 0)
+
+		_, err = store.Create(ctx, child, 101, utxo.WithCreating(true), utxo.WithConflicting(true))
+		require.NoError(t, err)
+
+		return parent, child, attemptOf(t, ctx, store, child.TxIDChainHash())
+	}
+
+	spender := func(t *testing.T, child *bt.Tx) *spendpkg.SpendingData {
+		spends, err := utxo.GetSpends(child)
+		require.NoError(t, err)
+
+		resp, err := store.GetSpend(ctx, spends[0])
+		require.NoError(t, err)
+
+		return resp.SpendingData
+	}
+
+	stored := func(t *testing.T, child *bt.Tx) *meta.Data {
+		data := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), data))
+
+		return data
+	}
+
+	requireRefused := func(t *testing.T, child *bt.Tx, err error) {
+		require.Error(t, err)
+		require.True(t, errors.IsRetryableError(err), "a caller that only returns it retries: %v", err)
+		require.True(t, utxo.IsUnwinnableSpendError(err), "a caller that rolls back reads it as final: %v", err)
+		require.True(t, stored(t, child).Creating, "nothing completed the record")
+		require.Nil(t, spender(t, child), "and nothing was spent")
+	}
+
+	requireStoredAfresh := func(t *testing.T, child *bt.Tx) {
+		data := stored(t, child)
+		require.False(t, data.Creating)
+		require.False(t, data.Conflicting, "stored from the block, not from the unfinished record")
+		require.NotNil(t, spender(t, child))
+		require.Equal(t, *child.TxIDChainHash(), *spender(t, child).TxID)
+	}
+
+	t.Run("a roll-forward", func(t *testing.T) {
+		_, child, attempt := unfinished(t)
+		require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), attempt, attempt))
+
+		spends, completed, err := utxo.RollForwardCreating(ctx, logger, store, child, attempt, 101, utxo.WithIgnoreLocked(true))
+		require.False(t, completed)
+		require.Nil(t, spends)
+		requireRefused(t, child, err)
+	})
+
+	for _, createFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a block, create first %t", createFirst), func(t *testing.T) {
+			tSettings.UtxoStore.UseCreateFirstOrder = createFirst
+			t.Cleanup(func() { tSettings.UtxoStore.UseCreateFirstOrder = false })
+
+			_, child, attempt := unfinished(t)
+
+			// While the creator holds its lease, the block waits.
+			_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithIgnoreLocked(true))
+			require.Error(t, err)
+			require.True(t, errors.IsRetryableError(err), "%v", err)
+			require.NotErrorIs(t, err, errors.ErrTxConflicting, "no verdict on a transaction that is not decided: %v", err)
+			require.True(t, stored(t, child).Creating)
+
+			require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), attempt, attempt))
+
+			_, _, err = store.SpendAndCreate(ctx, child, 101, utxo.WithIgnoreLocked(true))
+			require.NoError(t, err, "the block does not wait for the sweep")
+			requireStoredAfresh(t, child)
+		})
+	}
+
+	t.Run("a block's list that spends after its creates", func(t *testing.T) {
+		parent, child, attempt := unfinished(t)
+		require.NoError(t, store.ReleaseSpendLease(ctx, child.TxIDChainHash(), attempt, attempt))
+
+		// Below a checkpoint, a transaction with its parent in the list is written by a create and
+		// then a spend.
+		run := func() error {
+			results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child}, 101, utxo.WithBelowCheckpoint(),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 101}), utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+
+			return results[1].Err
+		}
+
+		err := run()
+		require.Error(t, err, "the run that finds the record rolls it back")
+		require.True(t, errors.IsRetryableError(err), "%v", err)
+		require.NotErrorIs(t, err, errors.ErrTxConflicting, "no verdict on a transaction that is not decided: %v", err)
+
+		require.NoError(t, run(), "and the next stores the transaction")
+		requireStoredAfresh(t, child)
+	})
 }

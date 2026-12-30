@@ -510,8 +510,23 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 
 	// A record that already existed came back with no Meta, so its own position is read back, one
 	// read for all of them, only with lane positions on and only on a repeat of the list.
-	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
+	existing, storedCopies, unread := existingLanePositions(ctx, s, txids, results, toSpend)
 	lanes.storedCopiesOf(existing, storedCopies)
+
+	// Under strict lane input a stored transaction whose position could not be read is not spent
+	// for, as its spends would record none in its parents' slots. A repeat of the list reads again.
+	if len(unread) > 0 && ctx.Err() == nil {
+		if strict, ok := findIn[LaneStrictStore](s); ok && strict.LaneStrict() {
+			for _, i := range unread {
+				results[i] = SpendAndCreateMultiResult{
+					Status: MultiTxFailed,
+					Err:    errors.NewStorageError("SpendAndCreateMulti: the lane position of the stored transaction %s could not be read", txids[i]),
+				}
+			}
+
+			toSpend = slices.DeleteFunc(toSpend, func(i int) bool { return results[i].Status == MultiTxFailed })
+		}
+	}
 
 	// A transaction whose create found a record at its txid keeps its own call, which completes the
 	// record when it is the tentative one of a create-first attempt; a grouped spend does not. Those
@@ -1160,8 +1175,8 @@ type laneExistingReader interface {
 
 // existingLaneReadChunk bounds the records one read of existingLanePositions asks for. No chunk
 // starts after existingLaneReadTimeout; a ListLaneReader bounds a chunk already sent by it too, and
-// BatchDecorate by the store's own batch timeout. A read that runs out leaves the rest without a position: the read only decides
-// whether their repeated spends carry one.
+// BatchDecorate by the store's own batch timeout. A read that runs out leaves the rest unread: under strict
+// lane input they fail unspent, and otherwise their repeated spends go without a position.
 const (
 	existingLaneReadChunk   = 1024
 	existingLaneReadTimeout = 10 * time.Second
@@ -1185,13 +1200,13 @@ type ListLaneReader interface {
 // existingLanePositions reads the own lane position of each transaction of toSpend that results
 // report existing, by list index, and, from a ListLaneReader, the copy of its parents' positions
 // it holds. It returns nil when the store has lane positions off or cannot read them, and leaves
-// out a record the read failed for: its spends then go without a position, as they did before the
-// read, and its copy is left as it is.
+// out a record the read failed for, listing its index in unread: its copy is left as it is, and
+// unless lane input is strict its spends go without a position, as they did before the read.
 func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txids []chainhash.Hash, results []SpendAndCreateMultiResult,
-	toSpend []int) (positions map[int]uint64, copies map[int][]uint64) {
+	toSpend []int) (positions map[int]uint64, copies map[int][]uint64, unread []int) {
 	reader, ok := s.(laneExistingReader)
 	if !ok || !reader.LanePositionsOn() {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	var existing []int
@@ -1203,7 +1218,7 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 	}
 
 	if len(existing) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	readCtx, cancel := context.WithTimeout(ctx, existingLaneReadTimeout)
@@ -1227,6 +1242,8 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 		// position, and the rest are still read until the deadline.
 		if readCtx.Err() != nil {
 			failed += len(existing) - start
+			unread = append(unread, existing[start:]...)
+
 			break
 		}
 
@@ -1239,12 +1256,16 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 			stored, err := listReader.ReadListLanes(readCtx, ids)
 			if err != nil || len(stored) != len(chunk) {
 				failed += len(chunk)
+				unread = append(unread, chunk...)
+
 				continue
 			}
 
 			for k, i := range chunk {
 				if !stored[k].Read {
 					failed++
+					unread = append(unread, i)
+
 					continue
 				}
 
@@ -1267,12 +1288,16 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 
 		if err := reader.BatchDecorate(readCtx, items, fields.LanePosition); err != nil {
 			failed += len(chunk)
+			unread = append(unread, chunk...)
+
 			continue
 		}
 
 		for _, item := range items {
 			if item.Err != nil || item.Data == nil {
 				failed++
+				unread = append(unread, item.Idx)
+
 				continue
 			}
 
@@ -1284,7 +1309,7 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 		}
 	}
 
-	return positions, copies
+	return positions, copies, unread
 }
 
 // SpendAndCreateMultiList is a list SpendAndCreateMulti has accepted: its

@@ -381,6 +381,104 @@ func TestPruneJudgeEachReason(t *testing.T) {
 	}
 }
 
+// A conflict loser is removed only when no block the index holds took its position. A block that did
+// keeps it, and an answer that cannot be judged, or a snapshot behind the pruner, retries.
+func TestPruneJudgeLoser(t *testing.T) {
+	loser := lane.Pack(7, 500)
+
+	cases := []struct {
+		name   string
+		chain  func(p *pruneIndex) *pruneIndex
+		noPos  bool
+		height uint32
+		fate   LoserFate
+		want   PruneVerdict
+	}{
+		{
+			name:  "no block took it",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			fate:  LoserRemove,
+			want:  PruneVerdict{PruneDelete, ReasonConflicting},
+		},
+		{
+			name:  "a main chain block took it deep",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			fate:  LoserKeep,
+			want:  PruneVerdict{PruneKeep, ReasonSettled},
+		},
+		{
+			name:  "a main chain block took it shallow",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(250, laneRows(t, 7, 500)) },
+			fate:  LoserKeep,
+			want:  PruneVerdict{PruneKeep, ReasonParentShallow},
+		},
+		{
+			name: "only a fork block took it",
+			chain: func(p *pruneIndex) *pruneIndex {
+				return p.at(150, laneRows(t, 7, 499)).fork(5000, 249, 250, laneRows(t, 7, 500))
+			},
+			fate: LoserKeep,
+			want: PruneVerdict{PruneKeep, ReasonConflicting},
+		},
+		{
+			name:   "no block took it, in a snapshot behind the pruner",
+			chain:  func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			height: 301,
+			fate:   LoserRetry,
+			want:   PruneVerdict{PruneKeep, ReasonConflicting},
+		},
+		{
+			name:  "no position",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 499)) },
+			noPos: true,
+			fate:  LoserRetry,
+			want:  PruneVerdict{PruneCannotJudge, ReasonNoPosition},
+		},
+		{
+			name:  "a position below anything the index loaded",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 900)) },
+			fate:  LoserRetry,
+			want:  PruneVerdict{PruneCannotJudge, ReasonNotLoaded},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pos, height := loser, uint32(300)
+			if tc.noPos {
+				pos = lane.None
+			}
+
+			if tc.height != 0 {
+				height = tc.height
+			}
+
+			j := tc.chain(newPruneIndex(t, testFoldDepth)).build(300).PruneJudge(PruneStoreAerospike)
+
+			fate, verdict := j.JudgeLoser(pos, height)
+			require.Equal(t, tc.fate, fate)
+			require.Equal(t, tc.want, verdict)
+		})
+	}
+
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
+	r.idx.Store(lane.NewIndex(testFoldDepth))
+
+	j := r.PruneJudge(PruneStoreAerospike)
+	before := verdictCount(PruneStoreAerospike, "delete", PruneCannotJudge, ReasonNotReady)
+
+	fate, verdict := j.JudgeLoser(loser, 300)
+	require.Equal(t, LoserRetry, fate, "no snapshot")
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, verdict)
+
+	j.Done()
+	require.InDelta(t, before+1, verdictCount(PruneStoreAerospike, "delete", PruneCannotJudge, ReasonNotReady), 0, "counted beside today's delete")
+
+	fate, verdict = (*PruneJudge)(nil).JudgeLoser(loser, 300)
+	require.Equal(t, LoserRetry, fate)
+	require.Equal(t, PruneVerdict{}, verdict)
+}
+
 // What a store at rows or lanes does with each verdict on a record today deletes: a conflict loser
 // goes whatever the lane rule says, a keep or a fault is pushed back, a passing reason retries.
 func TestPruneVerdictFate(t *testing.T) {

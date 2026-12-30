@@ -103,6 +103,10 @@ func (s *Store) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool
 		return nil, false, err
 	}
 
+	if s.lanesDAH() {
+		prometheusAerospikeConflictingTransactions.Set(float64(len(hashes)))
+	}
+
 	return hashes, true, nil
 }
 

@@ -73,6 +73,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -1124,7 +1125,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		rbTimeout = 120 * time.Second
 	}
 
-	decision, releaseHold, getErr := s.partialSpendRollbackDecision(tx.TxIDChainHash(), rbTimeout)
+	decision, reversed, releaseHold, getErr := s.partialSpendRollbackDecision(tx, rollback, rbTimeout)
 	defer releaseHold()
 
 	rbCtx, cancel := s.spendRollbackContext()
@@ -1143,6 +1144,12 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 
 		return
 	case rollbackFire:
+	}
+
+	if reversed {
+		s.logger.Warnf("[SPEND][%s] rolled back %d partial spend(s) under the claim of the shed transaction (%s)", tx.TxID(), len(rollback), phase)
+
+		return
 	}
 
 	// Unspend is ownership-checked (teranode.lua only clears spending_data it
@@ -1203,8 +1210,13 @@ func (s *Store) unspendRollback(rbCtx context.Context, tx *bt.Tx, rollback []*ut
 // The record is then a hold that is free, or a record that is not rolling back, or no record, and
 // each of those has an answer above. Giving up at the first refusal would leave the spend in
 // place beside a hold that expires, with nothing left to reverse it.
-func (s *Store) partialSpendRollbackDecision(hash *chainhash.Hash, rbTimeout time.Duration) (rollbackDecision, func(), error) {
+//
+// The record of a shed transaction is claimed and acted on by FinishShedRollback instead (see
+// reverseBesideShed). reversed reports that rollback was reverted under a claim of the record, so the
+// caller has nothing left to revert.
+func (s *Store) partialSpendRollbackDecision(tx *bt.Tx, rollback []*utxo.Spend, rbTimeout time.Duration) (decision rollbackDecision, reversed bool, release func(), err error) {
 	noHold := func() {}
+	hash := tx.TxIDChainHash()
 
 	// Detached from the caller and from the store, as the revert is: see rollbackPartialSpends.
 	waitCtx, cancel := context.WithTimeout(context.Background(), 2*rbTimeout)
@@ -1213,27 +1225,38 @@ func (s *Store) partialSpendRollbackDecision(hash *chainhash.Hash, rbTimeout tim
 	wait := partialSpendHoldPollMin
 
 	for {
-		spender, getErr := s.Get(waitCtx, hash, fields.Fee, fields.Creating, fields.RollingBack, fields.Attempt)
+		spender, getErr := s.Get(waitCtx, hash, fields.Fee, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed)
 		if getErr != nil || spender == nil || !spender.RollingBack {
-			return decideRollback(getErr), noHold, getErr
+			return decideRollback(getErr), false, noHold, getErr
 		}
 
-		took, takeErr := s.TakeRollbackHold(waitCtx, hash, spender.Attempt)
-		if takeErr != nil {
-			return rollbackSkipIndeterminate, noHold, takeErr
-		}
+		if utxo.IsShedAttempt(spender.Attempt) {
+			done, finishErr := s.reverseBesideShed(waitCtx, tx, rollback, spender)
+			if finishErr != nil {
+				return rollbackSkipIndeterminate, false, noHold, finishErr
+			}
 
-		if took {
-			attempt := spender.Attempt
+			if done {
+				return rollbackFire, true, noHold, nil
+			}
+		} else {
+			took, takeErr := s.TakeRollbackHold(waitCtx, hash, spender.Attempt)
+			if takeErr != nil {
+				return rollbackSkipIndeterminate, false, noHold, takeErr
+			}
 
-			return rollbackFire, func() {
-				relCtx, relCancel := context.WithTimeout(context.Background(), rbTimeout)
-				defer relCancel()
+			if took {
+				attempt := spender.Attempt
 
-				if relErr := s.ReleaseRollbackHold(relCtx, hash, attempt); relErr != nil {
-					s.logger.Errorf("[SPEND][%s] releasing the hold of the rolling back spender record failed, it expires on its own: %v", hash.String(), relErr)
-				}
-			}, nil
+				return rollbackFire, false, func() {
+					relCtx, relCancel := context.WithTimeout(context.Background(), rbTimeout)
+					defer relCancel()
+
+					if relErr := s.ReleaseRollbackHold(relCtx, hash, attempt); relErr != nil {
+						s.logger.Errorf("[SPEND][%s] releasing the hold of the rolling back spender record failed, it expires on its own: %v", hash.String(), relErr)
+					}
+				}, nil
+			}
 		}
 
 		timer := time.NewTimer(wait)
@@ -1242,12 +1265,27 @@ func (s *Store) partialSpendRollbackDecision(hash *chainhash.Hash, rbTimeout tim
 		case <-waitCtx.Done():
 			timer.Stop()
 
-			return rollbackSkipIndeterminate, noHold, errors.NewProcessingError("the spender record is rolling back and its hold was not free within %s", 2*rbTimeout)
+			return rollbackSkipIndeterminate, false, noHold, errors.NewProcessingError("the spender record is rolling back and its hold was not free within %s", 2*rbTimeout)
 		case <-timer.C:
 		}
 
 		wait = min(wait*2, partialSpendHoldPollMax)
 	}
+}
+
+// reverseBesideShed acts on the record of a shed transaction that the partial spends of tx name. It
+// reports done when rollback has been reversed under a claim of the record: an open or reversed
+// rollback is finished with every input of the transaction, rollback among them, and a hold has
+// rollback reversed. It reports false while another holder is at work.
+func (s *Store) reverseBesideShed(ctx context.Context, tx *bt.Tx, rollback []*utxo.Spend, spender *meta.Data) (bool, error) {
+	if !spender.Hold {
+		// The partial spends have to be freed, so a reversed rollback is opened again.
+		return utxo.FinishRollBackCreating(ctx, s.logger, s, tx, spender.Attempt, false)
+	}
+
+	step, err := s.FinishShedRollback(ctx, tx.TxIDChainHash(), spender.Attempt, rollback)
+
+	return step == utxo.ShedRollbackFreed, err
 }
 
 // partialSpendHoldPollMin and partialSpendHoldPollMax bound the wait between two probes of a
@@ -1464,6 +1502,7 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 				result.idempotentSpends = append(result.idempotentSpends, spend)
 			}
 		default:
+			spend.Written = true
 			result.spentSpends = append(result.spentSpends, spend)
 		}
 	}
@@ -1563,9 +1602,23 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 // separates its spends from a pruned record's. A tentative record that carries the markOwed stamp
 // owns every spend, whatever its age: a block of the longest chain holds its transaction, so the
 // spend is not a replay of a pruned record.
+//
+// The claimed record of a conflict loser (loserSince) whose inputs are not yet free owns a spend
+// whose output's slot holds its lane position, the spend of an input whose slot move it lists as
+// owed, and, in any slot, one recorded at or after loserSince, the height of the claim. The last
+// covers a spend by a block that brings the transaction back during the claim. The create that
+// follows finds the record and finishes its removal. Any other rolling-back record owns none.
 func spenderOwnsSpend(state creatingState, item *batchSpend) bool {
 	switch {
-	case state.absent, state.hold, state.rollingBack:
+	case state.absent, state.hold:
+		return false
+	case state.rollingBack && state.hasLoserSince && !state.reversed:
+		ownSlot := item.spend.SlotLaneHeld && lane.Valid(state.lanePosition) && item.spend.SlotLanePosition == state.lanePosition
+
+		owed := item.spend.SpendingData != nil && slices.Contains(state.slotMovesOwed, uint32(item.spend.SpendingData.Vin)) //nolint:gosec // an input index
+
+		return ownSlot || owed || (state.loserSince >= 0 && item.hasRecordedHeight && uint64(item.recordedHeight) >= uint64(state.loserSince))
+	case state.rollingBack:
 		return false
 	case !state.creating:
 		return true

@@ -51,6 +51,12 @@ func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, 
 	return false, nil
 }
 
+// FinishShedRollback does nothing: this store deletes a shed transaction and frees its inputs in
+// one database transaction, so it never claims a shed rollback.
+func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	return utxo.ShedRollbackBusy, nil
+}
+
 // BeginCreateFirstRollback reports false and writes nothing. The store has no tentative
 // state, so every record is final and there is nothing to roll back.
 func (s *Store) BeginCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {

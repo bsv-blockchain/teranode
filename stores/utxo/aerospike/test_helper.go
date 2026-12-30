@@ -117,6 +117,12 @@ func (s *Store) SetBatchOperateFn(fn func(*aerospike.BatchPolicy, []aerospike.Ba
 	s.batchOperateFn = fn
 }
 
+// SetShedWriteFn wraps each write of a shed rollback, named by its step: claim, take, free,
+// reversed, hold or release. It lets a test lose a write or its answer, or act just before one.
+func (s *Store) SetShedWriteFn(fn func(step string, write func() aerospike.Error) aerospike.Error) {
+	s.shedWriteFn = fn
+}
+
 // SetLockPutFn was implemented to facilitate testing of a creation lock write
 // that fails for a reason other than the lock already being held.
 func (s *Store) SetLockPutFn(fn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error) {

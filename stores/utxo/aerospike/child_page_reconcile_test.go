@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// floorLoseNextMasterUDFResponse lets the next UDF batch that touches the master of hash run on the
+// floorLoseNextMasterUDFResponse lets the next store call that touches the master of hash run on the
 // server and then reports a timeout to the caller, so the write commits but its response is lost.
 // It returns a counter of the responses lost so far.
 func floorLoseNextMasterUDFResponse(t *testing.T, store *teranode_aerospike.Store, client *uaerospike.Client, masterKey *aerospike.Key) *atomic.Int64 {
@@ -31,7 +31,7 @@ func floorLoseNextMasterUDFResponse(t *testing.T, store *teranode_aerospike.Stor
 		err := client.BatchOperate(policy, records)
 
 		for _, r := range records {
-			if _, isUDF := r.(*aerospike.BatchUDF); isUDF && string(r.BatchRec().Key.Digest()) == string(masterKey.Digest()) && armed.CompareAndSwap(true, false) {
+			if isStoreCall(r) && string(r.BatchRec().Key.Digest()) == string(masterKey.Digest()) && armed.CompareAndSwap(true, false) {
 				lost.Add(1)
 
 				return aerospike.ErrTimeout

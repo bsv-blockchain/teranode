@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
@@ -400,18 +401,28 @@ func TestUnspendKeepBelowHeight_Aerospike(t *testing.T) {
 	})
 }
 
-// TestSpenderOwnsSpend pins when the record of a spender stands behind a spend that matches a
-// historical one. A final record owns it. A tentative record owns the spends recorded at or after
-// its own height, and none when it carries no height, because nothing then separates its spends
-// from those of a pruned record. An absent record, a hold and a rollback own nothing.
+// Pins when a spender's record stands behind a historical spend: a final record, a tentative one for
+// spends recorded at or after its height, and a loser's claim for its slot or for spends recorded at
+// or after the claim. An absent record, a hold and any other rollback own nothing.
 func TestSpenderOwnsSpend(t *testing.T) {
+	own, other := lane.Pack(7, 1), lane.Pack(7, 2)
+	// claim is the record of a conflict loser claimed for removal at height 900, at position own.
+	claim := teranode_aerospike.SpenderState{Creating: true, RollingBack: true, HasUnminedSince: true, UnminedSince: 900,
+		HasLoserSince: true, LoserSince: 900, LanePosition: own}
+
 	for _, tc := range []struct {
 		name     string
 		state    teranode_aerospike.SpenderState
 		recorded uint32
 		hasRec   bool
-		want     bool
+		// slot is the lane position in the spent output's slot, 0 for none.
+		slot uint64
+		want bool
 	}{
+		{name: "a loser's claim owns a spend at its slot recorded before the claim", state: claim, recorded: 500, hasRec: true, slot: own, want: true},
+		{name: "a loser's claim owns a spend at another slot recorded at its height", state: claim, recorded: 900, hasRec: true, slot: other, want: true},
+		{name: "a loser's claim owns a spend at another slot recorded after it", state: claim, recorded: 901, hasRec: true, slot: other, want: true},
+		{name: "a loser's claim does not own a spend at another slot recorded before it", state: claim, recorded: 899, hasRec: true, slot: other},
 		{name: "a final record owns it", state: teranode_aerospike.SpenderState{}, recorded: 10, hasRec: true, want: true},
 		{name: "a final record owns it even when the height is not known", state: teranode_aerospike.SpenderState{}, want: true},
 		{name: "an absent record owns nothing", state: teranode_aerospike.SpenderState{Absent: true}, recorded: 1000, hasRec: true, want: false},
@@ -437,7 +448,7 @@ func TestSpenderOwnsSpend(t *testing.T) {
 		{name: "a stamped absent record owns nothing", state: teranode_aerospike.SpenderState{Absent: true, MarkOwed: true}, recorded: 1000, hasRec: true, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, teranode_aerospike.SpenderOwnsSpend(tc.state, tc.recorded, tc.hasRec))
+			require.Equal(t, tc.want, teranode_aerospike.SpenderOwnsSpend(tc.state, tc.recorded, tc.hasRec, tc.slot))
 		})
 	}
 }

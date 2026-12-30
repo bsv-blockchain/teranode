@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// delOptionsStore records whether the last delete it served asked for a single attempt.
+type delOptionsStore struct {
+	Store
+	singleAttempt atomic.Bool
+}
+
+func (s *delOptionsStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	s.singleAttempt.Store(options.MergeOptions(options.NewStoreOptions(), opts).SingleAttempt)
+
+	return s.Store.Del(ctx, key, fileType, opts...)
+}
 
 func TestServerOperations(t *testing.T) {
 	// Create a temporary directory for the file store
@@ -49,6 +62,9 @@ func TestServerOperations(t *testing.T) {
 		options.WithDefaultSubDirectory("sub"),
 	)
 	require.NoError(t, err)
+
+	served := &delOptionsStore{Store: blobServer.store}
+	blobServer.store = served
 
 	serverAddr := "localhost:7979"
 	go func() {
@@ -81,6 +97,11 @@ func TestServerOperations(t *testing.T) {
 
 		err = client.Del(context.Background(), key, fileformat.FileTypeTesting)
 		require.NoError(t, err)
+		require.False(t, served.singleAttempt.Load())
+
+		// A delete that may be sent once only reaches the server's store as one.
+		require.NoError(t, client.Del(context.Background(), key, fileformat.FileTypeTesting, options.WithSingleAttempt()))
+		require.True(t, served.singleAttempt.Load())
 	})
 
 	// SetDAH test removed - automatic DAH cleanup now handled by pruner service, not file store

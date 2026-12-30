@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"time"
@@ -631,6 +632,17 @@ func (s *Store) createIn(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, blockHeigh
 	}
 
 	if options.Conflicting {
+		if s.HoldsLosers() {
+			var copied []byte
+			if plan.parentLanes != nil {
+				copied = plan.parentLanes[0]
+			}
+
+			if cerr := s.checkLoserParents(ctx, dbTx, tx, plan.txids[0], copied); cerr != nil {
+				return nil, cerr
+			}
+		}
+
 		if cerr := s.noteConflictOnParents(ctx, dbTx, tx, plan.txids[0], notedHeight); cerr != nil {
 			return nil, cerr
 		}
@@ -650,29 +662,7 @@ func (s *Store) createIn(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, blockHeigh
 // ensured; see createIn for why that cannot be re-read here.
 func (s *Store) noteConflictOnParents(ctx context.Context, q querier, tx *bt.Tx, txid []byte,
 	notedHeight uint32) error {
-	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
-	parents := make([][]byte, 0, len(tx.Inputs))
-
-	for _, in := range tx.Inputs {
-		if in == nil {
-			continue
-		}
-
-		parent := in.PreviousTxIDChainHash()
-		if parent == nil {
-			continue
-		}
-
-		// One note per parent, however many of its outputs this transaction reaches for.
-		if _, dup := seen[*parent]; dup {
-			continue
-		}
-
-		seen[*parent] = struct{}{}
-
-		parents = append(parents, parent[:])
-	}
-
+	parents := distinctParents(tx)
 	if len(parents) == 0 {
 		return nil
 	}
@@ -764,3 +754,175 @@ func (s *Store) seedingCreate(options *utxo.CreateOptions) bool {
 
 	return mined
 }
+
+// distinctParents is the parents of tx, one each however many of its outputs tx reaches for, in
+// the order of their first input, which is the order of its inpoints.
+func distinctParents(tx *bt.Tx) [][]byte {
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+	parents := make([][]byte, 0, len(tx.Inputs))
+
+	for _, in := range tx.Inputs {
+		if in == nil {
+			continue
+		}
+
+		parent := in.PreviousTxIDChainHash()
+		if parent == nil {
+			continue
+		}
+
+		if _, dup := seen[*parent]; dup {
+			continue
+		}
+
+		seen[*parent] = struct{}{}
+
+		parents = append(parents, parent[:])
+	}
+
+	return parents
+}
+
+// checkLoserParents runs before a losing transaction is stored where the pruner removes losers. It
+// locks the parents' identity rows, so none is removed before the create commits, and refuses a
+// create that copies another position than a parent's row holds, or names a parent the store holds
+// no trace of. copied is the parent positions the create writes, nil for none. A refusal says
+// nothing about the transaction: it is offered again.
+func (s *Store) checkLoserParents(ctx context.Context, q pgx.Tx, tx *bt.Tx, txid, copied []byte) error {
+	parents := distinctParents(tx)
+
+	hashes := make([]chainhash.Hash, len(parents))
+	for i := range parents {
+		copy(hashes[i][:], parents[i])
+	}
+
+	positions := make(map[chainhash.Hash]*int64, len(parents))
+
+	for _, group := range deleteLeafGroups(hashes) {
+		txids := make([][]byte, 0, len(group.hashes))
+		for i := range group.hashes {
+			txids = append(txids, group.hashes[i][:])
+		}
+
+		rows, err := q.Query(ctx, inline(lockParentsSQL, lit{1, int64(group.leaf)}), txids)
+		if err != nil {
+			return errors.NewStorageError("[utxoset][Create] lock parents", err)
+		}
+
+		for rows.Next() {
+			var (
+				parent   []byte
+				position *int64
+				hash     chainhash.Hash
+			)
+
+			if err := rows.Scan(&parent, &position); err != nil {
+				rows.Close()
+
+				return errors.NewStorageError("[utxoset][Create] scan a parent", err)
+			}
+
+			copy(hash[:], parent)
+			positions[hash] = position
+		}
+
+		rows.Close()
+
+		if err := rows.Err(); err != nil {
+			return errors.NewStorageError("[utxoset][Create] lock parents", err)
+		}
+	}
+
+	var unheld []int
+
+	for i := range hashes {
+		position, held := positions[hashes[i]]
+
+		switch {
+		case !held:
+			unheld = append(unheld, i)
+		case copied != nil:
+			want := copied[i*lane.PositionSize : (i+1)*lane.PositionSize]
+			if position == nil || !bytes.Equal(lane.AppendPositions(nil, []uint64{lane.FromSigned(*position)}), want) {
+				return errors.NewStorageError("[utxoset][Create] %x: parent %s is not at the position this create copies; retry", txid, hashes[i].String())
+			}
+		}
+	}
+
+	if len(unheld) == 0 {
+		return nil
+	}
+
+	return s.requireParentTraces(ctx, q, txid, hashes, unheld)
+}
+
+// requireParentTraces refuses when one of hashes[unheld], which have no identity row, has no
+// containment row, kept parent, unspent output or journal row either.
+func (s *Store) requireParentTraces(ctx context.Context, q pgx.Tx, txid []byte, hashes []chainhash.Hash, unheld []int) error {
+	var (
+		leaves = make([]int16, 0, len(unheld))
+		txids  = make([][]byte, 0, len(unheld))
+		los    = make([][16]byte, 0, len(unheld))
+		his    = make([][16]byte, 0, len(unheld))
+		index  = make([]int32, 0, len(unheld))
+	)
+
+	for _, i := range unheld {
+		leaves = append(leaves, LeafFor(hashes[i][:]))
+		txids = append(txids, hashes[i][:])
+		los = append(los, Pack(hashes[i][:], 0))
+		his = append(his, Pack(hashes[i][:], ^uint32(0)))
+		index = append(index, int32(i)) //nolint:gosec // bounded by the inputs
+	}
+
+	rows, err := q.Query(ctx, parentKnownSQL, leaves, txids, los, his, index)
+	if err != nil {
+		return errors.NewStorageError("[utxoset][Create] find parents", err)
+	}
+
+	defer rows.Close()
+
+	known := make(map[int32]bool, len(unheld))
+
+	for rows.Next() {
+		var i int32
+		if err := rows.Scan(&i); err != nil {
+			return errors.NewStorageError("[utxoset][Create] scan a known parent", err)
+		}
+
+		known[i] = true
+	}
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][Create] find parents", err)
+	}
+
+	rows.Close()
+
+	for k, i := range index {
+		if known[i] {
+			continue
+		}
+
+		var spent bool
+
+		if err := q.QueryRow(ctx, unwindSpentSQL, los[k], his[k], txids[k]).Scan(&spent); err != nil {
+			return errors.NewStorageError("[utxoset][Create] find a parent's undo copies", err)
+		}
+
+		if !spent {
+			return errors.NewStorageError("[utxoset][Create] %x: the store holds no parent %s; retry", txid, hashes[i].String())
+		}
+	}
+
+	return nil
+}
+
+// lockParentsSQL locks the identity rows of $2 in leaf $1 (inlined), in txid order, against their
+// removal, and reads each one's lane position.
+const lockParentsSQL = `
+SELECT i.txid, i.lane_position
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint AND i.txid = ANY ($2::bytea[])
+ ORDER BY i.txid
+   FOR KEY SHARE`

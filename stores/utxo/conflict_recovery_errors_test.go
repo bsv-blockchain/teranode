@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -552,4 +553,22 @@ func TestChainProtectedConflictStoreDeleteCompleteAndUnspend(t *testing.T) {
 			inner.AssertNumberOfCalls(t, "DeleteCompleteAndUnspend", 1)
 		})
 	}
+}
+
+type loggerLendingStore struct {
+	Store
+	logger ulogger.Logger
+}
+
+func (s loggerLendingStore) Logger() ulogger.Logger { return s.logger }
+
+// A conflict run logs the records it ends through the store's own logger. Block assembly's reverse
+// runs under the chain guard, which must pass that logger on or the ending is logged nowhere.
+func TestChainProtectedConflictStoreLendsTheStoresLogger(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	guard := CurrentChainGuard{check: func(context.Context, []uint32) (bool, error) { return false, nil }}
+
+	lender, ok := findIn[loggingStore](&chainProtectedConflictStore{Store: loggerLendingStore{logger: logger}, guard: guard})
+	require.True(t, ok)
+	require.Same(t, logger, lender.Logger())
 }

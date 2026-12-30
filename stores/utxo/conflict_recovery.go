@@ -4,13 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/sync/errgroup"
+)
+
+var prometheusUtxoConflictReplayOwnerGone = promauto.NewCounter(
+	prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "utxo",
+		Name:      "conflict_replay_owner_gone_total",
+		Help:      "Outputs a conflict replay left free because the pruner had removed the recorded spender",
+	},
 )
 
 // ConflictRecovery is one operation's durable checklist. The before-image is
@@ -293,12 +305,16 @@ func forEachConflictRead(ctx context.Context, n int, read func(ctx context.Conte
 // A child outside the checklist can attach to a checklist transaction at any time. The rollback
 // never touches that child's inputs, so it needs no before-image. When its parent ends Conflicting,
 // the child is marked Conflicting too, and cascaded returns it with its descendants.
-func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery, height uint32, id chainhash.Hash) (cascaded []chainhash.Hash, err error) {
+//
+// gone holds the recorded transactions whose records the pruner removed (holdRecordedConflict). None
+// of them is flagged or written back as a spender, and an output one of them spent stays free.
+func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery, gone hashSet, height uint32, id chainhash.Hash) (cascaded []chainhash.Hash, err error) {
 	// A saved applied operation can have usable winners. Disable all recorded
 	// transactions before removing any winning spend during compensation.
-	hashes := conflictTransactionHashes(r)
-	known := make(map[chainhash.Hash]struct{}, len(hashes))
-	for _, h := range hashes {
+	recorded := conflictTransactionHashes(r)
+	hashes := gone.others(recorded)
+	known := make(map[chainhash.Hash]struct{}, len(recorded))
+	for _, h := range recorded {
 		known[h] = struct{}{}
 	}
 	// SetConflicting reports the spenders of a transaction's outputs. Aerospike reports them on every
@@ -328,7 +344,7 @@ func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery,
 	spenders := make([][]chainhash.Hash, len(r.Winners))
 
 	if err := forEachConflictRead(ctx, len(r.Winners), func(ctx context.Context, i int) error {
-		if _, ok := known[r.Winners[i]]; !ok {
+		if _, ok := known[r.Winners[i]]; !ok || gone.has(r.Winners[i]) {
 			return nil
 		}
 		m, err := s.Get(ctx, &r.Winners[i], fields.Utxos)
@@ -354,7 +370,12 @@ func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery,
 	}
 	var failures []error
 
-	if err := s.Unspend(ctx, cloneConflictSpends(r.WinningSpends)); err != nil {
+	winning := r.WinningSpends
+	if len(gone.order) > 0 {
+		winning = slices.DeleteFunc(slices.Clone(winning), func(sp *Spend) bool { return gone.has(*sp.TxID) })
+	}
+
+	if err := s.Unspend(ctx, cloneConflictSpends(winning)); err != nil {
 		failures = append(failures, err)
 	}
 
@@ -366,6 +387,17 @@ func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery,
 	if len(release) > 0 {
 		if err := s.Unspend(ctx, release); err != nil {
 			failures = append(failures, err)
+		}
+	}
+
+	for i, original := range r.OriginalSpends {
+		switch {
+		case gone.has(*original.TxID):
+			leave[i] = true
+		case original.SpendingData != nil && gone.has(*original.SpendingData.TxID):
+			leave[i] = true
+
+			prometheusUtxoConflictReplayOwnerGone.Inc()
 		}
 	}
 
@@ -418,7 +450,7 @@ func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery,
 		var hashes []chainhash.Hash
 
 		for _, tx := range r.Transactions {
-			if (tx.Conflicting || displaced.has(tx.Hash)) == value {
+			if !gone.has(tx.Hash) && (tx.Conflicting || displaced.has(tx.Hash)) == value {
 				hashes = append(hashes, tx.Hash)
 				if value {
 					endsConflicting[tx.Hash] = struct{}{}
@@ -455,6 +487,30 @@ func rollbackConflictRecovery(ctx context.Context, s Store, r *ConflictRecovery,
 		}
 	}
 	return cascaded, s.SetConflictLocks(ctx, id, r.Parents, false)
+}
+
+// holdRecordedConflict holds, before a replay changes anything, the conflicting records among the
+// recorded transactions and the owners it would write back, and returns those that are gone.
+func holdRecordedConflict(ctx context.Context, s Store, r *ConflictRecovery, recorded []chainhash.Hash) (hashSet, error) {
+	var gone hashSet
+
+	all := slices.Clone(recorded)
+
+	for _, original := range r.OriginalSpends {
+		if original.SpendingData != nil && original.SpendingData.TxID != nil {
+			all = append(all, *original.SpendingData.TxID)
+		}
+	}
+
+	// An unfinished record is not gone: it stays as the checklist names it.
+	missing, _, err := HoldLosers(ctx, s, all)
+	if err != nil {
+		return gone, err
+	}
+
+	gone.add(missing...)
+
+	return gone, nil
 }
 
 // displacedConflictOwners finds the inputs that the rollback must leave as they are, and the
@@ -651,8 +707,14 @@ func rollbackConflictIntent(ctx context.Context, s Store, intent ConflictIntent,
 	}
 	hashes := conflictTransactionHashes(r)
 
+	gone, err := holdRecordedConflict(ctx, s, r, hashes)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, p := range protected {
-		if err := p.checkUnconfirmed(ctx, hashes); err != nil {
+		// A record the pruner removed cannot be mined, and the check refuses a missing one.
+		if err := p.checkUnconfirmed(ctx, gone.others(hashes)); err != nil {
 			return nil, err
 		}
 	}
@@ -664,7 +726,7 @@ func rollbackConflictIntent(ctx context.Context, s Store, intent ConflictIntent,
 	if err = s.SaveConflictRecovery(ctx, intent.IntentID(), r); err != nil {
 		return nil, err
 	}
-	cascaded, err := rollbackConflictRecovery(ctx, s, r, intent.BlockHeight, intent.IntentID())
+	cascaded, err := rollbackConflictRecovery(ctx, s, r, gone, intent.BlockHeight, intent.IntentID())
 	mayBeMarked = append(hashes, cascaded...)
 
 	if err != nil {

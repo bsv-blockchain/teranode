@@ -254,6 +254,12 @@ func TestS3_Exists(t *testing.T) {
 	err = s3Store.Del(ctx, key, fileformat.FileTypeTesting)
 	require.NoError(t, err)
 
+	client := s3Store.client.(*mockS3Client)
+	require.Zero(t, client.deleteAttempts, "a delete keeps the client's retries")
+
+	require.NoError(t, s3Store.Del(ctx, key, fileformat.FileTypeTesting, options.WithSingleAttempt()))
+	require.Equal(t, 1, client.deleteAttempts, "a single attempt delete is sent once")
+
 	// Test after deletion
 	exists, err = s3Store.Exists(ctx, key, fileformat.FileTypeTesting)
 	require.NoError(t, err)
@@ -491,7 +497,7 @@ func (t *trackingS3Client) HeadObject(context.Context, *s3.HeadObjectInput) (*s3
 	panic("trackingS3Client.HeadObject not implemented")
 }
 
-func (t *trackingS3Client) DeleteObject(context.Context, *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
+func (t *trackingS3Client) DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	panic("trackingS3Client.DeleteObject not implemented")
 }
 

@@ -2,11 +2,14 @@ package subtreevalidation
 
 import (
 	"context"
+	"encoding/binary"
+	"net/url"
 	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	utxometa "github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -120,4 +123,48 @@ func TestCachedSubtreeConflictingNodes_IndexReadFailureFailsClosed(t *testing.T)
 
 	_, err := server.cachedSubtreeConflictingNodes(context.Background(), []chainhash.Hash{root})
 	require.Error(t, err)
+}
+
+// BenchmarkCachedSubtreeConflictingNodes measures one cached subtree of 1,048,576 transactions on a
+// file store, with nothing conflicting and with one conflicting transaction outside the block.
+func BenchmarkCachedSubtreeConflictingNodes(b *testing.B) {
+	server, cleanup := setupTestServer(b)
+	defer cleanup()
+
+	storeURL, err := url.Parse("file://" + b.TempDir())
+	require.NoError(b, err)
+
+	fileStore, err := blobfile.New(server.logger, storeURL)
+	require.NoError(b, err)
+
+	server.subtreeStore = fileStore
+
+	txHashes := make([]chainhash.Hash, 1<<20)
+	for index := range txHashes {
+		txHashes[index] = chainhash.HashH(binary.LittleEndian.AppendUint64(nil, uint64(index))) //nolint:gosec
+	}
+
+	root := storeCachedSubtreeOf(b, server, txHashes)
+
+	for _, scenario := range []struct {
+		name        string
+		conflicting []chainhash.Hash
+	}{
+		{name: "no conflicting"},
+		{name: "one conflicting, not in the block", conflicting: []chainhash.Hash{chainhash.HashH([]byte("elsewhere"))}},
+	} {
+		b.Run(scenario.name, func(b *testing.B) {
+			server.utxoStore = &indexedConflictingStore{indexed: true, conflicting: scenario.conflicting}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(len(txHashes) * chainhash.HashSize))
+
+			for b.Loop() {
+				found, err := server.cachedSubtreeConflictingNodes(context.Background(), []chainhash.Hash{root})
+				if err != nil || len(found) != 0 {
+					b.Fatalf("found %d conflicting, err %v", len(found), err)
+				}
+			}
+		})
+	}
 }

@@ -286,10 +286,11 @@ func (s *Store) noLiveSpendLease(now int64) *aerospike.Expression {
 }
 
 // EndCreateFirstRollback ends the rollback of the attempt that carries the token. Its callers
-// call it only once every spend of the attempt is reversed and no spend lease is live. Its first
-// write records that on the master as the reversed bin, so that a recovery that finds the record
-// after the external blob is gone finishes the rollback without reading the transaction. The same
-// write marks the record busy, so the call owns the cleanup: it is filtered on the record not being
+// call it only once every spend of the attempt is reversed and no spend lease is live. At lanes it
+// first takes the name of a conflicting record off its parents' lists (unlistRolledBackChild). Its
+// next write sets the reversed bin on the master, which says that both are done, so that a recovery
+// that finds the record after the external blob is gone finishes the rollback without reading the
+// transaction. The same write marks the record busy, so the call owns the cleanup: it is filtered on the record not being
 // busy with a live holder, and a second caller, or an actor that is still reversing spends under
 // TakeRollbackHold, makes it fail. The call then removes the pagination children, filtered on the
 // token, then the external blobs, and last turns the master record into a hold: one REPLACE_ONLY
@@ -312,6 +313,10 @@ func (s *Store) noLiveSpendLease(now int64) *aerospike.Expression {
 // and reversed, so a retry finds the children and blobs by the master's child count, and the sweep
 // calls this method again for it without reading the transaction.
 func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
+	if utxo.IsShedAttempt(attempt) {
+		return errors.NewProcessingError("[EndCreateFirstRollback][%s] the rollback of a shed transaction is ended by FinishShedRollback", hash.String())
+	}
+
 	key, keyErr := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if keyErr != nil {
 		return errors.NewProcessingError("error in aerospike NewKey", keyErr)
@@ -324,6 +329,15 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 
 	if state.absent || state.hold || !state.rollingBack || !bytes.Equal(state.attempt, attempt) {
 		return nil
+	}
+
+	// Before the reversed marker: a recovery ends a reversed record without reading its
+	// transaction, and every actor that finds the record not yet reversed takes this step again.
+	if s.lanesDAH() && state.conflicting && !state.reversed {
+		over, unlistErr := s.unlistRolledBackChild(ctx, key, hash, attempt)
+		if unlistErr != nil || over {
+			return unlistErr
+		}
 	}
 
 	proceed, markErr := s.markReversed(key, hash, attempt)
@@ -340,7 +354,7 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 
 	endErr := s.removeRolledBackData(cleanupCtx, hash, state.childCount, attempt)
 	if endErr == nil {
-		endErr = s.convertToHold(key, hash, state, attempt)
+		endErr = s.convertToHold(key, hash, state, attempt, time.Time{})
 	}
 
 	if endErr != nil {
@@ -350,6 +364,86 @@ func (s *Store) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash
 	}
 
 	return endErr
+}
+
+// unlistRolledBackChild takes the name of a rolling back conflicting record off the list of each of
+// its parents. It holds the busy marker of the record meanwhile, so that no other actor ends the
+// rollback, and so no create adopts the hold and stores the transaction again, while one of its
+// removals may still be applied: each is sent once, before the claim ends. A removal whose outcome
+// is unknown keeps the marker, which goes stale only later, and any other failure releases it. A
+// name that is not there, and a parent that is gone, are done.
+//
+// It reports over, with no error, when the rollback has ended meanwhile.
+func (s *Store) unlistRolledBackChild(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, attempt []byte) (over bool, err error) {
+	// Read before the take, so it is no later than the holdUntil the take writes.
+	claimUntil := time.Now().Unix() + s.holdSeconds()
+
+	took, takeErr := s.takeHold(key, aerospike.TTLDontUpdate,
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Reversed.String())),
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.Hold.String())),
+		attemptFilter(attempt),
+	)
+	if takeErr != nil {
+		return false, wrapTakeErr(hash, takeErr)
+	}
+
+	if !took {
+		after, getErr := s.readCreatingState(key)
+		if getErr != nil {
+			return false, errors.NewStorageError("error reading %s after its claim was refused", hash.String(), getErr)
+		}
+
+		switch {
+		case after.absent, after.hold, !after.rollingBack, !bytes.Equal(after.attempt, attempt):
+			return true, nil
+		case after.reversed:
+			return false, nil
+		}
+
+		return false, errors.NewStorageError("ending the rollback of %s: a holder is reversing spends or removing its records; the record is left rolling back for the sweep", hash.String())
+	}
+
+	mayLand, err := s.unlistRecordParents(ctx, key, hash, claimUntil)
+	if mayLand {
+		return false, err
+	}
+
+	if relErr := s.ReleaseRollbackHold(ctx, hash, attempt); relErr != nil {
+		if err == nil {
+			return false, relErr
+		}
+
+		s.logger.Errorf("[EndCreateFirstRollback] releasing the claim of %s failed, it expires on its own: %v", hash.String(), relErr)
+	}
+
+	return false, err
+}
+
+// unlistRecordParents reads the transaction of the record under key and takes hash off the list of
+// each of its parents (unlistLoser). mayLand reports that a removal may still be applied.
+func (s *Store) unlistRecordParents(ctx context.Context, key *aerospike.Key, hash *chainhash.Hash, claimUntil int64) (mayLand bool, err error) {
+	rec, getErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key)
+	if getErr != nil {
+		return false, errors.NewStorageError("error reading the record of %s to take its name off", hash.String(), getErr)
+	}
+
+	tx, err := s.loserTx(ctx, hash, rec.Bins)
+	if err != nil {
+		return false, errors.NewStorageError("error reading the transaction of %s to take its name off", hash.String(), err)
+	}
+
+	if tx == nil {
+		return false, errors.NewStorageError("the store holds no body of %s that names its parents, so its name cannot be taken off", hash.String())
+	}
+
+	spends, err := utxo.GetSpendsOutpointOnly(tx)
+	if err != nil {
+		return false, errors.NewStorageError("error reading the inputs of %s", hash.String(), err)
+	}
+
+	_, mayLand, err = s.unlistLoser(ctx, hash, claimUntil, spends, s.GetBlockHeight())
+
+	return mayLand, err
 }
 
 // removeRolledBackData removes the pagination children that carry the token and the external
@@ -423,8 +517,11 @@ func (s *Store) markReversed(key *aerospike.Key, hash *chainhash.Hash, attempt [
 // convertToHold rewrites the master record of a rolled back attempt as its hold. The caller holds
 // the busy marker that markReversed set, and the rewrite drops it. The hold is written with a time
 // to live of utxostore_spendRollbackTimeout. A namespace that forbids a time to live gets the hold
-// without one, and the pruner sweep removes it.
-func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte) error {
+// without one, and the pruner sweep removes it. The write goes through shedWrite, which changes
+// nothing outside tests. A shed rollback passes its claim as conditions, which narrow the write, and
+// the deadline it must end by: it is then sent once. With a zero deadline, as for an ordinary attempt,
+// the write keeps the retries of the client.
+func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state creatingState, attempt []byte, deadline time.Time, conditions ...*aerospike.Expression) error {
 	bins := []*aerospike.Bin{
 		aerospike.NewBin(fields.TxID.String(), aerospike.NewBytesValue(hash[:])),
 		aerospike.NewBin(fields.Creating.String(), true),
@@ -441,11 +538,23 @@ func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state cr
 		bins = append(bins, aerospike.NewBin(fields.UnminedSince.String(), state.unminedSince))
 	}
 
-	putErr := s.client.PutBins(s.holdWritePolicy(attempt, true), key, bins...)
+	put := func(expire bool) aerospike.Error {
+		policy := s.holdWritePolicy(attempt, expire, conditions...)
+
+		return s.shedWrite("hold", func() aerospike.Error {
+			if deadline.IsZero() {
+				return s.client.PutBins(policy, key, bins...)
+			}
+
+			return s.client.PutBinsOnceBefore(deadline, policy, key, bins...)
+		})
+	}
+
+	putErr := put(true)
 	if putErr != nil && putErr.Matches(types.FAIL_FORBIDDEN) {
 		s.logger.Warnf("[EndCreateFirstRollback] the namespace forbids a time to live, the hold of %s is left for the pruner sweep: %v", hash.String(), putErr)
 
-		putErr = s.client.PutBins(s.holdWritePolicy(attempt, false), key, bins...)
+		putErr = put(false)
 	}
 
 	if putErr == nil {
@@ -476,8 +585,8 @@ func (s *Store) convertToHold(key *aerospike.Key, hash *chainhash.Hash, state cr
 
 // holdWritePolicy is the policy of the write that turns a rolled back master into a hold: filtered
 // on the record rolling back under the token, reversed and not already a hold, and with the life of
-// the hold as its time to live when expire is set.
-func (s *Store) holdWritePolicy(attempt []byte, expire bool) *aerospike.WritePolicy {
+// the hold as its time to live when expire is set. conditions are added to the filter.
+func (s *Store) holdWritePolicy(attempt []byte, expire bool, conditions ...*aerospike.Expression) *aerospike.WritePolicy {
 	writePolicy := util.GetAerospikeWritePolicy(s.settings, 0)
 	writePolicy.RecordExistsAction = aerospike.REPLACE_ONLY
 
@@ -486,12 +595,12 @@ func (s *Store) holdWritePolicy(attempt []byte, expire bool) *aerospike.WritePol
 		writePolicy.Expiration = uint32(s.holdSeconds()) // #nosec G115 -- a timeout in seconds
 	}
 
-	writePolicy.FilterExpression = aerospike.ExpAnd(
+	writePolicy.FilterExpression = aerospike.ExpAnd(append([]*aerospike.Expression{
 		aerospike.ExpBinExists(fields.RollingBack.String()),
 		aerospike.ExpBinExists(fields.Reversed.String()),
 		aerospike.ExpNot(aerospike.ExpBinExists(fields.Hold.String())),
 		attemptFilter(attempt),
-	)
+	}, conditions...)...)
 
 	return writePolicy
 }
@@ -524,6 +633,11 @@ func (s *Store) notBusyOrStale(now int64) *aerospike.Expression {
 // hold is refused: its cleanup is running, and its transaction data may be gone, so the reversal
 // of the attempt must not be reopened.
 func (s *Store) TakeRollbackHold(_ context.Context, hash *chainhash.Hash, attempt []byte) (bool, error) {
+	// The rollback of a shed transaction, its hold included, is claimed only by FinishShedRollback.
+	if utxo.IsShedAttempt(attempt) {
+		return false, nil
+	}
+
 	key, err := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if err != nil {
 		return false, errors.NewProcessingError("error in aerospike NewKey", err)
@@ -599,6 +713,11 @@ func wrapTakeErr(hash *chainhash.Hash, takeErr aerospike.Error) error {
 // holder crashed, ages out: the hold is cleared once holdUntil has passed by a further
 // utxostore_spendRollbackTimeout.
 func (s *Store) ReleaseRollbackHold(_ context.Context, hash *chainhash.Hash, attempt []byte) error {
+	// A release by token alone would drop the claim of whichever holder has it now.
+	if utxo.IsShedAttempt(attempt) {
+		return errors.NewProcessingError("[ReleaseRollbackHold][%s] the claim on a shed transaction is released by FinishShedRollback", hash.String())
+	}
+
 	key, err := aerospike.NewKey(s.namespace, s.setName, hash[:])
 	if err != nil {
 		return errors.NewProcessingError("error in aerospike NewKey", err)
@@ -710,20 +829,30 @@ func (s *Store) ClearCreateFirstHold(_ context.Context, hash *chainhash.Hash, ad
 	return true, nil
 }
 
-// creatingState is what a master record's creating, rolling back and hold bins say.
+// creatingState is what a master record's creating, rolling back and hold bins say, and its lane
+// position.
 type creatingState struct {
-	attempt         []byte
-	holdUntil       int64
-	unminedSince    int
-	childCount      int
+	attempt      []byte
+	holdUntil    int64
+	unminedSince int
+	// loserSince is the height of the claim of a conflict loser's removal (fields.LoserSince).
+	loserSince   int
+	childCount   int
+	lanePosition uint64
+	// slotMovesOwed is the input indexes whose parent slot still names an earlier attempt's position
+	// (fields.SlotMovesOwed); the spend recorded there is this record's.
+	slotMovesOwed   []uint32
 	absent          bool
 	creating        bool
 	rollingBack     bool
+	conflicting     bool
 	finalizing      bool
 	markOwed        bool
 	hold            bool
 	busy            bool
+	reversed        bool
 	hasUnminedSince bool
+	hasLoserSince   bool
 }
 
 // creatingStateBins are the bins readCreatingState reads.
@@ -736,14 +865,26 @@ var creatingStateBins = []string{
 	fields.Hold.String(),
 	fields.HoldUntil.String(),
 	fields.Busy.String(),
+	fields.Reversed.String(),
 	fields.TotalExtraRecs.String(),
 	fields.UnminedSince.String(),
+	fields.LanePosition.String(),
+	fields.LoserSince.String(),
+	fields.SlotMovesOwed.String(),
+	fields.Conflicting.String(),
 }
 
 // readCreatingState reads the bins that say where a master record stands in a create-first
-// attempt. An absent record is reported, not an error.
+// attempt, and what the finishing of a conflict loser's removal needs from it: loserSince (the
+// height of the claim), the lane position, the owed slot moves and the page count. An absent record
+// is reported, not an error.
 func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
-	rec, err := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
+	return s.readCreatingStateWith(s.client.Get, key)
+}
+
+// readCreatingStateWith is readCreatingState with get as the record read.
+func (s *Store) readCreatingStateWith(get func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error), key *aerospike.Key) (creatingState, error) {
+	rec, err := get(util.GetAerospikeReadPolicy(s.settings), key, creatingStateBins...)
 	if err != nil {
 		if errors.Is(err, aerospike.ErrKeyNotFound) {
 			return creatingState{absent: true}, nil
@@ -752,33 +893,48 @@ func (s *Store) readCreatingState(key *aerospike.Key) (creatingState, error) {
 		return creatingState{}, err
 	}
 
-	var state creatingState
-
 	if rec == nil || rec.Bins == nil {
-		return state, nil
+		return creatingState{}, nil
 	}
 
-	_, state.creating = rec.Bins[fields.Creating.String()]
+	return creatingStateFromBins(rec.Bins), nil
+}
 
-	state.rollingBack, _ = rec.Bins[fields.RollingBack.String()].(bool)
-	state.finalizing, _ = rec.Bins[fields.Finalizing.String()].(bool)
-	state.markOwed, _ = rec.Bins[fields.MarkOwed.String()].(bool)
-	state.hold, _ = rec.Bins[fields.Hold.String()].(bool)
-	state.busy, _ = rec.Bins[fields.Busy.String()].(bool)
-	state.attempt, _ = rec.Bins[fields.Attempt.String()].([]byte)
+// creatingStateFromBins is the creatingState the bins of a master record hold.
+func creatingStateFromBins(bins aerospike.BinMap) creatingState {
+	var state creatingState
 
-	if v, ok := rec.Bins[fields.HoldUntil.String()].(int); ok {
+	_, state.creating = bins[fields.Creating.String()]
+
+	state.rollingBack, _ = bins[fields.RollingBack.String()].(bool)
+	state.conflicting, _ = bins[fields.Conflicting.String()].(bool)
+	state.finalizing, _ = bins[fields.Finalizing.String()].(bool)
+	state.markOwed, _ = bins[fields.MarkOwed.String()].(bool)
+	state.hold, _ = bins[fields.Hold.String()].(bool)
+	state.busy, _ = bins[fields.Busy.String()].(bool)
+	state.reversed, _ = bins[fields.Reversed.String()].(bool)
+	state.attempt, _ = bins[fields.Attempt.String()].([]byte)
+
+	if v, ok := bins[fields.HoldUntil.String()].(int); ok {
 		state.holdUntil = int64(v)
 	}
 
-	if v, ok := rec.Bins[fields.TotalExtraRecs.String()].(int); ok {
+	if v, ok := bins[fields.TotalExtraRecs.String()].(int); ok {
 		state.childCount = v
 	}
 
-	if v, ok := rec.Bins[fields.UnminedSince.String()].(int); ok {
+	if v, ok := bins[fields.UnminedSince.String()].(int); ok {
 		state.unminedSince = v
 		state.hasUnminedSince = true
 	}
 
-	return state, nil
+	if v, ok := bins[fields.LoserSince.String()].(int); ok {
+		state.loserSince = v
+		state.hasLoserSince = true
+	}
+
+	state.lanePosition, _ = lanePositionFromBins(bins)
+	state.slotMovesOwed = decodeSlotMovesOwed(bins[fields.SlotMovesOwed.String()])
+
+	return state
 }

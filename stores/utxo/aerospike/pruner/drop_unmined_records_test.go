@@ -12,20 +12,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDropUnminedRecords(t *testing.T) {
+// newDropTestService is a service that reads the conflicting flag, and a builder of the records of
+// one transaction.
+func newDropTestService(t *testing.T) (*Service, func(num uint32, bins aerospike.BinMap) *aerospike.Result) {
+	t.Helper()
+
 	svc := newTestService(t)
 	svc.fieldConflicting = "conflicting"
 
-	txID := chainhash.HashH([]byte("tx"))
+	return svc, func(num uint32, bins aerospike.BinMap) *aerospike.Result { return unminedRecord(t, svc, num, bins) }
+}
 
-	record := func(num uint32, bins aerospike.BinMap) *aerospike.Result {
-		key, err := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&txID, num))
-		require.NoError(t, err)
-
-		bins[svc.fieldTxID] = txID.CloneBytes()
-
-		return &aerospike.Result{Record: &aerospike.Record{Key: key, Bins: bins}}
-	}
+func TestDropUnminedRecords(t *testing.T) {
+	svc, record := newDropTestService(t)
 
 	master := func(bins aerospike.BinMap) *aerospike.Result {
 		bins[svc.fieldTotalExtraRecs] = 1
@@ -97,6 +96,65 @@ func TestDropUnminedRecords(t *testing.T) {
 				require.Equal(t, float64(dropped), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before)
 			})
 		}
+	}
+}
+
+// At lanes a conflict loser is held back no more than any other record: nothing is cleared, and a
+// page follows its master whatever either one's flag says.
+func TestDropUnminedRecords_LosersAtLanes(t *testing.T) {
+	svc, record := newDropTestService(t)
+	svc.unminedSinceStale = true
+
+	loser := aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}
+	read := func(bins aerospike.BinMap) []masterRead { return []masterRead{{record: &aerospike.Record{Bins: bins}}} }
+
+	const (
+		deletable = "deletable"
+		follows   = "follows its master"
+		unread    = "held, master unread"
+	)
+
+	for _, c := range []struct {
+		name  string
+		rec   *aerospike.Result
+		reads []masterRead
+		want  string
+	}{
+		{name: "loser master with a page", rec: record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 1, svc.fieldConflicting: true}), want: deletable},
+		{name: "master that lost nothing", rec: record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 0, svc.fieldUnminedSince: 7}), want: deletable},
+		{name: "legacy loser master", rec: record(0, aerospike.BinMap{svc.fieldConflicting: true}), want: deletable},
+		{name: "legacy master that lost nothing", rec: record(0, aerospike.BinMap{}), want: deletable},
+		{name: "page of a loser", rec: record(1, aerospike.BinMap{}), reads: read(loser), want: follows},
+		{name: "page with a stale flag under a master that won", rec: record(1, aerospike.BinMap{svc.fieldConflicting: true}),
+			reads: read(aerospike.BinMap{svc.fieldUnminedSince: 7}), want: follows},
+		{name: "orphan page with a stale flag", rec: record(1, aerospike.BinMap{svc.fieldConflicting: true}),
+			reads: []masterRead{{err: &aerospike.AerospikeError{ResultCode: types.KEY_NOT_FOUND_ERROR}}}, want: deletable},
+		{name: "page with a stale flag, master read errors", rec: record(1, aerospike.BinMap{svc.fieldConflicting: true}),
+			reads: []masterRead{{err: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}}, want: unread},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			svc.readMastersFn = func([]*aerospike.Key) ([]masterRead, error) { return c.reads, nil }
+
+			before := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
+
+			chunk, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{c.rec}, true)
+
+			wantDropped := 0
+			if c.want == unread {
+				wantDropped = 1
+			}
+
+			require.Equal(t, wantDropped, dropped)
+			require.Equal(t, float64(wantDropped), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before)
+
+			if c.want == deletable {
+				require.Len(t, chunk, 1)
+			} else {
+				require.Empty(t, chunk)
+			}
+
+			require.Empty(t, clears)
+		})
 	}
 }
 

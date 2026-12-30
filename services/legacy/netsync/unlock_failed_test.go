@@ -203,17 +203,25 @@ func TestProcessOrphanTransactions_UnlockFailureIsAccepted(t *testing.T) {
 
 // TestProcessOrphanTransactions_ConflictingOrphanIsDropped pins that an orphan the
 // validator rejects as conflicting leaves the orphan pool once its parent arrives,
-// instead of staying until it expires and being validated again for each parent.
+// instead of staying until it expires and being validated again for each parent. One the
+// store has not decided on stays.
 func TestProcessOrphanTransactions_ConflictingOrphanIsDropped(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
 
-	for name, rejection := range map[string]error{
-		"stored as conflicting":   errors.NewTxConflictingError("double spend"),
-		"rejected as conflicting": errors.NewTxRejectedConflictingError("double spend"),
+	for name, tc := range map[string]struct {
+		rejection error
+		kept      bool
+	}{
+		"stored as conflicting":   {rejection: errors.NewTxConflictingError("double spend")},
+		"rejected as conflicting": {rejection: errors.NewTxRejectedConflictingError("double spend")},
+		// The store's refusal of an unfinished conflicting record whose creator is at work, as the
+		// validator returns it: a storage error with no verdict in its chain.
+		"an unfinished conflicting record": {rejection: errors.NewProcessingError("error spending utxos",
+			errors.NewStorageError("the stored transaction is not decided")), kept: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sm, _ := newUnlockSyncManager(t, &validator.MockValidator{Errors: []error{rejection}})
+			sm, _ := newUnlockSyncManager(t, &validator.MockValidator{Errors: []error{tc.rejection}})
 
 			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
 			parent, orphan := txs[0], txs[1]
@@ -230,7 +238,7 @@ func TestProcessOrphanTransactions_ConflictingOrphanIsDropped(t *testing.T) {
 			require.Empty(t, accepted)
 
 			_, stillOrphan := sm.orphanTxs.Get(*orphan.TxIDChainHash())
-			require.False(t, stillOrphan, "a conflicting orphan is dropped from the pool")
+			require.Equal(t, tc.kept, stillOrphan, "a conflicting orphan is dropped from the pool, an undecided one stays")
 		})
 	}
 }

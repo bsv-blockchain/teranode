@@ -672,6 +672,14 @@ func (s *Store) getTxFromBins(bins aerospike.BinMap) (tx *bt.Tx, err error) {
 	return tx, nil
 }
 
+// asksBody reports whether bins asks for the transaction, its inputs or its outputs.
+// fields.TxInpoints asks for none of them, although its expansion adds fields.Inputs, so an item
+// whose Fields already hold that expansion still answers false.
+func asksBody(bins []fields.FieldName) bool {
+	return slices.Contains(bins, fields.Tx) || slices.Contains(bins, fields.Outputs) ||
+		(slices.Contains(bins, fields.Inputs) && !slices.Contains(bins, fields.TxInpoints))
+}
+
 // addAbstractedBins expands the list of field names to include dependent fields.
 // This internal method ensures that when certain abstracted fields are requested,
 // all necessary underlying fields are also retrieved from the database.
@@ -679,6 +687,8 @@ func (s *Store) getTxFromBins(bins aerospike.BinMap) (tx *bt.Tx, err error) {
 // The function handles field dependencies such as:
 //   - TxInpoints requires Inputs and External fields
 //   - BlockIDs requires BlockHeights field
+//   - Tx, Inputs and Outputs require Hold, so that the placeholder a removed or rolled back
+//     transaction leaves is answered as not found rather than decoded as a transaction
 //   - Creating and RollingBack require Hold, so that the record a rolled back create-first attempt
 //     leaves, which carries no transaction data, is read as its markers alone: Creating,
 //     RollingBack, Hold and the attempt token, whatever other fields were requested
@@ -732,6 +742,11 @@ func (s *Store) addAbstractedBins(bins []fields.FieldName) []fields.FieldName {
 		if !slices.Contains(newBins, fields.External) {
 			newBins = append(newBins, fields.External)
 		}
+	}
+
+	// A placeholder holds none of the body, so a read of the body needs the hold bin to say so.
+	if asksBody(bins) && !slices.Contains(newBins, fields.Hold) {
+		newBins = append(newBins, fields.Hold)
 	}
 
 	if slices.Contains(newBins, fields.Creating) || slices.Contains(newBins, fields.RollingBack) {
@@ -831,7 +846,7 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 // requests none — optimized for common use cases without scripts. Services that
 // need the full transaction (persister, API) explicitly request fields.Tx. Kept
 // package-level so the common path does not re-allocate it per item.
-var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase}
+var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Locked}
 
 // BatchDecorate efficiently fetches metadata for multiple transactions.
 // It optimizes database access by:
@@ -891,6 +906,16 @@ NEXT_BATCH_RECORD:
 		items[idx].Data = &meta.Data{}
 
 		if hold, _ := bins[fields.Hold.String()].(bool); hold {
+			// A placeholder is answered as its markers. A caller that asked for the body and for
+			// no marker expects a transaction, and there is none.
+			if asksBody(items[idx].Fields) && !slices.Contains(items[idx].Fields, fields.Creating) &&
+				!slices.Contains(items[idx].Fields, fields.RollingBack) {
+				items[idx].Data = nil
+				items[idx].Err = errors.NewTxNotFoundError("%s is the placeholder of a removed or rolled back transaction and carries no transaction", items[idx].Hash)
+
+				continue
+			}
+
 			items[idx].Data.Creating = true
 			items[idx].Data.RollingBack = true
 			items[idx].Data.Hold = true
@@ -1215,6 +1240,11 @@ NEXT_BATCH_RECORD:
 			case fields.MarkOwed:
 				if markOwed, ok := bins[key.String()].(bool); ok {
 					items[idx].Data.MarkOwed = markOwed
+				}
+
+			case fields.BlockSeen:
+				if blockSeen, ok := bins[key.String()].(bool); ok {
+					items[idx].Data.BlockSeen = blockSeen
 				}
 
 			case fields.ConflictingChildren:

@@ -2,6 +2,9 @@ package aerospike_test
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -742,4 +745,270 @@ func TestEndCreateFirstRollback_FailedCleanupLeavesARecordThatNeedsNoBlob(t *tes
 	requireHeld(t, ctx, store, hash)
 
 	require.NotContains(t, recordBins(t, client, store, hash, 0, fields.Reversed), fields.Reversed.String(), "the hold drops the reversed marker with every other bin")
+}
+
+// The shed unwind on Aerospike keeps a record that is relied on, has pagination records, which no one
+// write can check, or has more inputs than a claim can free, and leaves a hold for one it takes back.
+func TestDeleteCompleteAndUnspendContract(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, ctx, cleanup := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(cleanup)
+
+	tests.DeleteCompleteAndUnspendContract(t, store, tests.UnwindTraits{Refuses: true, LeavesHold: true})
+
+	for _, shape := range []struct {
+		name    string
+		outputs int
+		// keptLarge: with nothing else to keep it, the record is kept for its pagination records.
+		keptLarge bool
+	}{
+		{name: "a record with pagination records is kept", outputs: tSettings.UtxoStore.UtxoBatchSize + 2, keptLarge: true},
+		{name: "a record without pagination records that is relied on is refused", outputs: 2},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			parent := uniqueTx(tests.Tx.Clone())
+
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6002, shape.outputs)
+			hash := tx.TxIDChainHash()
+
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			if shape.keptLarge {
+				unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+				require.True(t, ok)
+				require.Equal(t, utxo.UnwindKeptLarge, unwind.Outcome, "%v", unwind)
+
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got))
+				require.False(t, got.RollingBack, "nothing is written")
+				require.True(t, got.Locked)
+			}
+
+			// Anything else that keeps the record refuses it, pagination records or not.
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
+
+			requireRefused := func(state string) {
+				unwind, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+				require.True(t, ok, state)
+				require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%s: %v", state, unwind)
+			}
+
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = aerospike.TTLDontUpdate
+
+			for state, tc := range map[string]struct {
+				bin      fields.FieldName
+				set, was any
+			}{
+				"unlocked":       {bin: fields.Locked, set: false, was: true},
+				"conflicting":    {bin: fields.Conflicting, set: true, was: false},
+				"in a block":     {bin: fields.BlockIDs, set: []interface{}{1}},
+				"marked":         {bin: fields.BlockSeen, set: true},
+				"creating":       {bin: fields.Creating, set: true},
+				"rolling back":   {bin: fields.RollingBack, set: true},
+				"a spent output": {bin: fields.SpentUtxos, set: 1, was: 0},
+			} {
+				require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.set)))
+				requireRefused(state)
+				require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(tc.bin.String(), tc.was)))
+			}
+
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true})
+			require.NoError(t, err)
+			requireRefused("mined")
+		})
+	}
+
+	// A claim of 2 s frees at most 200 inputs. A claim ends on a whole second, so one of 1 s can have
+	// almost no time left.
+	const limit = 200
+
+	for _, wide := range []struct {
+		name   string
+		inputs int
+		marked bool
+		// kept is the outcome of a delete that leaves the record, zero where it is taken back.
+		kept utxo.UnwindOutcome
+	}{
+		{name: "more inputs than one claim can free is kept", inputs: limit + 1, kept: utxo.UnwindKeptLarge},
+		{name: "more inputs than one claim can free and marked is refused", inputs: limit + 1, marked: true, kept: utxo.UnwindRefused},
+		{name: "as many inputs as one claim can free is taken back", inputs: limit},
+	} {
+		t.Run(wide.name, func(t *testing.T) {
+			parent := uniqueTx(tests.Tx.Clone())
+
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6003, 2)
+			hash := tx.TxIDChainHash()
+
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
+			require.Len(t, spends, 1)
+
+			if wide.marked {
+				missing, err := store.MarkBlockSeen(ctx, []chainhash.Hash{*hash})
+				require.NoError(t, err)
+				require.Equal(t, []bool{false}, missing)
+			}
+
+			bound := tSettings.UtxoStore.SpendRollbackTimeout
+			tSettings.UtxoStore.SpendRollbackTimeout = 2 * time.Second
+
+			t.Cleanup(func() { tSettings.UtxoStore.SpendRollbackTimeout = bound })
+
+			// Freeing a free input writes nothing new, so one real spend stands for every input.
+			err = store.DeleteCompleteAndUnspend(ctx, hash, slices.Repeat(spends, wide.inputs), true)
+
+			utxoHash, hashErr := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[4], 4)
+			require.NoError(t, hashErr)
+
+			input, getErr := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 4, UTXOHash: utxoHash})
+			require.NoError(t, getErr)
+
+			if wide.kept == 0 {
+				require.NoError(t, err)
+				require.Contains(t, recordBins(t, store.GetClient(), store, hash, 0, fields.Hold), fields.Hold.String(), "a hold is left")
+				require.Nil(t, input.SpendingData, "the input is free")
+
+				return
+			}
+
+			unwind, ok := utxo.AsUnwindError(err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, wide.kept, unwind.Outcome, "%v", err)
+
+			if wide.kept == utxo.UnwindKeptLarge {
+				require.ErrorContains(t, err, fmt.Sprintf("%d inputs", wide.inputs))
+			}
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, hash, got))
+			require.False(t, got.RollingBack, "nothing is written")
+			require.True(t, got.Locked)
+			require.NotNil(t, input.SpendingData, "the input stays spent")
+		})
+	}
+}
+
+// A block's create of T that lands inside the unwind must not be left with T gone or its input
+// free: the block holds T and has to record it mined.
+func TestDeleteCompleteAndUnspendAgainstBlockCreate(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	for _, tc := range []struct {
+		name string
+		// arm has create run at one point of the next unwind.
+		arm func(t *testing.T, create func())
+	}{
+		{name: "create before the unspend", arm: func(t *testing.T, create func()) {
+			var fired atomic.Bool
+
+			// Once only: a create that fails unspends too.
+			t.Cleanup(teranode_aerospike.SetBeforeUnspendHook(func() {
+				if fired.CompareAndSwap(false, true) {
+					create()
+				}
+			}))
+		}},
+		{name: "create during the external delete", arm: func(t *testing.T, create func()) {
+			healthy := store.GetExternalStore()
+			store.SetExternalStore(&hookedDelBlobStore{Store: healthy, onDel: create})
+			t.Cleanup(func() { store.SetExternalStore(healthy) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A copy of tests.Tx with a txid of its own: the server is shared with other tests.
+			parent := uniqueTx(tests.Tx.Clone())
+
+			_, _, err := store.SpendAndCreate(ctx, parent, 1000, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := paginatedSpendAndCreateTx(t, parent, 4, 6001, 2)
+			hash := tx.TxIDChainHash()
+			height := store.GetBlockHeight() + 1
+
+			// As the validator creates it ahead of the block assembly hand-off.
+			_, spends, err := store.SpendAndCreate(ctx, tx, height, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[4], 4)
+			require.NoError(t, err)
+
+			blockCreate := func() error {
+				_, _, err := store.SpendAndCreate(ctx, tx, height, utxo.WithIgnoreLocked(true))
+
+				return err
+			}
+
+			requireStands := func(when string) {
+				t.Helper()
+
+				got := &meta.Data{}
+				require.NoError(t, store.GetMeta(ctx, hash, got), "%s: T must be present", when)
+				require.False(t, got.Creating, "%s: T must not be left creating", when)
+
+				resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 4, UTXOHash: utxoHash})
+				require.NoError(t, err)
+				require.NotNil(t, resp.SpendingData, "%s: T's input must be spent by T", when)
+				require.Equal(t, *hash, *resp.SpendingData.TxID, "%s: T's input must be spent by T", when)
+			}
+
+			done := make(chan error, 1)
+			started := false
+
+			tc.arm(t, func() {
+				started = true
+
+				go func() { done <- blockCreate() }()
+
+				// Long enough for a create the unwind does not hold back.
+				select {
+				case err := <-done:
+					done <- err
+				case <-time.After(300 * time.Millisecond):
+				}
+			})
+
+			unwindErr := store.DeleteCompleteAndUnspend(ctx, hash, spends, true)
+			require.True(t, started, "the unwind must reach the point the create is fired from")
+
+			var createErr error
+
+			select {
+			case createErr = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("timed out waiting for the block's create")
+			}
+
+			got := &meta.Data{}
+			readErr := store.GetMeta(ctx, hash, got)
+			t.Logf("unwind: %v; block create: %v; read after: %v", unwindErr, createErr, readErr)
+
+			if readErr != nil {
+				require.ErrorIs(t, readErr, errors.ErrTxNotFound)
+			}
+
+			if createErr == nil || (readErr == nil && !got.Creating) {
+				requireStands("after the unwind")
+			}
+
+			if err := blockCreate(); err != nil {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
+
+			requireStands("after a later block create")
+		})
+	}
 }

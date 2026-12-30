@@ -40,10 +40,18 @@ func TestLanePositionContract(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
 
 	tests.LanePositionContract(t, store)
+	t.Run("a reversed conflict", func(t *testing.T) {
+		tests.LaneReverseConflictRecordsSpenderPosition(t, store, func(t *testing.T, parent *bt.Tx, vout uint32) uint64 {
+			v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+			require.True(t, ok)
+
+			return slotLanes(t, v)[vout]
+		})
+	})
 	t.Run("returned by spend and create", func(t *testing.T) { tests.LanePositionReturnedBySpendAndCreate(t, store) })
 	t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, store, "aerospike") })
 	t.Run("returned by the mined write", func(t *testing.T) {
@@ -178,7 +186,7 @@ func TestLanePositionBin(t *testing.T) {
 
 	retryPosition := lane.Pack(200, 54321)
 
-	t.Run("a retry that finds the master stored leaves the page it writes without a position", func(t *testing.T) {
+	t.Run("a retry that finds the master stored gives the page it writes the master's position", func(t *testing.T) {
 		tx := createTransactionWithOutputs(tSettings.UtxoStore.UtxoBatchSize + 1)
 
 		_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(position))
@@ -194,8 +202,9 @@ func TestLanePositionBin(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, int(lane.ToSigned(position)), v, "the master keeps the first attempt's position")
 
-		_, ok = rawBin(t, tx, 1)
-		require.False(t, ok, "the retry does not know the master's position, so its page holds none")
+		v, ok = rawBin(t, tx, 1)
+		require.True(t, ok)
+		require.Equal(t, int(lane.ToSigned(position)), v, "the page takes the position the master holds, not the retry's")
 	})
 
 	t.Run("a retry that writes the master gives a page an earlier attempt left its position", func(t *testing.T) {
@@ -838,6 +847,19 @@ func TestCreateLeavesOffAParentListTooLongForTheRecord(t *testing.T) {
 	v, ok = recordBin(t, client, store, atBound, 0, fields.ParentLanePositions)
 	require.True(t, ok)
 	require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(9, 5))), int(lane.ToSigned(lane.Pack(9, 6)))}, v, "a repair at the bound is written")
+
+	// Strict lane input refuses a bad list, not a good one that is only too long to keep.
+	tSettings.UtxoStore.SetLaneConversionFinished(true)
+	t.Cleanup(teranodeaerospike.SetMaxParentLanePositions(1))
+
+	overStrict := child.Clone()
+	overStrict.LockTime = 1
+	_, _, err = store.SpendAndCreate(ctx, overStrict, 101, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(9, 52)),
+		utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}))
+	require.NoError(t, err)
+
+	_, ok = recordBin(t, client, store, overStrict, 0, fields.ParentLanePositions)
+	require.False(t, ok, "the list is left off the record")
 }
 
 // Through SpendAndCreate, the route the validator takes, a store with a position source spends with
@@ -2646,4 +2668,161 @@ func gate() (pause func(), reached, release chan struct{}) {
 			<-release
 		})
 	}, reached, release
+}
+
+// A page takes its master's lane position from the clear that makes it spendable, and no later
+// clear writes one, so a clear that cannot read the position clears nothing and a repeat finishes it.
+func TestPagesTakeTheMastersLanePosition(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.UtxoBatchSize = 4
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	position := lane.Pack(203, 11)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(position))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	requireCreating := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.True(t, creating, "record %d stays creating", idx)
+		}
+	}
+
+	requireCleared := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.False(t, creating, "record %d", idx)
+
+			v, ok := recordBin(t, client, store, tx, idx, fields.LanePosition)
+			require.True(t, ok, "record %d holds a position", idx)
+			require.Equal(t, int(lane.ToSigned(position)), v, "record %d", idx)
+		}
+	}
+
+	t.Run("a finalize whose master read fails", func(t *testing.T) {
+		tx := laneParent(t, 41, 10)
+		md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		for range 2 {
+			require.ErrorIs(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt), errors.ErrStorageError)
+			requireCreating(t, tx)
+		}
+
+		store.RestoreMasterRead()
+
+		require.NoError(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt))
+		requireCleared(t, tx)
+	})
+
+	// half stores a transaction of three records whose clear failed, so all keep creating: the
+	// state a duplicate create finishes. It takes position from the source.
+	half := func(t *testing.T, seed uint32) *bt.Tx {
+		t.Helper()
+
+		parent := laneParent(t, seed, 1)
+		_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(203, 10)))
+		require.NoError(t, err)
+
+		child := laneChild(t, parent, 0)
+		for range 9 {
+			require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+		}
+
+		// The repeats take positions of their own, which no record ends up holding.
+		positions := make([]uint64, 0, 11)
+		positions = append(positions, position)
+		for place := range uint64(10) {
+			positions = append(positions, lane.Pack(203, 20+place))
+		}
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+
+		store.FailChildAdoption(true)
+		_, _, err = store.SpendAndCreate(ctx, child, 101)
+		store.RestoreBatchOperate()
+		require.NoError(t, err)
+		requireCreating(t, child)
+
+		return child
+	}
+
+	requireSpendAnswersPosition := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
+
+		spends, err := store.SpendWithLanePosition(ctx, laneChild(t, tx, 5), 101, lane.Pack(9, 3), utxo.IgnoreFlags{})
+		require.NoError(t, err)
+		require.Len(t, spends, 1)
+		require.Equal(t, position, spends[0].ParentLanePosition)
+	}
+
+	t.Run("a duplicate create finishes the pages", func(t *testing.T) {
+		tx := half(t, 42)
+
+		_, _, err := store.SpendAndCreate(ctx, tx, 101)
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		requireCleared(t, tx)
+		requireSpendAnswersPosition(t, tx)
+	})
+
+	t.Run("a duplicate create whose master read fails", func(t *testing.T) {
+		tx := half(t, 43)
+
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		for range 2 {
+			_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			requireCreating(t, tx)
+		}
+
+		// A create that carries mined block info is not told the transaction is there to be used.
+		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 101}))
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.NotErrorIs(t, err, errors.ErrTxExists)
+		requireCreating(t, tx)
+
+		// A create that spends goes on to finalize the record, which cannot read the position either.
+		_, _, err = store.SpendAndCreate(ctx, tx, 101)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		requireCreating(t, tx)
+
+		store.RestoreMasterRead()
+
+		_, _, err = store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		requireCleared(t, tx)
+		requireSpendAnswersPosition(t, tx)
+	})
+
+	t.Run("at off a duplicate create whose master read fails still clears", func(t *testing.T) {
+		tx := half(t, 44)
+
+		atLaneStep(t, tSettings, settings.LaneMigrationOff)
+		store.FailMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		for idx := uint32(0); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.False(t, creating, "record %d", idx)
+		}
+	})
 }

@@ -428,33 +428,35 @@ func (c *Client) PutBins(policy *aerospike.WritePolicy, key *aerospike.Key, bins
 
 	start := gocore.CurrentTime()
 
-	defer func() {
-
-		// Extract keys from binMap
-		keys := make([]string, len(bins))
-		for i, bin := range bins {
-			keys[i] = bin.Name
-		}
-
-		// Build the query string with sorted keys
-		var sb strings.Builder
-
-		sb.WriteString("PutBins: ")
-
-		for i, k := range keys {
-			if i > 0 {
-				sb.WriteString(",")
-			}
-
-			sb.WriteString(k)
-		}
-
-		c.stats.stat.NewStat(sb.String()).AddTime(start)
-	}()
+	defer c.addPutBinsStat(start, bins)
 
 	return c.retryOnOverload(func() aerospike.Error {
 		return c.Client.PutBins(policy, key, bins...)
 	})
+}
+
+// addPutBinsStat records the time of a PutBins under the names of its bins.
+func (c *Client) addPutBinsStat(start time.Time, bins []*aerospike.Bin) {
+	// Extract keys from binMap
+	keys := make([]string, len(bins))
+	for i, bin := range bins {
+		keys[i] = bin.Name
+	}
+
+	// Build the query string with sorted keys
+	var sb strings.Builder
+
+	sb.WriteString("PutBins: ")
+
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+
+		sb.WriteString(k)
+	}
+
+	c.stats.stat.NewStat(sb.String()).AddTime(start)
 }
 
 // Delete is a wrapper around aerospike.Client.Delete that uses semaphore to limit concurrent connections.
@@ -570,6 +572,116 @@ func (c *Client) Execute(policy *aerospike.WritePolicy, key *aerospike.Key, pack
 	})
 
 	return ret, err
+}
+
+// ExecuteOnceBefore is Execute for a write that must not start at or after deadline. The command is
+// sent at most once, with no client retry and no overload retry, and its timeouts end by deadline. It
+// returns a TIMEOUT error, sending nothing, when no time is left, before or after the wait for a
+// connection permit. A nil policy is the client's default. OperateOnceBefore and PutBinsOnceBefore
+// are the same for Operate and PutBins.
+func (c *Client) ExecuteOnceBefore(deadline time.Time, policy *aerospike.WritePolicy, key *aerospike.Key, packageName string, functionName string, args ...aerospike.Value) (any, aerospike.Error) {
+	var ret any
+
+	err := c.writeOnceBefore(deadline, policy, func(bounded *aerospike.WritePolicy) aerospike.Error {
+		start := gocore.CurrentTime()
+		defer func() {
+			c.stats.stat.NewStat("Execute: " + functionName).AddTime(start)
+		}()
+
+		var aerr aerospike.Error
+		ret, aerr = c.Client.Execute(bounded, key, packageName, functionName, args...)
+
+		return aerr
+	})
+
+	return ret, err
+}
+
+// OperateOnceBefore is Operate, sent as ExecuteOnceBefore sends.
+func (c *Client) OperateOnceBefore(deadline time.Time, policy *aerospike.WritePolicy, key *aerospike.Key, operations ...*aerospike.Operation) (*aerospike.Record, aerospike.Error) {
+	var record *aerospike.Record
+
+	err := c.writeOnceBefore(deadline, policy, func(bounded *aerospike.WritePolicy) aerospike.Error {
+		start := gocore.CurrentTime()
+		defer func() {
+			c.stats.operateStat.AddTimeForRange(start, len(operations))
+		}()
+
+		var aerr aerospike.Error
+		record, aerr = c.Client.Operate(bounded, key, operations...)
+
+		return aerr
+	})
+
+	return record, err
+}
+
+// PutBinsOnceBefore is PutBins, sent as ExecuteOnceBefore sends.
+func (c *Client) PutBinsOnceBefore(deadline time.Time, policy *aerospike.WritePolicy, key *aerospike.Key, bins ...*aerospike.Bin) aerospike.Error {
+	return c.writeOnceBefore(deadline, policy, func(bounded *aerospike.WritePolicy) aerospike.Error {
+		start := gocore.CurrentTime()
+		defer c.addPutBinsStat(start, bins)
+
+		return c.Client.PutBins(bounded, key, bins...)
+	})
+}
+
+// writeOnceBefore runs send once, under a connection permit, with a copy of policy that does not
+// retry and ends by deadline. The policy is bounded before the permit is taken, so the wait for it is
+// bounded too, and again after it, since the wait used some of the time.
+func (c *Client) writeOnceBefore(deadline time.Time, policy *aerospike.WritePolicy, send func(*aerospike.WritePolicy) aerospike.Error) aerospike.Error {
+	if policy == nil {
+		policy = c.defaultWritePolicy()
+	}
+
+	bounded, err := writeOncePolicyBefore(policy, deadline)
+	if err != nil {
+		return err
+	}
+
+	if err := c.acquirePermit(bounded); err != nil {
+		return err
+	}
+	defer c.releasePermit()
+
+	bounded, err = writeOncePolicyBefore(policy, deadline)
+	if err != nil {
+		return err
+	}
+
+	return send(bounded)
+}
+
+// defaultWritePolicy is the write policy of the client, or of the library for a Client with no
+// underlying client.
+func (c *Client) defaultWritePolicy() *aerospike.WritePolicy {
+	if c.Client == nil {
+		return aerospike.NewWritePolicy(0, 0)
+	}
+
+	return c.Client.GetDefaultWritePolicy()
+}
+
+// writeOncePolicyBefore returns a copy of policy with no retries whose timeouts do not run past
+// deadline, or a TIMEOUT error when deadline has passed.
+func writeOncePolicyBefore(policy *aerospike.WritePolicy, deadline time.Time) (*aerospike.WritePolicy, aerospike.Error) {
+	remaining := time.Until(deadline)
+	if remaining < time.Millisecond {
+		return nil, &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+	}
+
+	bounded := *policy
+	bounded.MaxRetries = 0
+
+	if bounded.TotalTimeout == 0 || bounded.TotalTimeout > remaining {
+		bounded.TotalTimeout = remaining
+	}
+
+	if bounded.SocketTimeout == 0 || bounded.SocketTimeout > remaining {
+		bounded.SocketTimeout = remaining
+	}
+
+	return &bounded, nil
 }
 
 // BatchOperate is a wrapper around aerospike.Client.BatchOperate that uses semaphore to limit concurrent connections.

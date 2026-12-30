@@ -27,6 +27,9 @@ func ensurePrometheusMetrics() {
 		prometheusUtxoBatchQueryError = prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_utxo_pruner_batch_query_errors_total",
 		})
+		prometheusUtxoLosers = prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_utxo_pruner_losers_total",
+		}, []string{"outcome"})
 		prometheusUtxoRecordsDeleted = prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_utxo_pruner_records_deleted_total",
 		})

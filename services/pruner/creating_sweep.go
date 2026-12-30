@@ -176,10 +176,27 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		}
 
 		if md.RollingBack && md.Reversed {
-			if err = s.utxoStore.EndCreateFirstRollback(ctx, &hash, md.Attempt); err != nil {
+			ended := true
+
+			// The rollback of a shed transaction is ended only under its claim, and not by this call
+			// while another holder has it.
+			if utxo.IsShedAttempt(md.Attempt) {
+				var step utxo.ShedRollbackStep
+
+				step, err = s.utxoStore.FinishShedRollback(ctx, &hash, md.Attempt, nil)
+				ended = step == utxo.ShedRollbackCleaned
+			} else {
+				err = s.utxoStore.EndCreateFirstRollback(ctx, &hash, md.Attempt)
+			}
+
+			if err != nil {
 				s.logger.Errorf("[pruner][creating-sweep][%d] ending the reversed rollback of %s failed, will retry next block: %v", blockHeight, hash, err)
 				prunerCreatingSweepFailures.Inc()
 
+				return nil
+			}
+
+			if !ended {
 				return nil
 			}
 
