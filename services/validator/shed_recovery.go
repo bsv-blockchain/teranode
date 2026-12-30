@@ -168,7 +168,7 @@ func (v *Validator) anyInBlockShedStillLocked(ctx context.Context, hashes []chai
 			return true
 		}
 
-		if err == nil && data.Locked && len(data.BlockIDs) == 0 && !data.Conflicting {
+		if err == nil && v.lockedUnmined(ctx, &hashes[i], data) {
 			return true
 		}
 	}

@@ -51,7 +51,7 @@ func TestSpendAndCreateMultiUtxoset(t *testing.T) {
 		})
 		t.Run("repeat at every cut point", func(t *testing.T) {
 			s, _ := newUncheckpointedStore(t)
-			tests.SpendAndCreateMultiRepeatAtCutPoints(t, s)
+			tests.SpendAndCreateMultiRepeatAtCutPointsAtomic(t, s)
 		})
 		t.Run("subtree indexes", func(t *testing.T) {
 			s, _ := newUncheckpointedStore(t)

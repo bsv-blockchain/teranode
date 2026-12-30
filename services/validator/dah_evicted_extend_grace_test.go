@@ -39,6 +39,7 @@ import (
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -403,6 +404,68 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, tc.position, got.LanePosition)
+			mockStore.AssertExpectations(t)
+		})
+	}
+
+	// At utxostore_laneMigration lanes the mined write has stopped: the child's own lane position on
+	// the main chain's rows answers when its block list does not. A position the index cannot judge
+	// is retried; a main block without rows yet reads not mined, as before its mined write.
+	for _, tc := range []struct {
+		name     string
+		blockIDs []uint32
+		position uint64
+		rowless  bool
+		// staleTip: the index's tip is not the store's best block, as after a reorg it has not followed.
+		staleTip  bool
+		migration settings.LaneMigration
+		want      string
+	}{
+		{name: "lanes, a row took it, no list", position: lanetest.RowPos, migration: settings.LaneMigrationLanes, want: "blessed"},
+		{name: "lanes, the floor took it", position: lanetest.FloorPos, migration: settings.LaneMigrationLanes, want: "blessed"},
+		{name: "lanes, a stale list, a row took it", blockIDs: chain.sideIDs, position: lanetest.RowPos, migration: settings.LaneMigrationLanes, want: "blessed"},
+		{name: "lanes, not mined", position: lanetest.UnminedPos, migration: settings.LaneMigrationLanes, want: "missing"},
+		{name: "lanes, only a fork block took it", position: lanetest.ForkPos, migration: settings.LaneMigrationLanes, want: "missing"},
+		{name: "lanes, a main block without rows yet", position: lanetest.UnminedPos, rowless: true, migration: settings.LaneMigrationLanes, want: "missing"},
+		{name: "lanes, the index cannot judge it", position: lanetest.UnloadedPos, migration: settings.LaneMigrationLanes, want: "retry"},
+		{name: "lanes, a row took it on the follower's chain but not the best block's", position: lanetest.RowPos, staleTip: true, migration: settings.LaneMigrationLanes, want: "retry"},
+		{name: "shadow, a row took it but no list", position: lanetest.RowPos, migration: settings.LaneMigrationShadow, want: "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := makeExtendGraceTx(t)
+			v, mockStore, _ := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, tc.blockIDs...)})
+			v.settings.UtxoStore.LaneMigration = tc.migration
+
+			// The index's tip is the store's best block, the chain the grace asks about.
+			best, _, err := v.blockchainClient.GetBestBlockHeader(context.Background())
+			require.NoError(t, err)
+			tipHash := best.Hash()
+			if tc.staleTip {
+				tipHash = nil
+			}
+
+			lanetest.Install(t, lanetest.Options{RowlessTip: tc.rowless, TipHash: tipHash})
+
+			if tc.migration == settings.LaneMigrationLanes {
+				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+			}
+
+			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+
+			switch tc.want {
+			case "blessed":
+				require.NoError(t, err)
+				require.NotNil(t, got)
+			case "missing":
+				require.ErrorIs(t, err, errors.ErrTxMissingParent)
+			case "retry":
+				require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+
+				// The fault stays while the index cannot judge: every attempt surfaces it, none blesses.
+				_, err = v.validateInternal(context.Background(), tx, 100, &Options{})
+				require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+			}
+
 			mockStore.AssertExpectations(t)
 		})
 	}

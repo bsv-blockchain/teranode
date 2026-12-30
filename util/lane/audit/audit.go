@@ -15,8 +15,10 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 )
 
 // Count names one thing the audit counts. Its text is the report line.
@@ -32,6 +34,7 @@ const (
 	OwnCoinbaseLaneNotCB Count = "own position: coinbase lane 254 on a record that is not a coinbase (FAULT)"
 	OwnCoinbaseElsewhere Count = "own position: a coinbase outside lane 254 (stored before coinbases took that lane, or seeded)"
 	OwnConversionLane    Count = "own position: conversion lane 255"
+	OwnConversionUnknown Count = "own position: conversion lane 255 outside every recorded conversion segment (FAULT)"
 )
 
 // What a record's copy of its parents' positions is.
@@ -41,7 +44,17 @@ const (
 	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
 	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
 	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+	ParentsNoInputs      Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
+	ParentsConversionOut Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
+
+	// ParentsNotNeededBodyless is a missing copy on a record stored without its inputs, which only
+	// a record mined below the checkpoint is, so it has no parent list to build one from.
+	ParentsNotNeededBodyless Count = "parent copy: none needed (stored without its inputs, mined below the checkpoint)"
 )
+
+// ParentsConversionMarker counts the copies, each also counted present, that hold the
+// conversion's marker (lane 255 position 1) for a parent pruned before the conversion.
+const ParentsConversionMarker Count = "parent copy: holds the conversion marker for a parent pruned before the conversion"
 
 // What a sampled parent copy holds against each parent's own position, read from the parent's
 // records. Only the first records with a counted copy are sampled.
@@ -61,7 +74,49 @@ const (
 	SlotFrozen           Count = "spent slot: frozen output, not a spend"
 	SlotInvalid          Count = "spent slot: not a position or the marker (FAULT)"
 	SlotUnreadable       Count = "spent slot: record whose slot bin is unreadable (FAULT)"
+	SlotCoinbaseLane     Count = "spent slot: a position in coinbase lane 254, which no spender holds (FAULT)"
+	SlotConversionOut    Count = "spent slot: a position in conversion lane 255 outside every recorded conversion segment (FAULT)"
 )
+
+// What the conversion's numbering does with each transaction, judged from all its copies
+// (backfill.Outcome). Only a run that builds a numbering index counts them.
+const (
+	NumberInBlock         Count = "numbering: no position, mined in a main-chain block, so it takes a backfill position in that block's stretch"
+	NumberInSuffix        Count = "numbering: no position, in no main-chain block (unmined, mined only off the main chain, or a conflict loser), so it takes a suffix position"
+	NumberCoinbase        Count = "numbering: a coinbase with no position, which takes its block's coinbase lane 254 position, not a backfill one"
+	NumberCopiesDisagree  Count = "numbering: copies of one transaction hold different positions (FAULT)"
+	NumberTwoPlaces       Count = "numbering: no position, not a coinbase, and mined in two main-chain blocks or two subtrees of one (FAULT)"
+	NumberUnplaced        Count = "numbering: no copy names a block and no own record or identity row holds the transaction (FAULT)"
+	NumberSeededPastTip   Count = "numbering: seeded at a height the main chain has no block at (FAULT)"
+	NumberBinsUnreadable  Count = "numbering: block, height and subtree bins that do not line up (FAULT)"
+	NumberCoinbaseOffMain Count = "numbering: a coinbase with no position that no copy places in a main-chain block, so no coinbase lane 254 position can be written for it (FAULT)"
+)
+
+// numberingCounts names each numbering outcome; a transaction that keeps its position is not
+// counted here, since the own position counts already hold it.
+var numberingCounts = map[backfill.Outcome]Count{
+	backfill.NumberedInBlock:      NumberInBlock,
+	backfill.NumberedInSuffix:     NumberInSuffix,
+	backfill.CoinbaseUnpositioned: NumberCoinbase,
+	backfill.CopiesDisagree:       NumberCopiesDisagree,
+	backfill.TwoPlaces:            NumberTwoPlaces,
+	backfill.Unplaced:             NumberUnplaced,
+	backfill.SeededPastTip:        NumberSeededPastTip,
+	backfill.CoinbaseOffMain:      NumberCoinbaseOffMain,
+}
+
+// CountNumbering counts one numbering outcome. A coinbase in no main-chain block is a fault only
+// where the conversion writes coinbase positions (ConversionWrites), since it has no block to take
+// one from; elsewhere it is counted as any coinbase without a position.
+func (t *Tally) CountNumbering(o backfill.Outcome) {
+	if o == backfill.CoinbaseOffMain && !t.ConversionWrites {
+		o = backfill.CoinbaseUnpositioned
+	}
+
+	if c, ok := numberingCounts[o]; ok {
+		t.Counts[c]++
+	}
+}
 
 // Aerospike page records and moves still owed.
 const (
@@ -98,14 +153,18 @@ const (
 	CoverBadRow            Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
 	BlocksWithRows         Count = "blocks: on the main chain with rows"
 	BlocksBefore           Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksReservedOnly     Count = "blocks: on the main chain below the first with rows in lanes 0 to 253, holding rows only in the coinbase lane 254 or the conversion lane 255"
 	BlocksBeforeWalk       Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
 	BlocksGap              Count = "blocks: on the main chain without rows, above the first with rows"
 	BlocksGapMined         Count = "blocks: of those above, mined_set (FAULT)"
+	BlocksGapNothingQueued Count = "blocks: on the main chain without rows, above the first with rows, mined_set, with no position queued against them; a conversion that writes positions numbers them like those below"
 	BlocksBadRows          Count = "blocks: on the main chain whose stored rows fail their check (FAULT)"
 )
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
+	OwnConversionUnknown: true, ParentsConversionOut: true, SlotCoinbaseLane: true, SlotConversionOut: true, CoinConversionOut: true,
+	NumberCopiesDisagree: true, NumberTwoPlaces: true, NumberUnplaced: true, NumberSeededPastTip: true, NumberBinsUnreadable: true, NumberCoinbaseOffMain: true,
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 	BlockIDsUnreadable: true,
@@ -118,6 +177,7 @@ func IsFault(c Count) bool { return faults[c] }
 type Block struct {
 	ID       uint32
 	Height   uint32
+	Hash     chainhash.Hash
 	MinedSet bool
 }
 
@@ -126,8 +186,16 @@ type Block struct {
 type Chain struct {
 	Blocks     []Block
 	FromHeight uint32
-	main       *roaring.Bitmap
-	heights    map[uint32]uint32 // block ID to height
+
+	// Namespace, when set, has the audit check what the reserved lanes hold against the recorded
+	// conversion segments. The conversion sets it, and so does an audit of a store with recorded
+	// segments; an audit of a store with none leaves it nil.
+	Namespace *Namespace
+
+	main     *roaring.Bitmap
+	minedSet *roaring.Bitmap   // the blocks whose mined step has run
+	heights  map[uint32]uint32 // block ID to height
+	byHeight map[uint32]int    // height to index in Blocks
 }
 
 // NewChain builds a Chain from its blocks, which it orders by rising height.
@@ -135,15 +203,111 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 	blocks = slices.Clone(blocks)
 	slices.SortStableFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Height, b.Height) })
 
-	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), heights: make(map[uint32]uint32, len(blocks))}
+	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), minedSet: roaring.New(), heights: make(map[uint32]uint32, len(blocks)), byHeight: make(map[uint32]int, len(blocks))}
 
-	for _, b := range blocks {
+	for i, b := range blocks {
 		c.main.Add(b.ID)
+
+		if b.MinedSet {
+			c.minedSet.Add(b.ID)
+		}
+
 		c.heights[b.ID] = b.Height
+		c.byHeight[b.Height] = i
 	}
 
 	return c
 }
+
+// MainHeight returns the height of a walked main-chain block (backfill.MainChain).
+func (c *Chain) MainHeight(id uint32) (uint32, bool) { return c.height(id) }
+
+// MainBlock returns the ID and hash of the walked main-chain block at height (backfill.MainChain).
+func (c *Chain) MainBlock(height uint32) (uint32, chainhash.Hash, bool) {
+	i, ok := c.byHeight[height]
+	if !ok {
+		return 0, chainhash.Hash{}, false
+	}
+
+	return c.Blocks[i].ID, c.Blocks[i].Hash, true
+}
+
+// Namespace is what the reserved lanes may hold besides a coinbase's own position in lane 254,
+// which the audit checks against the record's blocks: in conversion lane 255, positions of the
+// recorded conversion segments, and in a spent slot the conversion's slot marker (position 1) and
+// the checkpoint marker (position 0, not a position).
+type Namespace struct {
+	Segments []lane.ConversionSegment
+}
+
+// holds reports whether v is a position in conversion lane 255 that a recorded segment assigned.
+func (n *Namespace) holds(v uint64) bool {
+	l, p := lane.Unpack(v)
+	if l != lane.BackfillLane {
+		return false
+	}
+
+	for _, s := range n.Segments {
+		if p >= s.First && p <= s.Last {
+			return true
+		}
+	}
+
+	return false
+}
+
+// namespace is the chain's namespace, nil when the run does not check it.
+func (t *Tally) namespace() *Namespace {
+	if t.chain == nil {
+		return nil
+	}
+
+	return t.chain.Namespace
+}
+
+// SpenderCount is the count of a spent slot holding the valid position v: a position in lane 254
+// or, outside every recorded segment, in lane 255 is a fault when the run checks the namespace.
+func (t *Tally) SpenderCount(v uint64) Count {
+	ns := t.namespace()
+
+	switch {
+	case ns == nil:
+		return SlotPosition
+	case lane.Lane(v) == lane.CoinbaseLane:
+		return SlotCoinbaseLane
+	case lane.Lane(v) == lane.BackfillLane && !ns.holds(v):
+		return SlotConversionOut
+	default:
+		return SlotPosition
+	}
+}
+
+// ParentCopyCount judges a parent copy whose entries are valid positions by its lane 255 entries:
+// one outside every recorded segment is a fault when the run checks the namespace, except the
+// conversion's marker, which the fill writes for a parent pruned before the conversion and which
+// is counted as ParentsConversionMarker. A lane 254 entry is a coinbase parent's own position.
+func (t *Tally) ParentCopyCount(entries []uint64) Count {
+	ns := t.namespace()
+	marked := false
+
+	for _, e := range entries {
+		switch {
+		case e == conversionMarker:
+			marked = true
+		case ns != nil && lane.Lane(e) == lane.BackfillLane && !ns.holds(e):
+			return ParentsConversionOut
+		}
+	}
+
+	if marked {
+		t.Counts[ParentsConversionMarker]++
+	}
+
+	return ParentsPresent
+}
+
+// conversionMarker is lane 255 position 1, which the conversion's fill writes where a record is gone.
+var conversionMarker = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
 
 // OnMain reports whether the block with this ID is on the walked main chain.
 func (c *Chain) OnMain(id uint32) bool { return c.main.Contains(id) }
@@ -165,6 +329,7 @@ type Record struct {
 	Own      uint64   // lane.None when the record holds no own position
 	BlockIDs []uint32 // the blocks it is mined in; none for an unmined record
 	Parents  Count    // one of the parent copy counts
+	Height   uint32   // the height a seeded row (block ID 0) is mined at; 0 when unknown
 }
 
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
@@ -177,6 +342,17 @@ type Tally struct {
 	chain       *Chain
 	want        map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
 	Scope       []string                    // what the run read, for the report
+
+	// ConversionWrites is set for a store whose conversion writes positions, rows and repairs
+	// (utxoset). A coinbase stored before coinbases took lane 254 is then checked against its block's
+	// rows like any other position, since the repair adds it there; blocks holding only the rows the
+	// conversion writes stay from before shadow (Compare); and completion accepts what such a
+	// conversion leaves (conversionWritesAccepts).
+	ConversionWrites bool
+
+	// repair gathers, per main-chain block, the lane 0 to 253 positions the store says the block
+	// took (repair.go). One scan fills it; Merge does not carry it.
+	repair *repairSet
 }
 
 // NewTally starts a Tally that checks records against chain.
@@ -197,7 +373,7 @@ func (t *Tally) Add(r Record) {
 		t.Counts[CoverNoOwn]++
 	case len(r.BlockIDs) == 0:
 		t.Counts[CoverUnmined]++
-	case own == OwnCoinbaseElsewhere:
+	case own == OwnCoinbaseElsewhere && !t.ConversionWrites:
 		t.Counts[CoverCoinbase]++
 	default:
 		t.queue(r, own)
@@ -221,12 +397,14 @@ func (t *Tally) own(r Record) Count {
 		return OwnCoinbaseLaneNotCB
 	case l == lane.CoinbaseLane:
 		for _, id := range r.BlockIDs {
-			if lane.CoinbasePosition(id) == r.Own {
+			if t.seededBelowWalk(id, r.Height, r.Own) || lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
 				return OwnCoinbaseLane
 			}
 		}
 
 		return OwnCoinbaseLaneWrong
+	case l == lane.BackfillLane && t.namespace() != nil && !t.namespace().holds(r.Own):
+		return OwnConversionUnknown
 	case r.Coinbase:
 		return OwnCoinbaseElsewhere
 	case l == lane.BackfillLane:
@@ -245,9 +423,16 @@ func (t *Tally) queue(r Record, own Count) {
 	seenZero, seenBelow := false, false
 
 	for _, id := range r.BlockIDs {
+		seeded := id
+		id = t.seededBlock(id, r.Height, r.Own)
+
 		switch {
+		case id == 0 && t.seededBelowWalk(seeded, r.Height, r.Own):
+			seenBelow = true
 		case id == 0:
-			// Seeded. Genesis also has ID 0, and its coinbase cannot be spent, so 0 is never checked.
+			// Seeded, not resolved to a block. Genesis also has ID 0, and its coinbase cannot be spent. A
+			// seeded coinbase in lane 254 is checked against its height's block (seededBlock), or
+			// counted as below the walk.
 			seenZero = true
 		case t.chain.OnMain(id):
 			if own == OwnCoinbaseLane && lane.CoinbasePosition(id) != r.Own {
@@ -292,10 +477,25 @@ func (t *Tally) queue(r Record, own Count) {
 // the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
 // two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
 // holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
-// wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
-// value itself. mined is false for a coin that names no block yet.
-func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
+// wrong position that names an earlier main-chain block is not caught for a coin that names a
+// real block ID. A seeded coinbase coin (mined, block ID 0, a height above 0) holds exactly its
+// height's block's position: any other is a fault, so its rule for an earlier block does not
+// apply. A value that is not a valid position is neither counted nor queued: the caller counts
+// the value itself. mined is false for a coin that names no block yet; height is the height it names,
+// which judges a seeded coin (seededBlock).
+func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
+		return
+	}
+
+	seeded := blockID
+
+	if mined {
+		blockID = t.seededBlock(blockID, height, own)
+	}
+
+	if ns := t.namespace(); ns != nil && lane.Lane(own) == lane.BackfillLane && !ns.holds(own) {
+		t.Counts[CoinConversionOut]++
 		return
 	}
 
@@ -306,6 +506,18 @@ func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	case !coinbase && l == lane.CoinbaseLane:
 		t.Counts[CoverCoinNotCB]++
 		return
+	case coinbase && l == lane.CoinbaseLane && mined && t.seededBelowWalk(seeded, height, own):
+		t.Counts[CoverCoinSkipped]++
+		return
+	case coinbase && l == lane.CoinbaseLane && mined && seeded == 0 && height > 0:
+		// Only its height's block's own position is right. A height that resolved to no block is above
+		// the tip, or below the walk with a position that cannot be its block's (seededBelowWalk).
+		if blockID == 0 || lane.CoinbasePosition(blockID) != own {
+			t.Counts[CoverCoinCoinbaseWrong]++
+			return
+		}
+
+		target = blockID
 	case coinbase && l == lane.CoinbaseLane:
 		named, ok := t.coinbaseBlock(blockID, mined, position)
 		if !ok {
@@ -351,6 +563,42 @@ func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint
 	default:
 		return named, t.chain.FromHeight > 0
 	}
+}
+
+// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against: the
+// walked main-chain block at the row's height. A lane 254 position is judged this way on every
+// store, since a seed gives a surviving coinbase its block's position. A lane 255 position is
+// judged this way only where the conversion writes positions (ConversionWrites), which numbers such
+// a row in that block and adds the position to its rows. Any other id or position, or a height the
+// walk does not hold, returns id as it is.
+func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
+	if id != 0 || height == 0 || !lane.Valid(own) {
+		return id
+	}
+
+	if l := lane.Lane(own); l != lane.CoinbaseLane && (l != lane.BackfillLane || !t.ConversionWrites) {
+		return id
+	}
+
+	if main, _, ok := t.chain.MainBlock(height); ok {
+		return main
+	}
+
+	return id
+}
+
+// seededBelowWalk reports whether a seeded coinbase in lane 254 names a height below the walk
+// (--from-height), whose blocks the walk does not hold, so its position cannot be judged. A
+// position that could not be that block's is not below the walk but wrong: one past any block ID,
+// or one naming a walked block, since every walked block is above the height.
+func (t *Tally) seededBelowWalk(id, height uint32, own uint64) bool {
+	if id != 0 || height == 0 || height >= t.chain.FromHeight || !lane.Valid(own) || lane.Lane(own) != lane.CoinbaseLane {
+		return false
+	}
+
+	_, position := lane.Unpack(own)
+
+	return position <= math.MaxUint32 && !t.chain.OnMain(uint32(position))
 }
 
 // wantPosition adds a position to those the rows of block id must list.
@@ -431,9 +679,23 @@ func (t *Tally) noteReadFailure(err error) {
 	}
 }
 
+// readFailureCounts are the counts of reads that failed, so of pages and parent copies unchecked.
+var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread}
+
+// IsReadFailure reports whether c counts reads that failed (Incomplete), not records.
+func IsReadFailure(c Count) bool {
+	return slices.Contains(readFailureCounts, c)
+}
+
 // Incomplete is how many reads failed, so how many pages and parent copies went unchecked.
 func (t *Tally) Incomplete() int64 {
-	return t.Counts[PageMasterUnread] + t.Counts[ParentsSampleUnread]
+	var n int64
+
+	for _, c := range readFailureCounts {
+		n += t.Counts[c]
+	}
+
+	return n
 }
 
 // Faults is the total of the fault counts.
@@ -524,14 +786,15 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 }
 
 var reportOrder = []Count{
-	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
-	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
-	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
-	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
+	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
+	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
+	ParentsNotNeededBodyless, ParentsNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
-	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
+	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,
+	NumberInBlock, NumberInSuffix, NumberCoinbase, NumberCopiesDisagree, NumberTwoPlaces, NumberUnplaced, NumberSeededPastTip, NumberBinsUnreadable, NumberCoinbaseOffMain,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
-	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
+	BlocksWithRows, BlocksBefore, BlocksReservedOnly, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksGapNothingQueued, BlocksBadRows,
 }
 
 // The utxoset copies of a coin's creating position: on the unspent output, and on the journal row
@@ -543,6 +806,7 @@ const (
 	JournalWithPosition    Count = "spend journal row: holds its coin's position"
 	JournalWithoutPosition Count = "spend journal row: holds no position"
 	JournalInvalid         Count = "spend journal row: not a valid position (FAULT)"
+	CoinConversionOut      Count = "unspent output or spend journal row: a position in conversion lane 255 outside every recorded conversion segment (FAULT)"
 )
 
 // ParentCopy judges a parent copy that holds only valid positions against the record's distinct

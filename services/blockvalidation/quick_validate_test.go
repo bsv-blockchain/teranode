@@ -242,6 +242,8 @@ func TestProcessBlockSubtrees(t *testing.T) {
 // This is critical for crash recovery scenarios where UTXOs may have been created with
 // a different BlockID in a previous failed attempt.
 func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
+	t.Parallel()
+
 	t.Run("all new transactions - no SetMinedMulti call", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -331,6 +333,39 @@ func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
 
 		// Verify SetMinedMulti was called
 		suite.MockUTXOStore.AssertCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	// At lanes the stamp of records that already exist stops with the mined write.
+	t.Run("all existing transactions at lanes - no SetMinedMulti call", func(t *testing.T) {
+		suite := NewCatchupTestSuite(t)
+		defer suite.Cleanup()
+
+		suite.Server.blockValidation.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+
+		block := testhelpers.CreateTestBlocks(t, 1)[0]
+		block.Height = 100
+		block.ID = 50
+
+		batch := &SubtreeProcessingBatch{
+			batchTxs:   txs[1:3],
+			txRanges:   [][2]int{{0, 1}, {1, 2}},
+			batchStart: 0,
+			batchEnd:   2,
+		}
+
+		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCreateOnly()).
+			Return((*meta.Data)(nil), nil, errors.ErrTxExists).Maybe()
+		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).
+			Return((*meta.Data)(nil), []*utxo.Spend{}, errors.ErrTxExists).Maybe()
+		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
+			Return(nil, []*utxo.Spend{}, nil).Maybe()
+
+		require.NoError(t, suite.Server.blockValidation.createAndSpendUTXOsForBatch(suite.Ctx, block, batch))
+		// Each transaction still went through its create; only the stamp of the existing records stopped.
+		require.Equal(t, 2, countCreatingCalls(suite.MockUTXOStore))
+		suite.MockUTXOStore.AssertNotCalled(t, "SetMinedMulti", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("SetMinedMulti error is propagated", func(t *testing.T) {
@@ -653,6 +688,8 @@ func setCheckpoints(t *testing.T, s *CatchupTestSuite, height uint32) {
 }
 
 func TestQuickValidateSkipsUtxoLock(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name             string
 		settingOn        bool
@@ -840,6 +877,8 @@ func setupQuickValidateMocksBodyRejected(s *CatchupTestSuite) {
 }
 
 func TestQuickValidateBlock_UtxoLockGating(t *testing.T) {
+	t.Parallel()
+
 	t.Run("setting off: UTXOs locked then unlocked", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -1042,6 +1081,8 @@ func startTestSubtreeWriteWorker(t *testing.T, bv *BlockValidation) chan<- *Subt
 }
 
 func TestQuickValidateBlockAsync_UtxoLockGating(t *testing.T) {
+	t.Parallel()
+
 	t.Run("setting off: UTXOs locked then unlocked", func(t *testing.T) {
 		suite := NewCatchupTestSuite(t)
 		defer suite.Cleanup()
@@ -1353,6 +1394,8 @@ func TestOutpointOnly_MetricIncrementsBelowOnly(t *testing.T) {
 // Both quick-validation entry points, over a real utxoset store and a real blockchain store, store
 // the block with rows holding its transactions' positions at shadow, and with none at off.
 func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name string
 		mode settings.LaneMigration

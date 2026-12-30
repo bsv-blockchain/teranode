@@ -1,0 +1,13 @@
+diff --git a/stores/utxo/aerospike/create.go b/stores/utxo/aerospike/create.go
+index 24ee12670e..dd977edefa 100644
+--- a/stores/utxo/aerospike/create.go
++++ b/stores/utxo/aerospike/create.go
+@@ -802,7 +802,7 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
+ 			// A StorageError, not the bare client error: a bare error carries no
+ 			// teranode code, so quick validation would not retry it and legacy sync
+ 			// would read it as a verdict on the block.
+-			bItem.complete(errors.NewStorageError("[STORE_BATCH][batch:%d] aerospike batch write failed", batchID, err))
++			bItem.complete(err) // mutant: the create batch's failure is the bare client error
+ 		}
+
+ 		// MUST return here. The previous code fell through to the per-record loop

@@ -70,6 +70,9 @@ const (
 	// StrictReasonHeal: the setMined worker would write a block's missing records again, the heal of a
 	// quick validation that stopped part way, which deletes the block's lane bitmaps files first.
 	StrictReasonHeal = "heal"
+	// StrictReasonProofFile: the block's proof file could not be built, written or kept as long as
+	// its subtree files.
+	StrictReasonProofFile = "proof_file"
 )
 
 // TxMetaRefusals counts one Kafka message's txmeta entries refused under strict lane input, by
@@ -143,7 +146,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read, handoff_received, mined_step) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read; at mined_step bitmaps_absent, bitmaps_unreadable, bitmaps_foreign and bitmaps_timed_out per subtree, and count_mismatch, membership_mismatch, membership_unread and heal per block). A mined_step refusal leaves the block not yet mined, and the setMined retry runs the step again. The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend on the SQL store, whose spends answer no parent positions) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored. At store_read, parent_missing also counts a spend the utxoset or Aerospike store refused for a parent without a lane position",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read, handoff_received, mined_step) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read; at mined_step bitmaps_absent, bitmaps_unreadable, bitmaps_foreign and bitmaps_timed_out per subtree, and count_mismatch, membership_mismatch, membership_unread, heal and proof_file per block). A mined_step refusal leaves the block not yet mined, and the setMined retry runs the step again. The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend on the SQL store, whose spends answer no parent positions) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored. At store_read, parent_missing also counts a spend the utxoset or Aerospike store refused for a parent without a lane position",
 		}, []string{"service", "boundary", "reason"})
 	})
 

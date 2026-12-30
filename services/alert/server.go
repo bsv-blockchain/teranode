@@ -220,6 +220,22 @@ func (s *Server) Init(ctx context.Context) (err error) {
 	return nil
 }
 
+// CheckConfig runs the alert service's Init work, resolving its network config and genesis
+// keys and opening and migrating its store, then closes the store. It needs none of the
+// service's clients, so a separately run alert process can prove its own configuration before
+// the blockchain service it depends on is up.
+func CheckConfig(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings) error {
+	s := New(logger, tSettings, nil, nil, nil, nil, nil)
+
+	defer func() {
+		if s.appConfig != nil {
+			s.appConfig.CloseAll(ctx)
+		}
+	}()
+
+	return s.Init(ctx)
+}
+
 // Start begins the server operation and blocks until shutdown.
 // This method starts all server components, including the gRPC server for the API,
 // and signals readiness through the provided channel when startup is complete.

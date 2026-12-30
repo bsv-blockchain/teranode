@@ -19,6 +19,7 @@ import (
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -68,6 +69,8 @@ func newMoveForwardCommitBoundaryProcessor(t *testing.T, on ...commitBoundarySto
 	blockchainClient := &blockchain.Mock{}
 	blockchainClient.On("SetBlockProcessedAt", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	blockchainClient.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(true, nil)
+	// at utxostore_laneMigration shadow each block reads its running cap; this one caps nothing
+	blockchainClient.On("LaneCap", mock.Anything, mock.Anything, mock.Anything).Return(&lane.Cap{}, nil)
 
 	newSubtreeChan := make(chan NewSubtreeRequest, 16)
 	go func() {

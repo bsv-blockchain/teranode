@@ -223,6 +223,10 @@ func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.B
 	return true, nil
 }
 
+// recordReadChunk is the most records countMissingRecords reads in one batch. A var so tests can
+// shrink it.
+var recordReadChunk = 1000
+
 // countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
 // have no record in the UTXO store and that withoutRecord, by subtree index and node index, does
 // not list. It returns those that have one by subtree index, and by each block id their records carry.
@@ -250,8 +254,17 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 		}
 	}
 
-	if err = u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
-		return nil, nil, 0, 0, err
+	// In chunks: Aerospike refuses a batch over its batch-max-requests, 5,000 keys per node by
+	// default, and its reads take no context.
+	for start := 0; start < len(unresolved); start += recordReadChunk {
+		if err = ctx.Err(); err != nil {
+			return nil, nil, 0, 0, err
+		}
+
+		end := min(start+recordReadChunk, len(unresolved))
+		if err = u.utxoStore.BatchDecorate(ctx, unresolved[start:end], fields.BlockIDs); err != nil {
+			return nil, nil, 0, 0, err
+		}
 	}
 
 	existing = make(map[int][]*chainhash.Hash)
@@ -413,6 +426,18 @@ func (r *ancestorQueryRecorder) ids() []uint32 {
 // record would show. ids are the ones setMined's slow path asked about, empty in normal running.
 // It reports true when the heal ran.
 func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) (bool, error) {
+	unstored, err := u.recordsNameAnUnstoredBlock(ctx, ids)
+	if err != nil || !unstored {
+		return false, err
+	}
+
+	return u.healIncompleteQuickValidation(ctx, blockHash, true)
+}
+
+// recordsNameAnUnstoredBlock reports whether one of ids, block ids the block's records carry, has no
+// stored block. setMined passes the ids its slow path asked about, and the stored-rows shortcut adds
+// every id the records hold, failed batches included.
+func (u *BlockValidation) recordsNameAnUnstoredBlock(ctx context.Context, ids []uint32) (bool, error) {
 	for _, id := range ids {
 		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
 			continue
@@ -420,7 +445,7 @@ func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, 
 			return false, err
 		}
 
-		return u.healIncompleteQuickValidation(ctx, blockHash, true)
+		return true, nil
 	}
 
 	return false, nil

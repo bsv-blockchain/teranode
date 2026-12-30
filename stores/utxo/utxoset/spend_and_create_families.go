@@ -359,7 +359,7 @@ func chunkFault(chunk int, stage string) error {
 const existingTxidsSQL = `
 SELECT t.txid
   FROM unnest($1::smallint[], $2::bytea[], $3::uuid[], $4::uuid[]) AS t(leaf, txid, lo, hi)
- WHERE EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid)
+ WHERE EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid OFFSET 0)
     OR EXISTS (SELECT 1 FROM tx_mined m
                 WHERE m.txid = t.txid AND m.mined_height >= $5::int
                 LIMIT 1 OFFSET 0)
@@ -881,7 +881,7 @@ func (w *nettedWrite) probeExisting(ctx context.Context, dbTx pgx.Tx, run *chunk
 		lo[i], hi[i] = Pack(id[:], 0), Pack(id[:], ^uint32(0))
 	}
 
-	out, err := dbTx.Query(ctx, existingTxidsSQL, leaves, txids, lo, hi, w.s.claimFloor())
+	out, err := dbTx.Query(ctx, inline(existingTxidsSQL, lit{5, int64(w.s.claimFloor())}), leaves, txids, lo, hi)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SpendAndCreateMulti] read existing", err)
 	}
@@ -1132,6 +1132,19 @@ func (w *nettedWrite) spendOutsideInChunk(ctx context.Context, dbTx pgx.Tx, run 
 
 	if err := w.s.runSpendPlan(ctx, dbTx, plan); err != nil {
 		return false, err
+	}
+
+	// Every transaction of a list is a create, so a replayed spend of one whose record the store no
+	// longer holds is refused here as on the other create routes.
+	if len(plan.replayed) > 0 {
+		ids := make([]*chainhash.Hash, len(idx))
+		for i, k := range idx {
+			ids[i] = &run.its[k].txid
+		}
+
+		if err := w.s.refuseRecreatedReplays(ctx, dbTx, plan, ids); err != nil {
+			return false, err
+		}
 	}
 
 	failed := false

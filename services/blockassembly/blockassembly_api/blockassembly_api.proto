@@ -145,6 +145,7 @@ message AddTxRequest {
   bool inBlock = 7; // the transaction arrived inside a block, so the in-memory transaction limit does not refuse it
   uint32 validated_height = 8; // the block height the transaction was validated at; 0 = untagged. Block assembly drops a tagged transaction whose height falls under other consensus rules than its next block's. An older sender leaves it 0 and its transactions are admitted as before.
   fixed64 lane_position = 9; // the transaction's own lane position (util/lane), sent only at utxostore_laneMigration shadow; 0, never sent, means none
+  repeated fixed64 unmined_parent_lane_positions = 10; // the lane position of each distinct parent still unmined on the longest chain, in txInpoints parent order, 0 for the other parents; sent only under strict lane input and only when one parent is unmined. Where the running cap acts block assembly holds the transaction when such a parent is over the cap. A list of the wrong length is ignored
 }
 
 // Request for adding a batch of transactions to the mining candidate block.
@@ -241,6 +242,11 @@ message AddTxBatchColumnarRequest {
   // field ignores it, and one that gets a column of the wrong length counts the batch's
   // transactions as without position and admits the batch as it would without the column.
   repeated fixed64 lane_positions = 14;
+  // AddTxRequest.unmined_parent_lane_positions for the whole batch: one entry per parent hash in
+  // parent_tx_hashes_packed order, 0 for a parent that is mined or has no position. Sent only under
+  // strict lane input and only when at least one transaction has one. A column of the wrong length
+  // is ignored, and the batch is admitted as it would be without it.
+  repeated fixed64 unmined_parent_lane_positions = 15;
 }
 
 // Request for retrieving a mining candidate block template.
@@ -301,10 +307,11 @@ message StateMessage {
   bool reportsProcessedBlock = 13;
 }
 
-// Slim, atomic-only view of the block-assembly ingest queue, intended for
-// high-frequency control reads. Unlike StateMessage this carries no
-// subtree-hash list, so the handler never touches the subtree-processor main
-// loop and always returns immediately.
+// Slim view of the block-assembly ingest queue, intended for high-frequency
+// control reads. Unlike StateMessage this carries no subtree-hash list, so the
+// handler never touches the subtree-processor main loop; its held count waits
+// only while the running cap records a move between the pool and its dropped
+// set, so it returns promptly.
 message QueueStatsMessage {
   int64 queueCount = 1; // the current depth of the ingest queue
   int64 queueHeadAgeMillis = 2; // how long the oldest queued batch has been waiting, in milliseconds (0 when empty)
@@ -320,8 +327,8 @@ message QueueStatsMessage {
   // settings for the same reason as doubleSpendWindowMillis: the two settings
   // contexts are independent processes.
   int64 queueMaxItems = 4;
-  // The transactions this producer holds in memory, queued plus already in
-  // subtrees. Reported next to the ingest queue depth because the queue alone
+  // The transactions this producer holds in memory: queued, already in
+  // subtrees, and kept dropped by the running cap. Reported next to the ingest queue depth because the queue alone
   // reads near empty while the in-memory limit is the bound that is full.
   int64 heldCount = 5;
   // The enforced (normalized) in-memory transaction limit, or <= 0 when there is

@@ -16,6 +16,30 @@
 | P2PAllowPrivateIPs | bool | false | alert_p2p_allow_private_ips | Allow dialing/accepting/advertising RFC1918 addresses on the alert network |
 | P2PPeerDiscoveryInterval | time.Duration | 10m | alert_p2p_peer_discovery_interval | Peer discovery and alert sync cadence |
 | P2PDHTMode | string | "client" | alert_p2p_dht_mode | Kademlia DHT mode: `client` or `server` |
+| HealthAddress | string | "" | alert_healthAddress | Health listener URL (`http://host:port`) of a separately run alert service; the blockchain service polls `/health/alert` there before it starts |
+| StartupTimeout | time.Duration | 5m | alert_startupTimeout | How long the blockchain service waits for `alert_healthAddress` before it fails to start |
+
+## Startup Requirement
+
+With `blockchain_requireAlertSystem = true` (the default), the daemon checks the alert system before it
+starts the blockchain service:
+
+- If the alert service runs in the same process (`-alert=1` or `startAlert`), the check passes.
+- Otherwise `alert_healthAddress` must be set, to the alert process's health listener with no path. The
+  daemon polls `/health/alert` on it every 2s until it answers 200. If the address is unset or invalid, or
+  the alert system does not answer within `alert_startupTimeout`, the blockchain service and the process
+  fail to start.
+
+`/health/alert` answers 200 only in a process that runs the alert service, once that service has loaded
+its network config and genesis keys and opened and migrated `alert_store`. It does this before it
+connects to the blockchain service, so a separate alert process can answer while the blockchain service
+waits for it. Every other Teranode process answers 503 there. The check does not wait for the alert
+service's readiness, which depends on the blockchain service. It proves the alert service started, not
+that it is synced with the alert network.
+
+`/health/liveness` and `/health/readiness` answer 503 while a process's services are starting. A
+blockchain process waits there for up to `alert_startupTimeout`, so its liveness probe must allow for that
+wait (a startupProbe, or `failureThreshold × periodSeconds` above it), or the orchestrator restarts it.
 
 ## Network-Specific Behavior
 

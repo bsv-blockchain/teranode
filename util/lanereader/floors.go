@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -29,16 +30,18 @@ import (
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
 // a block's rows before it sets the flag, so an unfinished block may still get rows, which a floor
 // that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
-// A later floor reads again only the rows ending above the floor before it, so rows added to a block
-// at or below a stored floor's anchor, ending at or below that floor, would never be folded. The
-// store prevents it: a row insert for a block at least 100 deep deletes its lanes' floors anchored at
-// or above the block and bumps the late-rows count, which refuses floors computed before it
-// (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the delete left
-// with no floor is computed from position 1 when the caller asks about lanes with no floor
-// (askUnfloored), as the pruner does after the count moves. The seeder writes rows for
-// blocks already marked mined, so it relies on its documented procedure of running with the node's
-// services stopped; beside a live pruner, a row it inserts at 99 deep can commit after a floor at
-// that block was stored.
+// A later floor reads again only the rows ending above the floor before it, so rows added to a
+// block at or below a stored floor's anchor, ending at or below that floor, would never be folded.
+// The store prevents it: a row insert for a block at least the late-row depth deep
+// (settings.LaneLateRowDepth, which no live floor writer with the same retention settings anchors
+// shallower than), or under a stored floor's anchor on its chain, deletes its lanes' floors
+// anchored at or above the block and bumps the late-rows count, which refuses floors computed
+// before it (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the
+// delete left with no floor is computed from position 1 when the caller asks about lanes with no
+// floor (askUnfloored), as the pruner does after the count moves. The seeder writes rows for blocks
+// already marked mined, so it relies on its documented procedure of running with the node's
+// services stopped; beside a live pruner, a row it inserts one block short of the late-row depth
+// can commit after a floor at that block was stored.
 //
 // The loader reads no lease, hand-out or close data, and no restore gap: FloorSource has none.
 
@@ -54,6 +57,82 @@ type FloorSource interface {
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+}
+
+// BoundedFloorSource gives each call to Source at most Timeout.
+type BoundedFloorSource struct {
+	Source  FloorSource
+	Timeout time.Duration
+}
+
+func (b BoundedFloorSource) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockHeader(ctx, blockHash)
+}
+
+func (b BoundedFloorSource) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockHeaders(ctx, blockHash, numberOfHeaders)
+}
+
+func (b BoundedFloorSource) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.GetBlockByID(ctx, id)
+}
+
+func (b BoundedFloorSource) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
+}
+
+func (b BoundedFloorSource) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneMapRows(ctx, blockID)
+}
+
+func (b BoundedFloorSource) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneMapRowsEndingAboveFloors(ctx, bounds)
+}
+
+func (b BoundedFloorSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (b BoundedFloorSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+func (b BoundedFloorSource) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.NewestLaneFloors(ctx, belowHeight)
+}
+
+func (b BoundedFloorSource) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.Timeout)
+	defer cancel()
+
+	return b.Source.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
@@ -91,31 +170,30 @@ func rowBytesEstimate(txCount uint64) int64 {
 	return int64(txCount)*perPosition + allowance //nolint:gosec // bounded above
 }
 
-// FloorAnchor returns the anchor for floors computed at tip: its ancestor settleDepth blocks
-// below it, the coinbase maturity (lane.DefaultSettleDepth, 100). It returns false when the
-// chain is not that long.
-func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settleDepth uint32) (chainhash.Hash, bool, error) {
-	headers, metas, err := src.GetBlockHeaders(ctx, &tip, uint64(settleDepth)+1)
+// FloorAnchor returns the anchor for floors computed at tip: its ancestor depth blocks below it, the
+// lane depth (settings.LaneDepth) outside tests. It returns false when the chain is not that long.
+func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, depth uint32) (chainhash.Hash, bool, error) {
+	headers, metas, err := src.GetBlockHeaders(ctx, &tip, uint64(depth)+1)
 	if err != nil {
-		return chainhash.Hash{}, false, errors.NewServiceError("reading the %d headers below tip %s", settleDepth, tip.String(), err)
+		return chainhash.Hash{}, false, errors.NewServiceError("reading the %d headers below tip %s", depth, tip.String(), err)
 	}
 
 	if len(headers) == 0 || len(headers) != len(metas) {
 		return chainhash.Hash{}, false, errors.NewProcessingError("tip %s is not stored", tip.String())
 	}
 
-	if metas[0].Height < settleDepth {
+	if metas[0].Height < depth {
 		return chainhash.Hash{}, false, nil
 	}
 
 	last := len(headers) - 1
-	if last != int(settleDepth) || metas[last].Height != metas[0].Height-settleDepth || *headers[0].Hash() != tip {
-		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+	if last != int(depth) || metas[last].Height != metas[0].Height-depth || *headers[0].Hash() != tip {
+		return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", depth, tip.String())
 	}
 
 	for i := 1; i <= last; i++ {
 		if headers[i-1].HashPrevBlock == nil || *headers[i].Hash() != *headers[i-1].HashPrevBlock {
-			return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", settleDepth, tip.String())
+			return chainhash.Hash{}, false, errors.NewProcessingError("the %d headers below tip %s do not form a chain", depth, tip.String())
 		}
 	}
 

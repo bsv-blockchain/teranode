@@ -200,7 +200,7 @@ type SpendAndCreateMultiStore interface {
 //  3. writes level by level, skipping (MultiTxParentFailed) any transaction whose
 //     parent in the list failed.
 //
-// It makes no read of its own. As on the per-transaction path, the caller drops
+// On the level path it makes no read of its own. As on the per-transaction path, the caller drops
 // transactions that already have a record before calling, and a record that
 // appears afterwards (propagation, a sibling block) comes back from
 // SpendAndCreate as ErrTxExists with its spends in place and is reported
@@ -215,6 +215,12 @@ type SpendAndCreateMultiStore interface {
 //
 // With WithBelowCheckpoint it writes in two waves instead; see
 // writeCreateThenSpend.
+//
+// On a store that nets lists (a NettedListWriter whose NetsAboveCheckpoint is
+// on), a list with no mined block information goes to writeNetted instead, in
+// three rounds whatever its depth: tentative create-first records, then their
+// spends, then their finalize. A record left tentative is ended by create-first's
+// own healers.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)
@@ -232,17 +238,49 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		return writeCreateThenSpend(ctx, s, widths, txs, list, blockHeight, items)
 	}
 
-	txids, parentsInList := list.TxIDs, list.ParentsInList
+	if w, ok := asNettedListWriter(s); ok && len(list.Options.MinedBlockInfos) == 0 {
+		return writeNetted(ctx, s, w, widths, txs, list, blockHeight, items)
+	}
 
 	results := make([]SpendAndCreateMultiResult, len(txs))
 
-	// Levels. Parents come before children, so one pass suffices.
-	level := make([]int, len(txs))
+	all := make([]int, len(txs))
+	for i := range all {
+		all[i] = i
+	}
+
+	err = writeLevels(ctx, widths.Level, all, list.ParentsInList, list.TxIDs, results, func(callCtx context.Context, i int) {
+		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i))
+		results[i] = levelResult(md, spends, err)
+	})
+
+	return results, err
+}
+
+// writeLevels writes members, list positions in list order, one dependency level at a time, at
+// most width at once: a member's level is one more than its deepest parent among the members. A
+// member whose parent in the list failed is MultiTxParentFailed and not written. It returns ctx's
+// error, with the members not reached left as they were, when ctx is cancelled between levels.
+func writeLevels(ctx context.Context, width int, members []int, parentsInList [][]int, txids []chainhash.Hash,
+	results []SpendAndCreateMultiResult, write func(ctx context.Context, i int)) error {
+	if len(members) == 0 {
+		return nil
+	}
+
+	isMember := make([]bool, len(results))
+	for _, i := range members {
+		isMember[i] = true
+	}
+
+	// Parents come before children, so one pass suffices.
+	level := make([]int, len(results))
 	maxLevel := 0
 
-	for i := range txs {
+	for _, i := range members {
 		for _, p := range parentsInList[i] {
-			level[i] = max(level[i], level[p]+1)
+			if isMember[p] {
+				level[i] = max(level[i], level[p]+1)
+			}
 		}
 
 		maxLevel = max(maxLevel, level[i])
@@ -250,19 +288,19 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 
 	byLevel := make([][]int, maxLevel+1)
 
-	for i := range txs {
+	for _, i := range members {
 		byLevel[level[i]] = append(byLevel[level[i]], i)
 	}
 
-	for _, members := range byLevel {
+	for _, lvl := range byLevel {
 		if err := ctx.Err(); err != nil {
-			return results, err
+			return err
 		}
 
 		g := errgroup.Group{}
-		g.SetLimit(max(widths.Level, 1))
+		g.SetLimit(max(width, 1))
 
-		for _, i := range members {
+		for _, i := range lvl {
 			if failedParent(results, parentsInList[i]) {
 				results[i] = SpendAndCreateMultiResult{
 					Status: MultiTxParentFailed,
@@ -273,19 +311,7 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 			}
 
 			g.Go(func() error {
-				md, spends, err := s.SpendAndCreate(ctx, txs[i], blockHeight, items.option(i))
-
-				switch {
-				case err == nil:
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md, Spends: spends}
-				case errors.Is(err, errors.ErrTxExists):
-					// The record already exists (propagation, a sibling block, or
-					// an earlier attempt). SpendAndCreate leaves the spends in place.
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
-				default:
-					results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
-				}
-
+				write(ctx, i)
 				return nil
 			})
 		}
@@ -293,7 +319,7 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		_ = g.Wait()
 	}
 
-	return results, nil
+	return nil
 }
 
 // writeCreateThenSpend writes a WithBelowCheckpoint list in two waves. The
@@ -371,7 +397,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	// combined call and create-only for the rest in the first wave, spend-only and
 	// RequireParentOutputs in the second, with the lane position the first wave wrote. They are built per call, so a list holds no options
 	// for its transactions while it runs; the wave's own are built once here.
-	createOnly, spendOnly, requireParentOutputs := WithCreateOnly(), WithSpendOnly(), withRequireParentOutputs()
+	createOnly, spendOnly, requireParentOutputs, completeCreating := WithCreateOnly(), WithSpendOnly(), withRequireParentOutputs(), withCompleteCreating()
 
 	// Under strict lane input every parent's lane position is read in one read before anything is
 	// written, so a transaction spending a parent without one, and its descendants in the list, are
@@ -487,10 +513,22 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
 	lanes.storedCopiesOf(existing, storedCopies)
 
-	if multi, ok := s.(MultiSpender); ok {
-		notStarted = spendWaveGrouped(ctx, bound, multi, txs, toSpend, blockHeight, items, existing, results, spent, lanes, parentLanes)
-	} else {
-		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
+	// A transaction whose create found a record at its txid keeps its own call, which completes the
+	// record when it is the tentative one of a create-first attempt; a grouped spend does not. Those
+	// calls run first: the outputs of a tentative record cannot be spent, so a child that spends
+	// one, in the rest of the wave, must find it completed.
+	var completing, rest []int
+
+	for _, i := range toSpend {
+		if results[i].Status == MultiTxExisted {
+			completing = append(completing, i)
+		} else {
+			rest = append(rest, i)
+		}
+	}
+
+	spendSingly := func(members []int, existed bool) bool {
+		return runDetachedWave(ctx, bound, widths.Spend, members, func(callCtx context.Context, i int) {
 			spent[i] = true
 
 			// The first wave wrote the record with its lane position; the spends name it, so a store
@@ -505,9 +543,17 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 				position = md.LanePosition
 			}
 
-			if position != lane.None {
+			switch {
+			case existed && position != lane.None:
+				// The create found a record at the txid and did not look at it. It can be the tentative
+				// record of a create-first attempt, which is not a stored transaction until it is
+				// finalized, so the spend completes it when it is one.
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs, completeCreating, WithLanePosition(position))...)
+			case existed:
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs, completeCreating)...)
+			case position != lane.None:
 				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))...)
-			} else {
+			default:
 				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.copyOption(i, parentLanes != nil, items.option(i), spendOnly, requireParentOutputs)...)
 			}
 
@@ -519,8 +565,40 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 				return
 			}
 
+			// A call made again after a refusal behind a tentative parent has its first result.
+			if results[i].Status == MultiTxFailed {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Meta: results[i].Meta}
+			}
+
 			results[i].Spends = spends
 		})
+	}
+
+	for pending := completing; len(pending) > 0 && !notStarted; {
+		notStarted = spendSingly(pending, true)
+
+		// A tentative record whose parent in the list is tentative too is refused while that parent
+		// is not completed, which the same pass does. It is called again while a pass completes
+		// any, so a chain of them costs one pass for each of its links.
+		var behind []int
+
+		for _, i := range pending {
+			if results[i].Status == MultiTxFailed && behindCreatingParent(results[i]) {
+				behind = append(behind, i)
+			}
+		}
+
+		if notStarted || len(behind) == len(pending) {
+			break
+		}
+
+		pending = behind
+	}
+
+	if multi, ok := s.(MultiSpender); ok && !notStarted {
+		notStarted = spendWaveGrouped(ctx, bound, multi, txs, rest, blockHeight, items, existing, results, spent, lanes, parentLanes)
+	} else if !notStarted && len(rest) > 0 {
+		notStarted = spendSingly(rest, false)
 	}
 
 	if notStarted {
@@ -539,6 +617,22 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	lanes.settle(ctx, results)
 
 	return results, nil
+}
+
+// behindCreatingParent reports whether a failed spend was refused because an input's parent is a
+// tentative create-first record (ErrTxCreating), which ends when that record is completed.
+func behindCreatingParent(result SpendAndCreateMultiResult) bool {
+	if errors.Is(result.Err, errors.ErrTxCreating) {
+		return true
+	}
+
+	for _, sp := range result.Spends {
+		if sp != nil && errors.Is(sp.Err, errors.ErrTxCreating) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // listLaneStore is a store that takes a below-checkpoint list's lane positions before the list's
@@ -561,6 +655,16 @@ type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
 }
 
+// createFirstOrderStore is a store that runs its combined SpendAndCreate calls create-first:
+// the record is written before its inputs are spent. Such a call cannot copy its parents'
+// lane positions out of its spends' answers, because it creates before it spends, so a
+// transaction with no parent in the list is written without the copy and settle writes it.
+// A store that does not implement it is taken to spend first, where the copy is written by
+// the create itself (SequentialSpendAndCreate).
+type createFirstOrderStore interface {
+	CreateFirstOrder() bool
+}
+
 // listLaneRepairTimeout bounds the repair write of a list's copies. It runs on a context the
 // caller cannot cancel, since the records are already written.
 const listLaneRepairTimeout = 10 * time.Second
@@ -576,10 +680,14 @@ const listLaneRepairTimeout = 10 * time.Second
 // position holds that one, and a child that also spends a parent from outside the list cannot know
 // that parent's position at its create.
 type listLanes struct {
-	store     listLaneStore
-	list      *SpendAndCreateMultiList
-	txs       []*bt.Tx
-	positions []uint64
+	// createFirst is set when the store writes a record before spending its inputs, so a
+	// transaction with no parent in the list has no copy of its parents' positions until
+	// settle writes one.
+	createFirst bool
+	store       listLaneStore
+	list        *SpendAndCreateMultiList
+	txs         []*bt.Tx
+	positions   []uint64
 	// copies[i] is the copy of its parents' positions transaction i was created with, nil for none.
 	copies [][]uint64
 	// wrote[i] is whether the first wave created record i. The record holds positions[i] unless its
@@ -617,6 +725,10 @@ func takeListLanes(ctx context.Context, s SpendAndCreateMultiStore, list *SpendA
 
 	l := &listLanes{store: store, list: list, txs: txs, positions: positions,
 		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs))}
+
+	if cf, ok := s.(createFirstOrderStore); ok {
+		l.createFirst = cf.CreateFirstOrder()
+	}
 
 	for i, parents := range list.ParentsInList {
 		l.copies[i] = inListParentLanes(txs[i], parents, positions)
@@ -810,6 +922,15 @@ func (l *listLanes) created(i int, ok bool) {
 	}
 }
 
+// position is the lane position the list took for transaction i, lane.None without list lanes.
+func (l *listLanes) position(i int) uint64 {
+	if l == nil {
+		return lane.None
+	}
+
+	return l.positions[i]
+}
+
 // settle runs once the list has ended. It records as burned every position no record holds, by
 // the transaction's result, and repairs the copy of every child the first wave created whose
 // spends answered a copy different from the one it was written with, and of every already stored
@@ -842,7 +963,12 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				counts[LaneBurnAdopted]++
 			}
 
-			if len(l.list.ParentsInList[i]) > 0 {
+			// A transaction with a parent in the list was created with a copy built from the
+			// positions the list took, which its own spends may contradict. One with no parent in
+			// the list was created with no copy at all, and only a create-first store leaves it
+			// that way: a spend-first create builds it from the same spends this would repair
+			// from, so repairing it there would rewrite what the record already holds.
+			if len(l.list.ParentsInList[i]) > 0 || l.createFirst {
 				want := SpendLanePositions(l.txs[i], results[i].Spends)
 
 				switch {
@@ -914,7 +1040,19 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
 	defer cancel()
 
-	_ = l.store.RepairParentLanePositions(repairCtx, txids, own, parents, held)
+	// In chunks, as existingLanePositions reads them: under create-first every transaction with no
+	// parent in the list is repaired, which is most of a list, and one batch of a whole list would
+	// overrun the client's connection pool. A chunk that fails is counted by the store and the
+	// rest are still sent.
+	for start := 0; start < len(txids); start += existingLaneReadChunk {
+		end := min(start+existingLaneReadChunk, len(txids))
+
+		if repairCtx.Err() != nil {
+			break
+		}
+
+		_ = l.store.RepairParentLanePositions(repairCtx, txids[start:end], own[start:end], parents[start:end], held[start:end])
+	}
 }
 
 // listItems gives each transaction of a list the options it is written with: ItemOptions(i), with

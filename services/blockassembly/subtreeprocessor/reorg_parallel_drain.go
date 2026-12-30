@@ -7,7 +7,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 )
 
-// reorgDrainHook, when set, sees each queue drain of a fork reorg and whether it ran on every core.
+// reorgDrainHook, when set, sees each queue drain of a fork reorg or a catch-up and whether it ran on every core.
 // Nil in production; a test sets it to learn which drains took the parallel path, and to queue
 // transactions at the moment a drain starts.
 var reorgDrainHook func(parallel bool)
@@ -23,8 +23,8 @@ var reorgParallelDrain = true
 // that impossible: they skip a queued transaction when an earlier queued one was, an order the parallel
 // steps do not keep. Losing hashes alone would not, since the parallel filter applies them too; a step
 // that has any stays sequential because that is what "no conflict" means to the reorg, and the drain
-// after a block, which runs them in parallel, is not the one under test here. Outside a fork reorg it is
-// dequeueDuringBlockMovement.
+// after a block, which runs them in parallel, is not the one under test here. Outside a fork reorg or a
+// catch-up (parallelReorgDrain) it is dequeueDuringBlockMovement.
 //
 // One difference, on a failure: a subtree the parallel build could not complete fails the reorg, where
 // the sequential drain logged the failed node and went on.
@@ -48,9 +48,15 @@ func (stp *SubtreeProcessor) dequeueDuringReorg(ctx context.Context, transaction
 		return stp.dequeueDuringBlockMovement(transactionMap, losingTxHashesMap, conflictingHashes, skipNotification)
 	}
 
-	return stp.drainQueueAfterBlock(ctx, &deferredBlockDrain{
+	if err := stp.drainQueueAfterBlock(ctx, &deferredBlockDrain{
 		drainQueue:       true,
 		transactionMap:   transactionMap,
 		skipNotification: skipNotification,
-	})
+	}); err != nil {
+		stp.reorgDrainFailed = true
+
+		return err
+	}
+
+	return nil
 }

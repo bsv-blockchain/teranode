@@ -1,0 +1,38 @@
+Undoes bsv-blockchain/teranode#2547: BlockAssembly.storeSubtreeMeta reports an existing meta as stored without updating its delete-at height.
+Mutant-Package: ./services/blockassembly
+Mutant-Run: ^TestNoDeleteBeforeLastReader$
+Mutant-Expect: while a block still needs it
+
+diff --git a/services/blockassembly/Server.go b/services/blockassembly/Server.go
+index a3f8e42e1c..fc3d3bbfba 100644
+--- a/services/blockassembly/Server.go
++++ b/services/blockassembly/Server.go
+@@ -1562,27 +1562,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
+ 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
+ 			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] subtree meta already exists, updating DeleteAtHeight", subtree.RootHash().String())
+
+-			dahErr := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah)
+-
+-			switch {
+-			case dahErr == nil:
+-				outcome.metaStored()
+-			case ctx.Err() != nil:
+-				// a shutdown cut the update short: no store failure
+-				outcome.cancel(ctx.Err())
+-			default:
+-				// a guard for stores whose Set does not refresh the DAH of an existing file (the file store already scheduled it): a failed update is not stored, and the retry meets the existing meta and updates it again
+-				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to update subtree meta DAH: %s", subtree.RootHash().String(), dahErr)
+-				outcome.toRetry()
+-				ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
+-					subtreeHash:      *subtree.RootHash(),
+-					subtreeMetaBytes: subtreeMetaBytes,
+-					retries:          0,
+-					outcome:          outcome,
+-					silent:           true, // the subtree was announced when its own write succeeded
+-					lastErr:          dahErr,
+-				})
+-			}
++			outcome.metaStored()
+ 		} else {
+ 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree meta: %s", subtree.RootHash().String(), err)
+ 			outcome.toRetry()

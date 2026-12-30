@@ -25,8 +25,9 @@ import (
 // answers from memory. A small cache keeps fewer of the others.
 // Rows are insert-only, so a cached bitmap never goes stale.
 //
-// No lookup waits for a read. "Cannot judge" is never settled and never taken: every caller keeps
-// what it would keep for a position the index has not loaded. A row whose read failed (a refusal, no
+// Lookup never waits for a read. ChainView.LookupWait is for a caller that may wait: it waits, bounded,
+// for the read its lookup queued (WaitRead). "Cannot judge" is never settled and never taken: every
+// caller keeps what it would keep for a position the index has not loaded. A row whose read failed (a refusal, no
 // answer within the overflow's timeout, or rows that do not match the entry) is not asked for again
 // for up to overflowRetryAfter while the bounded table of failures holds it.
 
@@ -70,6 +71,10 @@ type Overflow struct {
 	reading *overflowRequest
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
 	idle chan struct{}
+	// readDone closes when the background reader settles a block or ends, for WaitRead; nil while
+	// no WaitRead waits. settled counts the blocks the reader has settled.
+	readDone chan struct{}
+	settled  uint64
 	// asks numbers the asks of queued and read rows, so the row asked for last is admitted last.
 	asks uint64
 	// mismatch, when set, is told of each row a read returned that does not match its entry.
@@ -295,6 +300,69 @@ func (o *Overflow) Wait(ctx context.Context) error {
 	}
 }
 
+// Settled is how many blocks the background reader has settled, for WaitRead.
+func (o *Overflow) Settled() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	return o.settled
+}
+
+// WaitRead waits until the background reader has settled more than after blocks (Settled), or ends,
+// or ctx ends, and reports whether no reader runs after it. An ended ctx returns its error first, so
+// a caller that loops on it keeps its deadline while blocks keep settling. Otherwise, with more
+// settled already, or no reader running, it returns at once. Unlike Wait it does not wait for the whole queue, which other lookups
+// can keep from emptying: a caller after one row takes Settled before it looks, and asks again after
+// each read, so a read that lands between its look and its wait is not missed.
+func (o *Overflow) WaitRead(ctx context.Context, after uint64) (idle bool, err error) {
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+
+	o.mu.Lock()
+
+	if o.settled > after || o.idle == nil {
+		idle = o.idle == nil
+		o.mu.Unlock()
+
+		return idle, nil
+	}
+
+	if o.readDone == nil {
+		o.readDone = make(chan struct{})
+	}
+
+	done := o.readDone
+	o.mu.Unlock()
+
+	select {
+	case <-done:
+		o.mu.Lock()
+		idle = o.idle == nil
+		o.mu.Unlock()
+
+		return idle, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// readSettled counts a block the reader settled and wakes the WaitRead calls waiting for it. The
+// caller holds the mutex.
+func (o *Overflow) readSettled() {
+	o.settled++
+	o.wakeReadWaiters()
+}
+
+// wakeReadWaiters wakes the WaitRead calls waiting, without counting a block: the reader settled
+// none, it ended. The caller holds the mutex.
+func (o *Overflow) wakeReadWaiters() {
+	if o.readDone != nil {
+		close(o.readDone)
+		o.readDone = nil
+	}
+}
+
 // readQueued reads the queued blocks one at a time, oldest first, and returns once the queue is empty.
 func (o *Overflow) readQueued() {
 	for {
@@ -304,6 +372,7 @@ func (o *Overflow) readQueued() {
 			o.reading = nil
 			close(o.idle)
 			o.idle = nil
+			o.wakeReadWaiters()
 			o.mu.Unlock()
 
 			return
@@ -319,6 +388,10 @@ func (o *Overflow) readQueued() {
 
 		rows, err := o.readBlock(id)
 		o.settle(req, rows, err)
+
+		o.mu.Lock()
+		o.readSettled()
+		o.mu.Unlock()
 	}
 }
 

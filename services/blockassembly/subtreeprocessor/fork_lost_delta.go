@@ -47,6 +47,9 @@ type forkLostDelta struct {
 	seen bool
 	// gateBytes is the bound of what the probe allocates, set before its memory gate under preparedMu
 	// and cleared if the gate refuses: a probe let go before it finishes is charged this until a GC.
+	// A probe that fails after its gate keeps it set, on purpose: zeroing it let a probe the reorg's own
+	// take cancelled drop its charge before the reorg read keptLostBytes. The overcharge of a failed
+	// probe's garbage ends with its entry, or with a GC for a retired one.
 	gateBytes atomic.Uint64
 
 	// done is closed when the fields below are set
@@ -163,6 +166,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 		return errors.NewProcessingError("the child's gate went before the probe's bound was set")
 	}
 
+	// From here on the bound stays charged if the probe fails (see gateBytes), unless the gate refuses.
 	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+alloc, nil, nil)
 	if err != nil || !fits {
 		l.gateBytes.Store(0)

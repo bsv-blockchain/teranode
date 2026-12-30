@@ -35,8 +35,8 @@ func BenchmarkCompareHeightParallel(b *testing.B) {
 		spread   = 9
 	)
 
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	rng := rand.New(rand.NewPCG(1, 2))
 
 	taken := make([]map[uint32]*roaring64.Bitmap, lanes)
@@ -144,10 +144,10 @@ func (w *warnCounter) Warnf(string, ...interface{}) { w.warns.Add(1) }
 // The disagreement log writes the first five of a reader and kind, then at most one a minute.
 func TestDisagreementLogIsRateLimited(t *testing.T) {
 	logger := &warnCounter{}
-	r := newReader(logger, nil, lane.DefaultSettleDepth)
+	r := newReader(logger, nil, testFoldDepth)
 
 	// Block 1 took lane 2's position 7; today says not mined, so every answer is lanes_only.
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	rows, err := lane.BuildMapRows(2, roaring64.BitmapOf(7))
 	require.NoError(t, err)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)}, rows))
@@ -186,8 +186,8 @@ func TestDisagreementLogIsRateLimited(t *testing.T) {
 func TestLookupTimesASampleOfLookups(t *testing.T) {
 	initMetrics()
 
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)}, nil))
 	require.NoError(t, idx.SetTip(benchBlockHash(1)))
 	r.idx.Store(idx)
@@ -288,7 +288,7 @@ func TestSeededRowAgainstTheSeedersStandInBlock(t *testing.T) {
 // written, and the minute starts when the gate is made. The race is narrow, so it runs many
 // rounds, each with a fresh gate.
 func TestDisagreementLogHoldsItsFiveLinesUnderConcurrentChecks(t *testing.T) {
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	rows, err := lane.BuildMapRows(2, roaring64.BitmapOf(7))
 	require.NoError(t, err)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)}, rows))
@@ -296,7 +296,7 @@ func TestDisagreementLogHoldsItsFiveLinesUnderConcurrentChecks(t *testing.T) {
 
 	for round := range 300 {
 		logger := &warnCounter{}
-		r := newReader(logger, nil, lane.DefaultSettleDepth)
+		r := newReader(logger, nil, testFoldDepth)
 		r.idx.Store(idx)
 
 		start := make(chan struct{})
@@ -326,9 +326,9 @@ func TestDisagreementLogHoldsItsFiveLinesUnderConcurrentChecks(t *testing.T) {
 
 // A comparison against a list of block IDs allocates nothing.
 func TestCompareBlocksDoesNotAllocate(t *testing.T) {
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	rows, err := lane.BuildMapRows(2, roaring64.BitmapOf(7))
 	require.NoError(t, err)
 	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)}, rows))
@@ -349,9 +349,9 @@ func TestCompareBlocksDoesNotAllocate(t *testing.T) {
 
 // BenchmarkCompareBlocks times one comparison of a parent mined in one block on the chain.
 func BenchmarkCompareBlocks(b *testing.B) {
-	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
+	r := newReader(ulogger.TestLogger{}, nil, testFoldDepth)
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(testFoldDepth)
 	rows, err := lane.BuildMapRows(2, roaring64.BitmapOf(7))
 	require.NoError(b, err)
 	require.NoError(b, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: benchBlockHash(1)}, rows))

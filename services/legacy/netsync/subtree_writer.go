@@ -123,7 +123,8 @@ func newSubtreeWriter(logger ulogger.Logger, tSettings *settings.Settings, store
 }
 
 // newSubtreeWriterUnresolvedHeight builds a writer for a block whose parent
-// height pipelineParentHeight could not resolve at conversion time.
+// height pipelineParentHeight could not resolve at conversion time and whose
+// coinbase gives no usable height (coinbaseHeightForDAH).
 //
 // The height feeds one decision, the delete-at-height, and it gets an explicit
 // answer rather than being computed from a height that would otherwise default

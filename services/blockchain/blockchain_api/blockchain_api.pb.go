@@ -1533,7 +1533,7 @@ type GetLaneCapGrantsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Grants        []*LaneCapGrant        `protobuf:"bytes,1,rep,name=grants,proto3" json:"grants,omitempty"`
 	CapTimeNanos  int64                  `protobuf:"varint,2,opt,name=cap_time_nanos,json=capTimeNanos,proto3" json:"cap_time_nanos,omitempty"`      // when the blockchain database first stored a block at or above the height, Unix nanoseconds on its clock; 0 from an older service
-	ScanHeight    uint32                 `protobuf:"varint,3,opt,name=scan_height,json=scanHeight,proto3" json:"scan_height,omitempty"`              // where utxoset's window starts: the lower of the height and one above the lowest fork point between the target's chain and any block at or above the height off it
+	ScanHeight    uint32                 `protobuf:"varint,3,opt,name=scan_height,json=scanHeight,proto3" json:"scan_height,omitempty"`              // where the lane rows the reload needs start at the latest: the lower of the height and one above the lowest fork point between the target's chain and any block at or above the height off it
 	UnknownLanes  []uint32               `protobuf:"varint,4,rep,packed,name=unknown_lanes,json=unknownLanes,proto3" json:"unknown_lanes,omitempty"` // lanes whose hand-outs could not be read, which cap nothing
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

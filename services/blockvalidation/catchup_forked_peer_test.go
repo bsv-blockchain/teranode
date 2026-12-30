@@ -22,6 +22,8 @@ import (
 // a presence check against the blocks table (main chain and known off-chain
 // blocks both count as "known locally").
 func TestHandleNoNewHeaders(t *testing.T) {
+	t.Parallel()
+
 	t.Run("TargetExistsLocallyReturnsNil", func(t *testing.T) {
 		ctx := context.Background()
 		server, mockBlockchainClient, _, cleanup := setupTestCatchupServer(t)

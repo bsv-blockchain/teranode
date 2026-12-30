@@ -189,6 +189,11 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 		return errors.NewConfigurationError("probe_authToken must be set; the probe refuses to start without a token")
 	}
 
+	router, err := s.newRouter()
+	if err != nil {
+		return err
+	}
+
 	store, stopReason, err := s.openStore()
 	if err != nil {
 		return err
@@ -241,7 +246,7 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 		closers: set.closers,
 		logger:  s.logger,
 		faults:  f,
-		httpSrv: s.newHTTPServer(s.newRouter()),
+		httpSrv: s.newHTTPServer(router),
 	}
 
 	s.mu.Lock()

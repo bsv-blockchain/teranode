@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -677,6 +678,20 @@ func TestRepairUnminedFlags(t *testing.T) {
 
 		err := repairUnminedExecute(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), f, &bytes.Buffer{})(nil)
 		require.ErrorContains(t, err, want, args)
+	}
+
+	// At lanes --apply, the mined write, is refused before anything is opened.
+	lanes := test.CreateBaseTestSettings(t)
+	lanes.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	for _, args := range []string{"-apply b", "-apply b -check-only"} {
+		fs := flag.NewFlagSet(repairUnminedCommand, flag.ContinueOnError)
+		f := registerRepairUnminedFlags(fs)
+		require.NoError(t, fs.Parse(strings.Fields(args)))
+
+		err := repairUnminedExecute(ulogger.TestLogger{}, lanes, f, &bytes.Buffer{})(nil)
+		require.ErrorIs(t, err, errors.ErrConfiguration, args)
+		require.ErrorContains(t, err, "utxostore_laneMigration=lanes", args)
 	}
 
 	for _, args := range []string{"-list a", "-apply b", "-apply b -check-only", "-apply b -remove-from-block-assembly"} {

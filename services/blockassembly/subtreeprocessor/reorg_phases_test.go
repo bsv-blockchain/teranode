@@ -185,6 +185,8 @@ var forwardStepPhases = []string{
 }
 
 func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.pending = 30_000 // the remainder of each step is above the parallel threshold
 	sc := newReorgScenario(t, cfg)
@@ -209,6 +211,8 @@ func TestReorgBlocks_LogsEachPhaseOnceInOrder(t *testing.T) {
 // returns. That is the last phase, so it is in the total; a failed reorg records its failing phase
 // before it.
 func TestReorgBlocks_DiskMapCleanupIsAPhase(t *testing.T) {
+	t.Parallel()
+
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failed %t", fail), func(t *testing.T) {
 			cfg := smallScenarioConfig()
@@ -260,6 +264,8 @@ func TestReorgBlocks_DiskMapCleanupIsAPhase(t *testing.T) {
 // (a late write failing) is in the error the reorg returns, though the cleanup of the retired maps
 // drains them.
 func TestReorgBlocks_FailedStepKeepsItsDiskTxMapError(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.diskTxMap = true
 	sc := newReorgScenario(t, cfg)
@@ -285,6 +291,8 @@ func TestReorgBlocks_FailedStepKeepsItsDiskTxMapError(t *testing.T) {
 // A forward step has no remainder or drain phase for a block without subtrees or one that takes the
 // own-block branch, so each is a phase of its own and its time is not part of the next phase.
 func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
+	t.Parallel()
+
 	t.Run("block without subtrees", func(t *testing.T) {
 		sc := newReorgScenario(t, smallScenarioConfig())
 		sc.forward[1].Subtrees = nil
@@ -325,6 +333,8 @@ func TestReorgBlocks_StepsWithoutADrainLogTheirOwnPhase(t *testing.T) {
 
 // A small remainder takes the sequential branch, and the summary carries the starting sizes and the marks.
 func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 10_000
 
@@ -355,6 +365,8 @@ func TestReorgBlocks_SmallRemainderLogsTheSequentialPhase(t *testing.T) {
 // drain_queue, and d2 once the step's block is committed. The reorg's own counts come first and
 // mark_true and mark_false after the last step.
 func TestReorgBlocks_SummaryCountsHaveAStableOrder(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	logger := &phaseLogger{}
@@ -416,11 +428,12 @@ func TestMoveForwardBlock_SkippedRemainderStepReportsCountGroup(t *testing.T) {
 	}
 }
 
-// hits counts the nodes a step's block mined that block assembly held, the nodes the lost block
-// moved back included: a transaction both blocks mined is flagged as in the block like a pending
-// one. Each transaction is in one block of the chain, so no step counts a transaction twice and
-// the steps sum to the pending hits plus the lost transactions the winners also mined.
+// hits counts the nodes a step's block mined that block assembly held, the lost block's moved-back
+// nodes included. No step counts a transaction twice, so the steps sum to the pending hits plus
+// the lost transactions the winners also mined.
 func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.hitsAtFront = true
 	sc := newReorgScenario(t, cfg)
@@ -438,11 +451,12 @@ func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
 	require.Equal(t, len(sc.hits())+lostInWinners, sum(hits))
 }
 
-// last_hit_position is the largest index, in the order block assembly holds the nodes (the
-// coinbase placeholder is index 0), of a node the step's block mined. With the winners taking the
-// oldest transactions every hit sits before the pending transactions it left, so the last one is
-// well before the end; with hits spread through the pending set it is near the end.
+// last_hit_position is the largest index, in the remainder pass's input (the chained subtrees minus
+// the ones the block shares, then the current subtree), of a node the block mined. Hits at the
+// front of the pending set put it well before the end; scattered hits put it near the end.
 func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
+	t.Parallel()
+
 	// positions returns each step's last hit position and the nodes it held (kept plus flagged).
 	positions := func(front bool) (last, held []int) {
 		cfg := smallScenarioConfig()
@@ -480,6 +494,8 @@ func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
 // The remainder pass reports the exact index of the last node the block mined, counted across the
 // subtrees in order and across the lookup chunks of a large subtree.
 func TestProcessRemainderTxHashes_ReportsTheExactLastHitPosition(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name     string
 		sizes    []int
@@ -536,6 +552,8 @@ func TestProcessRemainderTxHashes_ReportsTheExactLastHitPosition(t *testing.T) {
 
 // A step that flags nothing reports -1.
 func TestReorgBlocks_LastHitPositionIsMinusOneWithoutHits(t *testing.T) {
+	t.Parallel()
+
 	cfg := smallScenarioConfig()
 	cfg.pendingInWinners = 0
 	cfg.lostInWinners = 0
@@ -554,6 +572,8 @@ func TestReorgBlocks_LastHitPositionIsMinusOneWithoutHits(t *testing.T) {
 // d2 is what a forward step adds to the longest-chain marks: its block's transactions the lost
 // block did not have. The steps sum to D2.
 func TestReorgBlocks_D2PerStepSumsToWinnerNotLost(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	logger := &phaseLogger{}
@@ -607,6 +627,8 @@ func TestReset_LogsEachPhaseOnceInOrder(t *testing.T) {
 }
 
 func TestMoveForwardBlock_OutsideAReorgLogsNoPhases(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	logger := &phaseLogger{}
@@ -627,6 +649,8 @@ func TestMoveForwardBlock_OutsideAReorgLogsNoPhases(t *testing.T) {
 
 // A catch-up (nothing to move back) is not a fork reorg: it must not be recorded as one.
 func TestReorgBlocks_CatchUpLogsNoPhases(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	// Back to genesis, then catch up onto the winners.
@@ -645,6 +669,8 @@ func TestReorgBlocks_CatchUpLogsNoPhases(t *testing.T) {
 // A fork reorg that fails part way records the phase it failed in as the time after its last
 // completed phase, and still logs its summary. The late row fails after every forward step.
 func TestReorgBlocks_FailedReorgRecordsTheFailingPhase(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name      string
 		inject    func(sc *reorgScenario)
@@ -760,7 +786,7 @@ func countsNamed(summary, name string) []int {
 	return out
 }
 
-func tipToStartSampleCount(t *testing.T) uint64 {
+func tipToStartSamples(t *testing.T) (count uint64, sum float64) {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -768,7 +794,7 @@ func tipToStartSampleCount(t *testing.T) uint64 {
 	m := &dto.Metric{}
 	require.NoError(t, prometheusSubtreeProcessorReorgTipToStart.(prometheus.Histogram).Write(m))
 
-	return m.GetHistogram().GetSampleCount()
+	return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 }
 
 func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
@@ -777,7 +803,7 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
 	sc.stp.Start(t.Context())
-	before := tipToStartSampleCount(t)
+	before, sumBefore := tipToStartSamples(t)
 
 	require.NoError(t, sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(time.Now().Add(-5*time.Second))))
 
@@ -786,11 +812,19 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	require.GreaterOrEqual(t, got[0], 5000)
 	require.Less(t, got[0], 15000)
 	require.Equal(t, "tip_to_start_ms", summaryCounts(logger.summary("reorgBlocks"))[0].name, "the first count of the summary")
-	require.Equal(t, before+1, tipToStartSampleCount(t))
+
+	after, sumAfter := tipToStartSamples(t)
+	require.Equal(t, before+1, after)
+
+	observed := sumAfter - sumBefore
+	require.GreaterOrEqual(t, observed, 5.0, "the histogram observed the injected wait, in seconds")
+	require.Less(t, observed, 15.0)
 }
 
 // The processor is busy with an earlier request while the reorg waits: that wait is part of the time.
 func TestReorgBlocks_TipToStartIncludesTheProcessorQueueWait(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	logger := &phaseLogger{}
@@ -821,18 +855,21 @@ func TestReorgBlocks_ReportsNoTipToStartWithoutATipTime(t *testing.T) {
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
-	before := tipToStartSampleCount(t)
+	before, _ := tipToStartSamples(t)
 
 	require.NoError(t, sc.run(t))
 
 	require.NotEmpty(t, logger.summary("reorgBlocks"))
 	require.Empty(t, countsNamed(logger.summary("reorgBlocks"), "tip_to_start_ms"))
-	require.Equal(t, before, tipToStartSampleCount(t))
+	after, _ := tipToStartSamples(t)
+	require.Equal(t, before, after)
 }
 
 // A request's tip time belongs to that request only: the processor drops it when the request is
 // done, so the next one cannot report it.
 func TestReorgBlocks_TipToStartIsDroppedWhenTheRequestIsDone(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 	sc.stp.Start(t.Context())
 
@@ -843,6 +880,8 @@ func TestReorgBlocks_TipToStartIsDroppedWhenTheRequestIsDone(t *testing.T) {
 
 // A reset that fails records the phase it failed in, as a failed fork reorg does.
 func TestReset_FailedResetRecordsTheFailingPhase(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	sc.stp.subtreeStore = openFailingStore{Memory: sc.blobStore, key: *sc.forward[0].Subtrees[0]}
@@ -859,6 +898,8 @@ func TestReset_FailedResetRecordsTheFailingPhase(t *testing.T) {
 
 // The summary's counts are what a slow reorg is read against, so each one is pinned.
 func TestReorgBlocks_SummaryCarriesTheQueueAndRemainderCounts(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	// Nothing dequeues while the processor is not started, so the queue holds what intake sent.
@@ -897,6 +938,8 @@ func (l *arrivalLogger) Debugf(format string, args ...interface{}) {
 // A panic part way through a fork reorg records the phase it was in as after_last_phase, logs the
 // summary, and still propagates.
 func TestReorgBlocks_PanicRecordsTheFailingPhase(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	logger := &arrivalLogger{onPhase: func(phase string) {
@@ -920,6 +963,8 @@ func TestReorgBlocks_PanicRecordsTheFailingPhase(t *testing.T) {
 // since the head drain. They arrive while the first step runs, so it reports them and the second
 // reports none.
 func TestReorgBlocks_DrainQueueCountIsWhatArrivedSinceTheLastDrain(t *testing.T) {
+	t.Parallel()
+
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	const arrivals = 7

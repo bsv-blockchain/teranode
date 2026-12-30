@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -181,7 +182,14 @@ func openPeerStore(t *testing.T, base *Store, tweak func(q url.Values)) *Store {
 
 // TestMain stops the shared container once the suite is done. CI turns off the
 // testcontainers reaper, which would otherwise remove it when this process exits.
+//
+// UTXOSET_JOURNAL_HASH_WAYS sets how many hash sub-partitions each new spend-journal leaf gets, so
+// one test binary can run the suite and the benchmarks at several widths.
 func TestMain(m *testing.M) {
+	if v, err := strconv.Atoi(os.Getenv("UTXOSET_JOURNAL_HASH_WAYS")); err == nil && v > 0 {
+		spendJournalHashWays = v
+	}
+
 	code := m.Run()
 
 	if err := tpostgres.TerminateSharedContainer(); err != nil {

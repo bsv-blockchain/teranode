@@ -16,7 +16,7 @@ import (
 
 // ParentOutputsForValidation implements utxo.Store. Every outpoint goes through
 // the shared outpoint batcher, which reads each distinct parent's master record
-// once, fetching only the outputs, external and blockHeights bins and, with lane
+// once, fetching only the outputs, external, blockHeights and createdAt bins and, with lane
 // positions on, the parent's lanePos and isCoinbase bins in that same read, the
 // second for the lanes shadow only. An external parent the whole-parent cache
 // holds is answered from it. One whose file is a 2.0 file this store can read

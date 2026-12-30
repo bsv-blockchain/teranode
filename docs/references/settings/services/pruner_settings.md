@@ -14,7 +14,7 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | BlockAssemblyWaitTimeout | time.Duration | 10m | pruner_blockAssemblyWaitTimeout | Maximum wait for Block Assembly to be ready before pruning |
 | ConnectionPoolWarningThreshold | float64 | 0.7 | pruner_connectionPoolWarningThreshold | Aerospike connection pool utilization (0.0-1.0) above which the chunk group limit is auto-reduced |
 | BlockTrigger | string | "OnBlockPersisted" | pruner_block_trigger | What triggers a pruning cycle ("OnBlockPersisted" or "OnBlockMined") |
-| UTXODefensiveEnabled | bool | false | pruner_utxoDefensiveEnabled | Verify every spending child is mined and stable before deleting a parent |
+| UTXODefensiveEnabled | bool | false | pruner_utxoDefensiveEnabled | Verify every spending child is mined and stable before deleting a parent; at `utxostore_laneMigration=lanes` it does not run on Aerospike, where the pruner's lane rule decides instead |
 | UTXODefensiveBatchReadSize | int | 10000 (Go default; settings.conf ships 1024) | pruner_utxoDefensiveBatchReadSize | Children verified per Aerospike BatchGet in defensive mode |
 | UTXOChunkSize | int | 1000 (Go default; settings.conf ships 1024) | pruner_utxoChunkSize | Records accumulated per parallel chunk |
 | UTXOChunkGroupLimit | int | 10 (Go default; settings.conf ships 1) | pruner_utxoChunkGroupLimit | Maximum chunks processed in parallel per worker |
@@ -29,6 +29,12 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | SkipPreserveParents | bool | false | pruner_skipPreserveParents | Skip Phase 1 - parent preservation for unmined transactions |
 | SkipProcessExpiredPreservations | bool | false | pruner_skipProcessExpiredPreservations | Skip Phase 1b - expiry of old parent preservations |
 | MinBlockHeight | uint32 | 0 | pruner_min_block_height | Skip all pruning until block height exceeds this value |
+| CreatingTxSweepBlockedAgeBlocks | uint32 | 0 (off) | pruner_creatingTxSweepBlockedAgeBlocks | Age in blocks after which the creating sweep rolls back a record that only a locked parent blocks, once the sweep has itself seen every such parent locked, and not creating, for that long. The sweep counts from the first pass in which it saw the parent locked and keeps that in memory: the height at which the parent was stored is not used, because no field records when the lock was taken. A restart of the pruner loses those notes, so nothing is rolled back by this rule until the parents have been watched that long again. A value at or below CreatingTxSweepMinAgeBlocks is raised to that value plus one. The rollback deletes the record and its transaction, unspends its inputs and holds the txid. 0 turns the rule off: the record is retried on every pass that takes it |
+| CreatingTxSweepWindowMargin | uint32 | 3 | pruner_creatingTxSweepWindowMargin | At utxostore_laneMigration=lanes only: heights below the last pass's top that the creating sweep's window reads again, for a record filed a few heights behind the tip. Each pass at lanes reads the heights from the last window's top, less this margin, up to pruner_creatingTxSweepMinAgeBlocks below the tip, instead of today's whole unminedSince range. 0 means no margin |
+| CreatingTxSweepStartLookBack | uint32 | 36 | pruner_creatingTxSweepStartLookBack | At lanes only: most heights the first window after a start reads below its top, since a start loses the window's last top and the in-memory list. The heights down to this many below the window top of the lowest block the pruner was told of, and older records, are found by the band. 0 uses the default |
+| CreatingTxSweepListLimit | uint32 | 200000 | pruner_creatingTxSweepListLimit | At lanes only: records the sweep keeps on its in-memory list of creating records it found and did not heal yet. Each pass reads the listed records it takes by key and drops those gone or no longer creating. A record found by the window while the list is full is not listed, and the next window starts no higher than its height. 0 uses the default |
+| CreatingTxSweepBandCycleBlocks | uint32 | 144 | pruner_creatingTxSweepBandCycleBlocks | At lanes only: passes the band aims to take to walk, once, the heights between the first height the sweep read at lanes (recorded once in the blockchain service's state store) and the window's lower edge. A cycle walks up to where the window's lower edge stood when it began. Each pass reads that range divided by this value, rounded up, capped by pruner_creatingTxSweepBandMaxHeights; each cycle also reads once the heights below both the first height and the window. 0 uses the default |
+| CreatingTxSweepBandMaxHeights | uint32 | 18 | pruner_creatingTxSweepBandMaxHeights | At lanes only: most heights the band reads in one pass. Past this value times pruner_creatingTxSweepBandCycleBlocks heights the slice stays at this value and the cycle grows. 0 uses the default |
 | SkipDeletions | bool | false | pruner_skipDeletions | Skip deletion operations during pruning |
 
 ### Service Control
@@ -267,6 +273,10 @@ many children are verified per BatchGet, and only applies while defensive mode i
 
 Enable it for production environments with high transaction resubmission rates, environments with
 frequent reorgs, or wherever data integrity outweighs pruning speed.
+
+At `utxostore_laneMigration=lanes` this child check does not run on Aerospike, where the pruner's lane
+rule decides instead. A record marked conflicting goes at its delete height whatever the lane rule or
+its spenders say.
 
 ## Context-Specific Configuration
 

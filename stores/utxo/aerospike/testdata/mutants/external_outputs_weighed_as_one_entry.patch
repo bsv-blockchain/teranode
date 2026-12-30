@@ -1,0 +1,21 @@
+Undoes bsv-blockchain/teranode#2471 at external_outputs.go heldBytes: the outputs cache weighs every
+parent as one, so its byte budget becomes an entry count.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^the_outputs_cache_keeps_to_its_byte_budget$
+Mutant-Expect: more parents than its byte budget holds
+Mutant-Tags: testtxmetacache
+Mutant-Timeout: 15m
+
+diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go
+index 5a9070472a..b4461e4d4a 100644
+--- a/stores/utxo/aerospike/external_outputs.go
++++ b/stores/utxo/aerospike/external_outputs.go
+@@ -154,7 +154,7 @@ func (e *externalOutputs) heldBytes() int64 {
+ 		return 0
+ 	}
+
+-	return e.held
++	return 1 // mutant: every parent weighs one
+ }
+
+ // measureHeldBytes counts what heldBytes reports.

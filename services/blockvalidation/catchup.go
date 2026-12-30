@@ -439,21 +439,30 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
 // sends a BlockMinedUnset notification for each, ahead of a possible reorg in
-// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own or a
-// checkpoint-truncated prefix has less work than our tip. Failures are logged, not returned,
-// as they were when this ran inline as step 5.5.
+// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own, or a
+// checkpoint-truncated prefix weighed from the ancestor's stored chain work has no more work than
+// our tip. Failures are logged, not returned, as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
 		return
 	}
 
 	// A checkpoint-ended window can stop before the announced target. Its genuine
-	// checkpoint does not prove that this prefix can replace our heavier tip, so
-	// leave the selected chain's mined status intact while fetching the side chain.
+	// checkpoint does not prove that this prefix can replace a tip with at least as much
+	// work (the store keeps the block stored first on a tie), so leave the selected
+	// chain's mined status intact while fetching the side chain. An ancestor without
+	// stored chain work would understate the prefix's work, so it clears as before.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.commonAncestorMeta != nil && len(catchupCtx.commonAncestorMeta.ChainWork) == 0 {
+		u.logger.Warnf("[catchup][%s] Common ancestor at height %d has no stored chain work, so the checkpoint window cannot be weighed against our tip: clearing mined_set as for any fork",
+			catchupCtx.blockUpTo.Hash().String(), catchupCtx.commonAncestorMeta.Height)
+	}
+
 	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
 		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		len(catchupCtx.commonAncestorMeta.ChainWork) > 0 &&
 		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
-			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) < 0 {
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) <= 0 {
 		return
 	}
 
@@ -828,6 +837,14 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// hold (handleExhaustedAncestorWalk). Matched by its data marker, like the case above.
 			errorType = "local_header_cap"
 			isPeerError = false
+		case !isLocalCatchupFault(*err) && isInheritedInvalidError(*err):
+			// The block is invalid only because this node holds its parent invalid. The serving
+			// peer delivered an honest descendant of a block we condemned, so it is not reported
+			// malicious and no peer-error text is stored. processCatchupChItem still records a
+			// generic catch-up failure for it (reportCatchupFailureForError) and rotates away from
+			// the peer. Must precede the consensus case below, which reports malicious.
+			errorType = "inherited_invalid"
+			isPeerError = false
 		case !isLocalCatchupFault(*err) && (errors.Is(*err, errors.ErrBlockInvalid) || errors.Is(*err, errors.ErrTxInvalid)):
 			// Gated on the same predicate validateBlocksOnChannel and
 			// processCatchupChItem use, rather than on the case ordering above it.
@@ -860,6 +877,11 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// ahead (bitcoin-sv/teranode#4692). Must follow the corrupt and invalid cases so it never
 			// shadows a peer-attributable verdict.
 			errorType = "local_block_wait_timeout"
+			isPeerError = false
+		case blockDataGoneFrom(*err) != nil:
+			// Every peer asked answered 404 for a block's subtree data, which points at pruned
+			// data rather than a failing peer. Must precede the ErrExternal case.
+			errorType = "peer_data_gone"
 			isPeerError = false
 		case errors.Is(*err, errors.ErrExternal):
 			// Every peer attempt failed to fetch subtree data. The individual failures
@@ -1294,7 +1316,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 	// Block validation relies on catchup aborting here for the invalid block's descendants.
 	for i := commonAncestorIndex; i < len(storedMetas); i++ {
 		if storedMetas[i].Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), peerHeaders[i].Hash().String(), storedMetas[i].Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, peerHeaders[i:], storedMetas[i].Height, commonAncestorHash)
 		}
 	}
 
@@ -1342,7 +1364,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 // and returns a BlockInvalidError for the first one stored marked invalid. A failed lookup is our
 // own fault, so it is a ServiceError, which the caller retries without charging the peer.
 func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *CatchupContext, headers []*model.BlockHeader, commonAncestorHash *chainhash.Hash) error {
-	for _, header := range headers {
+	for i, header := range headers {
 		_, meta, err := u.blockchainClient.GetBlockHeader(ctx, header.Hash())
 		if err != nil {
 			if errors.Is(err, errors.ErrBlockNotFound) {
@@ -1353,11 +1375,43 @@ func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *Catc
 		}
 
 		if meta.Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), header.Hash().String(), meta.Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, headers[i:], meta.Height, commonAncestorHash)
 		}
 	}
 
 	return nil
+}
+
+// invalidStoredHeaderError is the abort for an offered header this node stores as invalid. offered
+// starts at that header. The verdict is marked inherited only when the served headers prove the
+// announced block descends from it: they link from the invalid header, one chain, up to the
+// announced block. A short reply that stops before the announced block, or one with a break,
+// proves nothing, so the peer stays chargeable. The same holds when the invalid header is the
+// announced block itself.
+func invalidStoredHeaderError(catchupCtx *CatchupContext, offered []*model.BlockHeader, height uint32, commonAncestorHash *chainhash.Hash) error {
+	err := errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), offered[0].Hash().String(), height, commonAncestorHash.String())
+
+	if !headersReachBlock(offered, catchupCtx.blockUpTo.Hash()) {
+		return err
+	}
+
+	return markInheritedInvalid(err)
+}
+
+// headersReachBlock reports whether target is a strict descendant of headers[0] along headers: the
+// headers link one chain from headers[0] and target is one of them after the first.
+func headersReachBlock(headers []*model.BlockHeader, target *chainhash.Hash) bool {
+	for i := 1; i < len(headers); i++ {
+		if !headers[i].HashPrevBlock.IsEqual(headers[i-1].Hash()) {
+			return false
+		}
+
+		if headers[i].Hash().IsEqual(target) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // lastOnCurrentChain returns the index of the last header in the stored prefix of peerHeaders
@@ -2113,10 +2167,22 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 		}
 	}
 
+	// A block whose data is gone from every peer ends the fetch after the blocks before it are
+	// delivered. Its error is kept out of the group, so the group does not cancel their validation,
+	// and returned once validation has finished.
+	var dataGoneErr error
+
 	// Start fetching blocks
 	errorGroup.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup][%s] fetchBlocksConcurrently", catchupCtx.blockUpTo.Hash().String())
-		return u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+
+		err = u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+		if err != nil && blockDataGoneFrom(err) != nil {
+			dataGoneErr = err
+			return nil
+		}
+
+		return err
 	})
 
 	// Start validation in parallel
@@ -2143,6 +2209,10 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 	// This terminates: close(writeJobsChan) is deferred inside the goroutine the errgroup waits on
 	// above, so the channel is always already closed by the time Wait returns.
 	drainWriteJobs(writeJobsChan)
+
+	if err == nil {
+		err = dataGoneErr
+	}
 
 	if err != nil {
 		catchupCtx.catchupError = err

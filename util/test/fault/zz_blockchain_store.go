@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/blob/file"
@@ -28,6 +29,19 @@ var _ blockchain.Store = (*BlockchainStore)(nil)
 // NewBlockchainStore wraps inner so that every call is logged on plan and subject to its rules.
 func NewBlockchainStore(inner blockchain.Store, plan *Plan) *BlockchainStore {
 	return &BlockchainStore{inner: inner, plan: plan}
+}
+
+func (w *BlockchainStore) AddLaneMapPositions(p0 context.Context, p1 uint32, p2 uint8, p3 *roaring64.Bitmap) (r0 uint64, r1 uint64, r2 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "AddLaneMapPositions", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r2 = c.after(err)
+		return r0, r1, r2
+	}
+
+	r0, r1, r2 = w.inner.AddLaneMapPositions(p0, p1, p2, p3)
+	r2 = c.after(r2)
+
+	return r0, r1, r2
 }
 
 func (w *BlockchainStore) AssignBlockID(p0 context.Context, p1 *chainhash.Hash) (r0 uint64, r1 error) {
@@ -971,6 +985,19 @@ func (w *BlockchainStore) RenewLaneLease(p0 context.Context, p1 options.LaneLeas
 	r4 = c.after(r4)
 
 	return r0, r1, r2, r3, r4
+}
+
+func (w *BlockchainStore) ReopenLaneConversion(p0 context.Context, p1 lane.ConversionSegment) (r0 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "ReopenLaneConversion", true, p1)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.ReopenLaneConversion(p0, p1)
+	r0 = c.after(r0)
+
+	return r0
 }
 
 func (w *BlockchainStore) RevalidateBlock(p0 context.Context, p1 *chainhash.Hash) (r0 error) {

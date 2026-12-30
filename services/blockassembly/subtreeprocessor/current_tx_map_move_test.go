@@ -24,6 +24,8 @@ type getOnlyTxInpointsMap struct{ TxInpointsMap }
 // requires the same wasInserted, the same destination contents and the same
 // error for a node the source does not have.
 func TestParallelGetAndSetIfNotExists_ArenaMoveMatchesGenericPath(t *testing.T) {
+	t.Parallel()
+
 	const (
 		txs       = 6000
 		buckets   = 64
@@ -101,6 +103,8 @@ func TestParallelGetAndSetIfNotExists_ArenaMoveMatchesGenericPath(t *testing.T) 
 // while blocks are moved forward, and must only ever see the right record or a
 // miss. Run with -race.
 func TestCapturedHalfIsSafeWhileTheOwnerSwapsAndClears(t *testing.T) {
+	t.Parallel()
+
 	stp, block, newSubtreeChan := newDeferredDrainProcessor(t, nil)
 
 	// every tx's inpoints are a pure function of its hash, so a reader can check any record it gets

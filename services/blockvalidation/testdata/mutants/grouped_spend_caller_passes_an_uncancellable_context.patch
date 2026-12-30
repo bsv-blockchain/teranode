@@ -1,0 +1,19 @@
+Puts back the bug bsv-blockchain/teranode#2478 fixed in quick_validate.go:spendGroupedFirst, from its
+caller spendBatchWithRetry: the grouped spend gets a context with the cancel removed, as before the fix.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: grouped spend calls from the cancel on sent
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_validate.go b/services/blockvalidation/quick_validate.go
+index 75756ac140..8867219585 100644
+--- a/services/blockvalidation/quick_validate.go
++++ b/services/blockvalidation/quick_validate.go
+@@ -3139,7 +3139,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
+ 	// transaction that fails there goes through the per-transaction path below, as on any other
+ 	// store; a repeat of a spend it made is matched.
+ 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
+-		items = spendGroupedFirst(ctx, u.logger, u.utxoStore, u.detachedStoreCallBound(), multi, block.Height, items, opts)
++		items = spendGroupedFirst(context.WithoutCancel(ctx), u.logger, u.utxoStore, u.detachedStoreCallBound(), multi, block.Height, items, opts)
+
+ 		// The grouped call is detached, so a cancel during it is reported here rather than lost
+ 		// when every spend succeeded.

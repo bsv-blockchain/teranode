@@ -2,6 +2,7 @@ package aerospike
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -199,4 +200,17 @@ func TestGet_BoundedWaitWhenBatcherWedged(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "did not complete within")
 	require.Less(t, time.Since(start), time.Second, "get() should return at ~batcherWait, not block")
+}
+
+// The outpoint batch reads createdAt only when a parent-output item is in it.
+func TestOutpointReadBins(t *testing.T) {
+	for _, laneShadow := range []bool{false, true} {
+		without := outpointReadBins(laneShadow, false)
+		with := outpointReadBins(laneShadow, true)
+
+		require.NotContains(t, without, fields.CreatedAt)
+		require.Contains(t, with, fields.CreatedAt)
+		require.Len(t, with, len(without)+1)
+		require.Equal(t, laneShadow, slices.Contains(without, fields.LanePosition))
+	}
 }

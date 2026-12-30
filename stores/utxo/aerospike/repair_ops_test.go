@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -247,15 +248,7 @@ func TestAerospike_RemoveFromConflictingChildren(t *testing.T) {
 	t.Run("batched removal across multiple parents", func(t *testing.T) {
 		*fx = *newTxFixtures(t)
 
-		// Two parents: the shared `tx` fixture and the `txWithOPReturn` fixture.
-		_, err := store.Create(ctx, fx.tx, 0)
-		require.NoError(t, err)
-		_, err = store.Create(ctx, fx.txWithOPReturn, 0)
-		require.NoError(t, err)
-
-		// Single child spending one output from each parent.
-		child := newChildSpendingTwoParents(t, fx.tx, fx.txWithOPReturn, 0, 0, 42)
-		seedConflictingChild(t, ctx, store, child)
+		child := seedChildOfTwoParents(t, ctx, store, fx, 42)
 
 		// Sanity: each parent should list the child.
 		childrenA := readConflictingChildren(t, store, client, fx.tx.TxIDChainHash())
@@ -267,7 +260,7 @@ func TestAerospike_RemoveFromConflictingChildren(t *testing.T) {
 
 		// One RemoveFromConflictingChildren call scrubs the child from both
 		// parents.
-		err = store.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{
+		err := store.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{
 			{ParentHash: fx.tx.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
 			{ParentHash: fx.txWithOPReturn.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
 		})
@@ -580,4 +573,71 @@ func TestAerospike_GetConflictingTxIterator(t *testing.T) {
 		_, childPresent := collectedSet[child.TxIDChainHash().String()]
 		assert.True(t, childPresent, "non-coinbase conflicting tx should be yielded by GetConflictingTxIterator; collected=%v", sortedHashStrings(collected))
 	})
+}
+
+// A removal across more parents than one batch may carry goes in several batches, and still clears
+// every parent. Not parallel: it lowers the package-wide batch cap.
+func TestAerospike_RemoveFromConflictingChildrenSplitsBatches(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping integration test in short mode")
+	}
+
+	fx := newTxFixtures(t)
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(func() { deferFn() })
+
+	child := seedChildOfTwoParents(t, ctx, store, fx, 43)
+
+	t.Cleanup(teranode_aerospike.SetMaxBatchKeys(1))
+
+	widest := 0
+	t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) { widest = max(widest, len(records)) }))
+
+	require.NoError(t, store.RemoveFromConflictingChildren(ctx, []utxo.ConflictingChildRemoval{
+		{ParentHash: fx.tx.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
+		{ParentHash: fx.txWithOPReturn.TxIDChainHash(), ChildHash: child.TxIDChainHash()},
+	}))
+
+	require.Equal(t, 1, widest, "no batch may carry more parents than maxBatchKeys")
+	require.Empty(t, readConflictingChildren(t, store, client, fx.tx.TxIDChainHash()))
+	require.Empty(t, readConflictingChildren(t, store, client, fx.txWithOPReturn.TxIDChainHash()))
+
+	// A context that ends during the first batch stops the second from being sent.
+	fx2 := newTxFixtures(t)
+	child2 := seedChildOfTwoParents(t, ctx, store, fx2, 44)
+
+	stopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sent := 0
+	t.Cleanup(store.WrapBatchOperateForTest(func([]aerospike.BatchRecordIfc) {
+		sent++
+		cancel()
+	}))
+
+	require.Error(t, store.RemoveFromConflictingChildren(stopCtx, []utxo.ConflictingChildRemoval{
+		{ParentHash: fx2.tx.TxIDChainHash(), ChildHash: child2.TxIDChainHash()},
+		{ParentHash: fx2.txWithOPReturn.TxIDChainHash(), ChildHash: child2.TxIDChainHash()},
+	}))
+	require.Equal(t, 1, sent, "no batch may start once the context has ended")
+	require.Len(t, readConflictingChildren(t, store, client, fx2.txWithOPReturn.TxIDChainHash()), 1, "the second parent is untouched")
+}
+
+// seedChildOfTwoParents stores the fixtures' tx and txWithOPReturn as parents, and a conflicting child
+// spending output 0 of each, which both parents then list.
+func seedChildOfTwoParents(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, fx *txFixtures, tag uint64) *bt.Tx {
+	t.Helper()
+
+	_, err := store.Create(ctx, fx.tx, 0)
+	require.NoError(t, err)
+	_, err = store.Create(ctx, fx.txWithOPReturn, 0)
+	require.NoError(t, err)
+
+	child := newChildSpendingTwoParents(t, fx.tx, fx.txWithOPReturn, 0, 0, tag)
+	seedConflictingChild(t, ctx, store, child)
+
+	return child
 }

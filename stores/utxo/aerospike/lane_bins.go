@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -282,6 +283,27 @@ func laneListElement(e interface{}, bin fields.FieldName, i int) (uint64, error)
 // store count lane position coverage.
 func (s *Store) laneShadow() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// lanesDAH reports whether a fully spent record takes its delete height with no mined test: at
+// utxostore_laneMigration lanes, the stage at which writing block IDs into a record and clearing
+// its unmined-since mark are to stop (a separate change stops them). The pruner's lane rule then
+// keeps a record while it or a spender is unmined, off the main chain or shallow
+// (pruner/lane_gate.go). The spend, unspend, setConflicting and incrementSpentExtraRecs calls send
+// it as a trailing true only then, so at off and shadow they send exactly what they did, and a
+// server that predates the argument keeps the mined test. The start-up probe logs that as an error
+// for the one server its probe key reaches; others in the cluster are not checked (reportLanesDAH).
+func (s *Store) lanesDAH() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+}
+
+// withLanesDAH is args with the trailing lanesDAH argument added at lanes (lanesDAH).
+func (s *Store) withLanesDAH(args ...any) []any {
+	if s.lanesDAH() {
+		return append(args, true)
+	}
+
+	return args
 }
 
 // countLaneSpends counts n spent outputs of one spend. They count as carried only when the spend

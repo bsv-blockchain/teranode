@@ -640,6 +640,12 @@ func TestCatchup_CoinbaseMaturityFork(t *testing.T) {
 	})
 }
 
+// forkScenarioWork adds work to the local tip and can store the common ancestor without chain work.
+type forkScenarioWork struct {
+	extraLocal    int64
+	emptyAncestor bool
+}
+
 // TestCatchup_NoMinedSetChurnOnRejectedFork verifies that catchup does NOT clear the
 // mined_set (or emit BlockMinedUnset notifications) on the node's own still-canonical
 // blocks when the announced fork is going to be rejected by the fork-depth or
@@ -653,7 +659,7 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 	// announces a short fork off that ancestor. mined_set/notification mocks are
 	// registered permissively so the (buggy) early-clear path would execute without
 	// panicking, letting AssertNotCalled catch the regression rather than a panic.
-	buildForkScenarioWithHeaders := func(t *testing.T, ancestorHeight, currentHeight uint32, extraLocalWork ...int64) (*Server, *blockchain.Mock, *model.Block, func(), *model.BlockHeader, []*model.BlockHeader) {
+	buildForkScenarioWithHeaders := func(t *testing.T, ancestorHeight, currentHeight uint32, extraLocalWork ...forkScenarioWork) (*Server, *blockchain.Mock, *model.Block, func(), *model.BlockHeader, []*model.BlockHeader) {
 		server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
 
 		utxoHeight := currentHeight
@@ -683,7 +689,11 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		ancestorChainWork := new(big.Int).Mul(perBlockWork, big.NewInt(int64(ancestorHeight)))
 		localChainWork := new(big.Int).Mul(perBlockWork, big.NewInt(int64(currentHeight)))
 		if len(extraLocalWork) > 0 {
-			localChainWork.Add(localChainWork, big.NewInt(extraLocalWork[0]))
+			localChainWork.Add(localChainWork, big.NewInt(extraLocalWork[0].extraLocal))
+		}
+		storedAncestorWork := ancestorChainWork.Bytes()
+		if len(extraLocalWork) > 0 && extraLocalWork[0].emptyAncestor {
+			storedAncestorWork = nil
 		}
 
 		// Peer's fork: a few blocks built on top of the common ancestor.
@@ -702,7 +712,7 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		// findCommonAncestor conveys existence through GetBlockHeader, so the common
 		// ancestor resolves to its header+meta.
 		mockBlockchainClient.On("GetBlockHeader", mock.Anything, ancestorHeader.Hash()).
-			Return(ancestorHeader, &model.BlockHeaderMeta{Height: ancestorHeight, ID: 1, ChainWork: ancestorChainWork.Bytes()}, nil).Maybe()
+			Return(ancestorHeader, &model.BlockHeaderMeta{Height: ancestorHeight, ID: 1, ChainWork: storedAncestorWork}, nil).Maybe()
 		// Every other header (the peer's fork blocks, and the target) must report
 		// ErrBlockNotFound so the walk stops at the divergence point and the fork
 		// headers stay the peer's offered chain. A permissive catch-all that returned
@@ -997,21 +1007,25 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 	})
 
 	// Each offered header adds 2 work: the prefix through 104 has 208, the announced target has
-	// 210, and the local tip has 212, 208 or 206. A prefix cut by the header setting, not by
-	// the checkpoint, still clears as before.
+	// 210, and the local tip has 212, 208 or 206. A tie keeps mined_set: the store keeps the
+	// block stored first. A prefix cut by the header setting, or an ancestor without stored
+	// chain work, still clears as before.
 	for _, tc := range []struct {
-		name           string
-		extraLocalWork int64
-		settingCap     bool
-		wantClear      bool
+		name                   string
+		extraLocalWork         int64
+		emptyAncestorChainWork bool
+		settingCap             bool
+		wantClear              bool
 	}{
 		{name: "GenuineCheckpointPrefixWithLessWorkDoesNotClearMinedSet", extraLocalWork: 6},
-		{name: "GenuineCheckpointPrefixWithEqualWorkClearsMinedSet", extraLocalWork: 2, wantClear: true},
+		{name: "GenuineCheckpointPrefixWithEqualWorkKeepsMinedSet", extraLocalWork: 2},
 		{name: "GenuineCheckpointPrefixWithMoreWorkClearsMinedSet", extraLocalWork: 0, wantClear: true},
 		{name: "SettingCappedPrefixWithLessWorkClearsMinedSet", extraLocalWork: 6, settingCap: true, wantClear: true},
+		{name: "GenuineCheckpointPrefixWithEmptyAncestorChainWorkClearsMinedSet", extraLocalWork: 6, emptyAncestorChainWork: true, wantClear: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103, tc.extraLocalWork)
+			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103,
+				forkScenarioWork{extraLocal: tc.extraLocalWork, emptyAncestor: tc.emptyAncestorChainWork})
 			defer cleanup()
 			t.Cleanup(func() { mockBlockchainClient.AssertExpectations(t) })
 
@@ -1058,7 +1072,7 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 				return
 			}
 
-			// The announced block at 105 is outside this window. A prefix with less
+			// The announced block at 105 is outside this window. A prefix with no more
 			// work than our selected tip at 103 cannot displace it yet.
 			mockBlockchainClient.AssertNotCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
 			mockBlockchainClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)

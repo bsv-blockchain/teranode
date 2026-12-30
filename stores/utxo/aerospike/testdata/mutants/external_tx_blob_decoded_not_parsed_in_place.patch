@@ -1,0 +1,20 @@
+Undoes bsv-blockchain/teranode#2467 at external_outputs.go readExternalOutputsFrom: a tx blob is
+decoded into a transaction instead of parsed in place (txBlobOutputs).
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$/^tx_file$
+Mutant-Expect: allocated objects by the parent's outputs
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go
+index 5a9070472a..c69bd1bd5f 100644
+--- a/stores/utxo/aerospike/external_outputs.go
++++ b/stores/utxo/aerospike/external_outputs.go
+@@ -302,7 +302,7 @@ func (s *Store) readExternalOutputsFrom(ctx context.Context, previousTxHash chai
+ 	genesisHeight := s.settings.ChainCfgParams.GenesisActivationHeight
+
+ 	if fileType == fileformat.FileTypeTx {
+-		return txBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight)
++		return s.decodedExternalOutputs(ctx, previousTxHash, creationHeight) // mutant: decode, not txBlobOutputs
+ 	}
+
+ 	return outputsBlobOutputs(previousTxHash, blob, creationHeight, genesisHeight, maxExternalOutputCount(s.settings))

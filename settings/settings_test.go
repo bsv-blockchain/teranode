@@ -260,3 +260,66 @@ func TestPostgresCircuitBreaker_EnvOverride(t *testing.T) {
 	require.Equal(t, 45*time.Second, tSettings.Postgres.CircuitBreakerCooldown)
 	require.Equal(t, 20*time.Second, tSettings.Postgres.CircuitBreakerFailureWindow)
 }
+
+// TestCreateFirstSettingsWired guards against the struct-tag-default trap: fields must be
+// populated via get* in NewSettings, not merely carry a `default` tag (docs-only).
+func TestCreateFirstSettingsWired(t *testing.T) {
+	tSettings := NewSettings()
+
+	require.Equal(t, uint32(2), tSettings.Pruner.CreatingTxSweepMinAgeBlocks,
+		"pruner_creatingTxSweepMinAgeBlocks must be wired in NewSettings (default 2), else the sweep is dead code")
+	require.Equal(t, uint32(1000), tSettings.Pruner.CreatingTxSweepMaxPerPass,
+		"pruner_creatingTxSweepMaxPerPass must be wired in NewSettings (default 1000), else the cap is zero")
+	require.False(t, tSettings.UtxoStore.UseCreateFirstOrder,
+		"utxostore_useCreateFirstOrder must be wired in NewSettings (default false)")
+	require.Equal(t, uint32(0), tSettings.Pruner.CreatingTxSweepBlockedAgeBlocks,
+		"pruner_creatingTxSweepBlockedAgeBlocks must default to 0, which turns the rollback of a transaction blocked by a parent off")
+}
+
+// A default of 0 cannot show that a setting is read, so this sets the key and expects the value.
+func TestCreatingTxSweepBlockedAgeBlocksIsRead(t *testing.T) {
+	t.Setenv("pruner_creatingTxSweepBlockedAgeBlocks", "37")
+
+	require.Equal(t, uint32(37), NewSettings().Pruner.CreatingTxSweepBlockedAgeBlocks,
+		"pruner_creatingTxSweepBlockedAgeBlocks must be wired in NewSettings, else the operator has no lever")
+}
+
+// LaneDepth is the larger of the UTXO store retention and the coinbase maturity, or the retention
+// alone with utxostore_allowRetentionBelowReorgDepth, and LaneDepthLowered names the lowering.
+func TestLaneDepth(t *testing.T) {
+	mainnet := chaincfg.MainNetParams
+	regtestMaturity1 := chaincfg.RegressionNetParams
+	regtestMaturity1.CoinbaseMaturity = 1
+
+	for _, tc := range []struct {
+		name       string
+		params     *chaincfg.Params
+		retention  uint32
+		adjustment int32
+		lowered    bool
+		want       uint32
+		wantLate   uint32 // LaneLateRowDepth
+		warning    string
+	}{
+		{name: "retention below maturity", params: &mainnet, retention: 8, want: 100, wantLate: 8},
+		{name: "retention above maturity", params: &mainnet, retention: 288, want: 288, wantLate: 100},
+		{name: "the adjustment counts", params: &mainnet, retention: 288, adjustment: -200, want: 100, wantLate: 88},
+		{name: "lowered", params: &mainnet, retention: 8, lowered: true, want: 8, wantLate: 8,
+			warning: "utxostore_allowRetentionBelowReorgDepth lowers the lane index depth to the UTXO store retention 8, below the coinbase maturity 100: the index folds, the floors anchor and the pruner's lane rule settles at 8 blocks, so a reorg deeper than 8 blocks fails"},
+		{name: "retention 0 is never lowered to", params: &mainnet, lowered: true, want: 100, wantLate: 100},
+		{name: "no chain parameters and no retention", want: 1, wantLate: 1},
+		{name: "no chain parameters", retention: 288, want: 288, wantLate: 100},
+		{name: "a test chain's maturity of 1", params: &regtestMaturity1, retention: 10, want: 10, wantLate: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Settings{ChainCfgParams: tc.params, GlobalBlockHeightRetention: tc.retention}
+			s.UtxoStore.BlockHeightRetentionAdjustment = tc.adjustment
+			s.UtxoStore.AllowRetentionBelowReorgDepth = tc.lowered
+
+			require.Equal(t, tc.want, s.LaneDepth())
+			require.Equal(t, tc.wantLate, s.LaneLateRowDepth())
+			require.LessOrEqual(t, s.LaneLateRowDepth(), s.LaneDepth(), "every floor writer anchors at least the late-row depth deep")
+			require.Equal(t, tc.warning, s.LaneDepthLowered())
+		})
+	}
+}

@@ -453,6 +453,8 @@ func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 // checkpoint, so a peer that serves a self-consistent low-difficulty chain in such a window is
 // still reported as malicious, and an honest window without a checkpoint stays a local fault.
 func TestNettedRoute_DifficultyIsCheckedBeforeTheWindowRefusal(t *testing.T) {
+	t.Parallel()
+
 	bv, _, cleanup := newNetRangeHarness(t, "netted_route_daa_first", 65536)
 	defer cleanup()
 

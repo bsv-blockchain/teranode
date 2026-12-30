@@ -44,6 +44,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -66,9 +67,9 @@ const logProcessingNotification = "[processBlockchainNotification] Processing %s
 const (
 	banActionAdd = "add" // Action constant for adding a ban
 
-	// banSweepInterval is how often connected peers are re-checked against the
-	// IP ban list. Without a libp2p connection gater banned peers can redial at
-	// will, so the sweep re-disconnects them at the application layer.
+	// banSweepInterval is the periodic re-check of connected peers against the
+	// IP ban list. Each new IP ban also queues an event-driven scan. Without a
+	// libp2p connection gater, banned peers can redial between scans.
 	banSweepInterval = 1 * time.Minute
 
 	// Default values for peer map cleanup (reduced to prevent memory exhaustion)
@@ -103,11 +104,11 @@ const (
 	// gossip payloads are small JSON announcements, realistically ~1KB, so
 	// nothing legitimate comes near 10KB.
 	//
-	// This ceiling is NOT enforced on the wire. go-p2p-message-bus exposes
-	// neither pubsub.WithMaxMessageSize nor RegisterTopicValidator, so the
-	// libp2p default (1MiB) is the only pre-relay check and the per-topic caps
-	// below run in the subscription handlers, after gossipsub has already
-	// forwarded the message to the mesh. See docs/p2p-libp2p-review.md.
+	// The per-topic caps below are enforced before relay by the bus's topic
+	// validators (gossipTopicValidators), and again in the topic handlers. The
+	// pubsub wire limit is deliberately left at libp2p's 1MiB default: it
+	// bounds whole RPC frames, and a frame over it resets the sending peer's
+	// stream, so lowering it would drop traffic from peers on the default.
 	maxGossipMessageSize = 10 * 1024 // 10KB
 
 	// Per-topic size limits. Each topic's payload is well-bounded, so these are
@@ -620,6 +621,13 @@ func NewServer(
 		nodeStatusTopic = "node_status" // Default value for backward compatibility
 	}
 
+	topicNames := map[topicKind]string{
+		topicKindBlock:      fmt.Sprintf("%s-%s", topicPrefix, blockTopic),
+		topicKindSubtree:    fmt.Sprintf("%s-%s", topicPrefix, subtreeTopic),
+		topicKindRejectedTx: fmt.Sprintf("%s-%s", topicPrefix, rejectedTxTopic),
+		topicKindNodeStatus: fmt.Sprintf("%s-%s", topicPrefix, nodeStatusTopic),
+	}
+
 	listenMode := tSettings.P2P.ListenMode
 	if listenMode != settings.ListenModeFull && listenMode != settings.ListenModeListenOnly && listenMode != settings.ListenModeSilent {
 		return nil, errors.NewConfigurationError("listen_mode must be one of '%s', '%s', or '%s' (got '%s')", settings.ListenModeFull, settings.ListenModeListenOnly, settings.ListenModeSilent, listenMode)
@@ -730,6 +738,8 @@ func NewServer(
 		return nil, err
 	}
 
+	conf.TopicValidators = gossipTopicValidators(topicNames)
+
 	p2pClient, err := p2pMessageBus.NewClient(conf)
 	if err != nil {
 		return nil, errors.NewServiceError("failed to create p2p client", err)
@@ -757,11 +767,11 @@ func NewServer(
 		subtreeKafkaProducerClient:        subtreeKafkaProducerClient,
 		blocksKafkaProducerClient:         blocksKafkaProducerClient,
 		gCtx:                              ctx,
-		blockTopicName:                    fmt.Sprintf("%s-%s", topicPrefix, blockTopic),
-		subtreeTopicName:                  fmt.Sprintf("%s-%s", topicPrefix, subtreeTopic),
-		rejectedTxTopicName:               fmt.Sprintf("%s-%s", topicPrefix, rejectedTxTopic),
+		blockTopicName:                    topicNames[topicKindBlock],
+		subtreeTopicName:                  topicNames[topicKindSubtree],
+		rejectedTxTopicName:               topicNames[topicKindRejectedTx],
 		invalidSubtreeTopicName:           tSettings.Kafka.InvalidSubtrees,
-		nodeStatusTopicName:               fmt.Sprintf("%s-%s", topicPrefix, nodeStatusTopic),
+		nodeStatusTopicName:               topicNames[topicKindNodeStatus],
 		topicPrefix:                       topicPrefix,
 		startTime:                         time.Now(),
 		preAnnouncedBlockHashes:           expiringmap.New[chainhash.Hash, struct{}](preAnnouncedBlockHashTTL).WithMaxSize(preAnnouncedBlockHashMaxSize),
@@ -1044,10 +1054,16 @@ const (
 	httpIdleTimeout       = 120 * time.Second
 )
 
-func (s *Server) setupHTTPServer() *echo.Echo {
+func (s *Server) setupHTTPServer() (*echo.Echo, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
+
+	if s.settings != nil {
+		if err := clientip.Configure(e, s.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+			return nil, errors.NewConfigurationError("[P2P] invalid trusted proxy configuration", err)
+		}
+	}
 
 	e.Server.ReadHeaderTimeout = httpReadHeaderTimeout
 	e.Server.ReadTimeout = httpReadTimeout
@@ -1086,7 +1102,7 @@ func (s *Server) setupHTTPServer() *echo.Echo {
 
 	e.GET("/p2p-ws", s.HandleWebSocket(s.notificationCh))
 
-	return e
+	return e, nil
 }
 
 func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
@@ -1136,7 +1152,12 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	warmCancel()
 	s.logger.Infof("[Start] node status cache warmed (height=%d, fsm_state=%s, storage=%q)", warmStatus.BestHeight, warmStatus.FSMState, warmStatus.Storage)
 
-	s.e = s.setupHTTPServer()
+	e, err := s.setupHTTPServer()
+	if err != nil {
+		return err
+	}
+
+	s.e = e
 
 	// StartHTTP binds the listener synchronously (serving happens in its own
 	// goroutine), so bind and TLS configuration errors fail startup here rather
@@ -1899,7 +1920,15 @@ func (s *Server) hasConnectedPeers() bool {
 		return v.nonEmpty
 	}
 
-	nonEmpty := s.P2PClient != nil && len(s.P2PClient.GetPeers()) > 0
+	nonEmpty := false
+	if s.P2PClient != nil {
+		for _, p := range s.P2PClient.GetPeers() {
+			if len(p.Addrs) > 0 {
+				nonEmpty = true
+				break
+			}
+		}
+	}
 	s.connectedPeersProbe.Store(&peersProbe{nonEmpty: nonEmpty, checkedAt: time.Now()})
 
 	return nonEmpty
@@ -3212,15 +3241,17 @@ func (s *Server) ConnectPeer(ctx context.Context, req *p2p_api.ConnectPeerReques
 
 // DisconnectPeer disconnects a peer by ID: it is removed from the peer
 // registry and sync coordinator, and the libp2p connection is closed when the
-// P2P client supports it (go-p2p-message-bus does not yet expose a network
-// disconnect; see networkDisconnector).
+// P2P client supports it (the p2pMessageBus client does; see
+// networkDisconnector).
 func (s *Server) DisconnectPeer(ctx context.Context, req *p2p_api.DisconnectPeerRequest) (*p2p_api.DisconnectPeerResponse, error) {
 	pid, err := peer.Decode(req.PeerId)
 	if err != nil {
 		return &p2p_api.DisconnectPeerResponse{Success: false, Error: fmt.Sprintf("invalid peer ID %s: %v", req.PeerId, err)}, nil
 	}
 
-	s.disconnectBannedPeerByID(ctx, pid, "operator disconnect request")
+	if err := s.disconnectBannedPeerByID(ctx, pid, "operator disconnect request"); err != nil {
+		return &p2p_api.DisconnectPeerResponse{Success: false, Error: fmt.Sprintf("failed to close the connection to %s: %v", req.PeerId, err)}, nil
+	}
 
 	return &p2p_api.DisconnectPeerResponse{Success: true}, nil
 }
@@ -3351,7 +3382,7 @@ func (s *Server) onPeerBanned(peerID, reason string) {
 		}
 	}
 
-	s.disconnectBannedPeerByID(s.gCtx, pid, reason)
+	_ = s.disconnectBannedPeerByID(s.gCtx, pid, reason) // logged there
 }
 
 // RecordBytesDownloaded records the number of bytes downloaded via HTTP from a peer.

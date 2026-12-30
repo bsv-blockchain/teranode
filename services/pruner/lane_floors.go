@@ -6,38 +6,39 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // THE LANE FLOOR WRITER. At utxostore_laneMigration shadow and later, on every block, the pruner
-// computes each lane's floor from the lane map alone (lanereader.ComputeFloors) at the anchor 100
-// blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
-// floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
-// one block in normal running. The store deletes a lane's floors more than 200 blocks, or the
-// retention height, below its newest one. It runs on its own goroutine, the lane floor worker, for
-// every UTXO store: the processor hands it each cycle's signal once the cycle's start conditions
-// pass, as it does the stamp worker, and goes on to the pruning phases without waiting.
+// computes each lane's floor from the lane map alone (lanereader.ComputeFloors) at the anchor the
+// lane depth (settings.LaneDepth, 288 blocks at the default retention) below the tip, and stores
+// every lane's floor there, moved or not. A floor at the newest anchor for every lane keeps each
+// run's walk to the blocks since the last run, one block in normal running. The store deletes a
+// lane's floors more than twice the lane depth below its newest one. It runs on its own goroutine,
+// the lane floor worker, for every UTXO store: the processor hands it each cycle's signal once the
+// cycle's start conditions pass, as it does the stamp worker, and goes on to the pruning phases
+// without waiting.
 //
 // So a cycle's floors can land after its deletes, which is safe for a reader. A reader that starts
 // from these floors takes the newest one whose anchor is an ancestor of its tip and reads the lane
-// rows from its tip down to that anchor: about 100 blocks in normal running, more while a run is slow
-// or keeps failing, every row before the first run stores a floor. The pruning phases, the stamp
-// worker and the blob deletion worker delete UTXO records, utxoset partitions and blob files, never a
-// lane row, so a lagging floor makes that read longer, never wrong.
+// rows from its tip down to that anchor: about the lane depth in normal running, more while a run
+// is slow or keeps failing, every row before the first run stores a floor. The pruning phases, the
+// stamp worker and the blob deletion worker delete UTXO records, utxoset partitions and blob files,
+// never a lane row, so a lagging floor makes that read longer, never wrong.
 //
-// Take a cycle at tip 1,450: the anchor is the tip's ancestor at 1,350. Every writer, and the same
-// writer after a restart, picks height 1,350 for that tip, and the same block there whenever their
-// tips share that ancestor, so a second write finds its floors stored and writes nothing. Cycles
-// coalesce while the pruner is busy; a cycle that skips blocks anchors at its own tip and walks the
-// blocks it skipped.
+// Take a cycle at tip 1,450 with a lane depth of 100: the anchor is the tip's ancestor at 1,350.
+// Every writer, and the same writer after a restart, picks height 1,350 for that tip, and the same
+// block there whenever their tips share that ancestor, so a second write finds its floors stored
+// and writes nothing. Cycles coalesce while the pruner is busy; a cycle that skips blocks anchors
+// at its own tip and walks the blocks it skipped.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
-// insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
-// store refuses floors computed before that bump. The next cycle computes again, and because the
-// count moved it asks about every lane with no floor, so a lane the delete left with none is rebuilt.
+// insert at least the late-row depth (settings.LaneLateRowDepth) deep, or under a stored floor's
+// anchor on its chain, bumps the count and deletes the floors above its block, and the store
+// refuses floors computed before that bump. The next cycle computes again, and because the count
+// moved it asks about every lane with no floor, so a lane the delete left with none is rebuilt.
 //
 // No run holds back the pruning phases, however long its walk: a first run walks to genesis, and so
 // does a run that finds a lane with rows and no stored floor, until that lane is stored. A failed run is logged and counted, and
@@ -58,14 +59,15 @@ const (
 	laneFloorRefused   = "refused"
 )
 
-// laneFloorAnchorHeight returns the anchor height for a cycle at tip, the settle depth (100) below
-// it, and false while the tip is not above it.
-func laneFloorAnchorHeight(tip uint32) (uint32, bool) {
-	if tip <= lane.DefaultSettleDepth {
+// laneFloorAnchorHeight returns the anchor height for a cycle at tip, the lane depth
+// (settings.LaneDepth) below it, and false while the tip is not above it.
+func (s *Server) laneFloorAnchorHeight(tip uint32) (uint32, bool) {
+	depth := s.settings.LaneDepth()
+	if tip <= depth {
 		return 0, false
 	}
 
-	return tip - lane.DefaultSettleDepth, true
+	return tip - depth, true
 }
 
 // laneFloorsOn says whether this node writes lane floors: from utxostore_laneMigration shadow on,
@@ -102,14 +104,14 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 		return
 	}
 
-	anchorHeight, ok := laneFloorAnchorHeight(sig.blockHeight)
+	anchorHeight, ok := s.laneFloorAnchorHeight(sig.blockHeight)
 	if !ok || (s.laneFloorsWritten && anchorHeight <= s.laneFloorsAnchor) {
 		return
 	}
 
 	start := time.Now()
 
-	counts, anchor, err := s.computeAndInsertLaneFloors(ctx, boundedFloorClient{s.blockchainClient}, sig, anchorHeight)
+	counts, anchor, err := s.computeAndInsertLaneFloors(ctx, newBoundedFloorClient(s.blockchainClient), sig, anchorHeight)
 	if err != nil {
 		s.laneFloorsAsked = false
 
@@ -198,79 +200,16 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 	return counts, anchor, nil
 }
 
-// boundedFloorClient gives each call of the floor run at most laneFloorCallTimeout.
+// boundedFloorClient gives each call of the floor run at most laneFloorCallTimeout: the calls
+// lanereader.FloorSource has come from lanereader.BoundedFloorSource, the other two are its own.
 type boundedFloorClient struct {
+	lanereader.BoundedFloorSource
 	c blockchain.ClientI
 }
 
-func (b boundedFloorClient) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockHeader(ctx, blockHash)
-}
-
-func (b boundedFloorClient) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockHeaders(ctx, blockHash, numberOfHeaders)
-}
-
-func (b boundedFloorClient) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.GetBlockByID(ctx, id)
-}
-
-func (b boundedFloorClient) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
-}
-
-func (b boundedFloorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRows(ctx, blockID)
-}
-
-func (b boundedFloorClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneFloorAnchors(ctx, minAnchorHeight)
-}
-
-func (b boundedFloorClient) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneFloor(ctx, laneNum, anchorBlockID)
-}
-
-func (b boundedFloorClient) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.NewestLaneFloors(ctx, belowHeight)
-}
-
-func (b boundedFloorClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneMapRowsEndingAboveFloors(ctx, bounds)
-}
-
-func (b boundedFloorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
-	defer cancel()
-
-	return b.c.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
+// newBoundedFloorClient bounds each call to c by laneFloorCallTimeout as it is now.
+func newBoundedFloorClient(c blockchain.ClientI) boundedFloorClient {
+	return boundedFloorClient{BoundedFloorSource: lanereader.BoundedFloorSource{Source: c, Timeout: laneFloorCallTimeout}, c: c}
 }
 
 func (b boundedFloorClient) LaneLateRows(ctx context.Context) (uint64, error) {

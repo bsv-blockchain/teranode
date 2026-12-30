@@ -212,6 +212,8 @@ func startBlockIDsApart(t *testing.T, store blockchainstore.Store) {
 // any one of the three driver call sites. block.ID then equals the fork's id and
 // commitBlock's AddBlock is refused.
 func TestQuickValidate_ForkHoldsFirstTx_FirstAttemptCommits(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -236,6 +238,8 @@ func TestQuickValidate_ForkHoldsFirstTx_FirstAttemptCommits(t *testing.T) {
 // AssignBlockID returns the same id, so the retry commits under the id its
 // transactions were stamped with.
 func TestQuickValidate_ForkHoldsFirstTx_RetryKeepsOwnID(t *testing.T) {
+	t.Parallel()
+
 	for _, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -323,6 +327,8 @@ func TestQuickValidate_RetryAfterSweep_RestampsNewID(t *testing.T) {
 // Mutation target: dropping SubtreeIdx from the restamp's MinedBlockInfo in
 // createAndSpendUTXOsForBatch. The transaction is then recorded under index 0.
 func TestQuickValidate_RestampKeepsSubtreeIndex(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -390,6 +396,8 @@ func (h *preBindHarness) requireNotStored(block *model.Block) {
 // it with AssignBlockID, as the code did before. The child is then created carrying
 // the caller's id, and requireNotStamped fails.
 func TestQuickValidate_CallerBlockIDMismatch_RefusedBeforeStamp(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -415,6 +423,8 @@ func TestQuickValidate_CallerBlockIDMismatch_RefusedBeforeStamp(t *testing.T) {
 // caller's id with the reservation, storing the block under an id the caller did
 // not send; the async one kept the caller's id unchecked until StoreBlock.
 func TestQuickValidate_CallerBlockIDMismatch_NoSubtrees(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -437,6 +447,8 @@ func TestQuickValidate_CallerBlockIDMismatch_NoSubtrees(t *testing.T) {
 // that is the block's reservation is the id the block is stored under, as the
 // ProcessBlock block_id contract says.
 func TestQuickValidate_CallerBlockIDMatchesReservation_Commits(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -517,6 +529,8 @@ func (h *preBindHarness) sweptReservation(store blockchainstore.Store, block *mo
 // Mutation target: removing the checkCallerBlockID call in quickValidateBlock or in
 // quickValidateBlockAsync. The block then commits under the unchecked swept id.
 func TestQuickValidate_CallerBlockIDSwept_CoinbaseOnlySubtree(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)
@@ -553,6 +567,8 @@ func TestQuickValidate_CallerBlockIDSwept_CoinbaseOnlySubtree(t *testing.T) {
 // Mutation target: narrowing quickValidateBlockAsync's final check back to
 // block.ID == 0. The async driver then commits the block under the swept id.
 func TestQuickValidate_CallerBlockIDSwept_NoSubtrees(t *testing.T) {
+	t.Parallel()
+
 	for i, d := range quickDrivers {
 		t.Run(d.name, func(t *testing.T) {
 			h := newPreBindHarness(t, nil)

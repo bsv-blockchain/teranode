@@ -37,7 +37,7 @@ var readers = []string{ReaderValidator, ReaderSubtreePrefetch, ReaderSubtreeAlre
 // Kinds of comparison between the lanes answer and today's.
 const (
 	// KindAgree: both say not mined, or both say mined in the same block. A floor answer, mined at
-	// least the settle depth deep in a block it does not name, agrees with today's mined block
+	// least the fold depth deep in a block it does not name, agrees with today's mined block
 	// when that block is at or below the floor's anchor.
 	KindAgree = "agree"
 	// KindLanesOnly: lanes says mined, today says not.
@@ -64,8 +64,8 @@ const (
 	// recorded, from any chain. Not a disagreement.
 	KindOffChain = "off_chain"
 	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
-	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
-	// seeder imported. The mined step does not list such a position (a backfill row can), so the
+	// before coinbases took the coinbase lane, which took an ordinary leased position, or one an
+	// older seeder imported. The mined step does not list such a position (a backfill row can), so the
 	// reader counts it for a coinbase parent whose read gives the coinbase flag, whatever the index
 	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
 	// like any other parent: its block's mined step lists it, unless the block kept rows stored
@@ -83,7 +83,7 @@ const (
 	// KindSeeded: a row the seeder wrote says mined, and today's mined block list names only block
 	// ID 0. The seeder records every imported transaction as mined in block ID 0, a stand-in for
 	// its real block below the snapshot's tip, so today names no block the row could be matched
-	// with. Not a disagreement. Only a row answer is seeded: once the row's block is settle depth
+	// with. Not a disagreement. Only a row answer is seeded: once the row's block is the fold depth
 	// deep it folds into the floor, and the same parent counts not_loaded while the index does not
 	// hold block 0.
 	KindSeeded = "seeded"
@@ -300,13 +300,14 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 
 		h, ok := v.Height(id)
 		if !ok {
-			// A loaded block missing from the view may still be an ancestor on a fork whose older
-			// ancestry the index no longer holds, or, on a chain given as a window of block IDs,
-			// when the block is folded and so may be older than the window. An unfolded block
-			// missing from the window is treated as off the chain. At the defaults the window
-			// (blockchain retention times two, 576 blocks) is deeper than the settle depth (100),
-			// so such a block is a fork; a node configured with a window shallower than the settle
-			// depth can count an older main-chain block this way, as different_block or lanes_only.
+			// A loaded block missing from the view may still be an ancestor on a fork whose older ancestry
+			// the index no longer holds, or, on a chain given as a window of block IDs, when the block is
+			// folded and so may be older than the window. An unfolded block missing from the window is
+			// treated as off the chain. The window (the UTXO store retention times two, 576 blocks at the
+			// default) is at least the fold depth whenever the retention is at least half the coinbase
+			// maturity, and an unfolded block is less than the fold depth deep, so such a block is a fork;
+			// a node configured with a window shallower than the fold depth can count an older main-chain
+			// block this way, as different_block or lanes_only.
 			if v.IDSet() && s.Folded(id) {
 				unknown, foldedOutside = true, true
 			}
@@ -395,6 +396,52 @@ func (r *Reader) ShadowDuplicates(ctx context.Context, hash chainhash.Hash, bloc
 
 	v, noView := r.prepare(ctx, hash)
 	r.compareDuplicates(v, noView, hash, blockID, todayDuplicate)
+}
+
+// BlockRepeats is block validation's duplicate check at utxostore_laneMigration lanes, where the
+// mined write that found a repeat today no longer runs: how many positions of a block's rows, built
+// before they are stored, a block of the chain ending at its parent already took, by a row or below
+// a lane's floor (lane.ChainView.TakenByRows). It loads that chain as the parent check does
+// (lanesView). A count above 0 is a repeat whatever else the chain holds. A count of 0 is given only
+// when nothing could hide one; otherwise unjudged names why: the chain did not load (not_ready,
+// not_loaded), a spilled row was not in memory or the floors do not hold on the chain (not_loaded),
+// or a block of it holds no rows (no_rows). Rows that are not well-formed ranges are an error.
+func (r *Reader) BlockRepeats(ctx context.Context, parent chainhash.Hash, rows []lane.MapRow) (taken uint64, unjudged string, err error) {
+	if r == nil {
+		return 0, KindNotReady, nil
+	}
+
+	v, noView, rowless := r.lanesView(ctx, parent)
+	if v == nil {
+		return 0, noView, nil
+	}
+
+	return repeatsOn(v, rows, rowless)
+}
+
+// repeatsOn is BlockRepeats on chain v, of which rowless blocks hold no rows. A position below
+// everything the index saw of its lane is not refused, unlike the parent check: a build starts from
+// genesis, or from floors of every lane with a row at or below its anchor, so no block of the chain
+// took it.
+func repeatsOn(v *lane.ChainView, rows []lane.MapRow, rowless int) (taken uint64, unjudged string, err error) {
+	byRow, byFloor, judged, err := v.TakenByRows(rows)
+
+	switch {
+	case err != nil:
+		return 0, "", err
+	case !judged:
+		return 0, KindNotLoaded, nil
+	case byRow+byFloor > 0:
+		return byRow + byFloor, "", nil
+	case !v.FloorValid():
+		// The chain left the loaded blocks, or joins the main chain below the anchor: blocks whose
+		// rows were folded into the floors, which do not hold on it, may hold the earlier copy.
+		return 0, KindNotLoaded, nil
+	case rowless > 0:
+		return 0, KindNoRows, nil
+	}
+
+	return 0, "", nil
 }
 
 // compareDuplicates compares the lanes answer to block validation's duplicate check for block

@@ -11,14 +11,18 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	blockchain2 "github.com/bsv-blockchain/teranode/services/blockchain"
 	peerpkg "github.com/bsv-blockchain/teranode/services/legacy/peer"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
@@ -742,4 +746,164 @@ func TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock(t *test
 
 		require.Equal(t, parkDispositionBlockRejected, d)
 	})
+}
+
+// passingFaultRow is one row of the fault-by-route matrix: a legacy route through block
+// validation and a fault injected below teranode's own error wrapping, into the store driver.
+type passingFaultRow struct {
+	name   string
+	route  seamRoute
+	inject func(t *testing.T, stack *legacyValidationStack)
+	// commitErr, when set, is a block-assembly give-up taken from HandleConvertedBlock on fake time
+	// (the real wait is 6.6 minutes), handed to the park as the commit's failure.
+	commitErr blockAssemblyGate
+}
+
+// closeSQLDatabase closes the SQL UTXO store's database under the store, the way a dropped
+// connection pool leaves database/sql: every later call fails with a bare driver error.
+func closeSQLDatabase(t *testing.T, stack *legacyValidationStack) {
+	t.Helper()
+
+	store, ok := stack.utxos.(*utxosql.Store)
+	require.True(t, ok, "fixture: the row runs on the SQL UTXO store")
+	require.NoError(t, store.RawDB().Close())
+}
+
+// failAerospikeCreates makes the server refuse every create batch as out of memory, a failure that
+// is not in doubt, and passes every other batch to the real client.
+func failAerospikeCreates(t *testing.T, stack *legacyValidationStack) {
+	t.Helper()
+
+	store, ok := stack.utxos.(*utxoaerospike.Store)
+	require.True(t, ok, "fixture: the row runs on the Aerospike UTXO store")
+
+	client := store.GetClient()
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, record := range records {
+			if write, isWrite := record.(*aerospike.BatchWrite); isWrite && write.Policy != nil && write.Policy.RecordExistsAction == aerospike.CREATE_ONLY {
+				return &aerospike.AerospikeError{ResultCode: types.SERVER_MEM_ERROR}
+			}
+		}
+
+		return client.BatchOperate(policy, records)
+	})
+	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+}
+
+// TestParkedBlockCommit_APassingFaultKeepsTheBlockAndThePeer is the fault-by-route matrix. A
+// passing store fault says nothing about the block, so the parked block must stay parked, unmarked,
+// with its peer neither sent a reject nor dropped, on every route and again while the fault lasts.
+func TestParkedBlockCommit_APassingFaultKeepsTheBlockAndThePeer(t *testing.T) {
+	for _, row := range []passingFaultRow{
+		{name: "sql database closed, full validation", route: seamRoute{}, inject: closeSQLDatabase},
+		{name: "sql database closed, quick validation reading parents", route: seamRoute{quick: true}, inject: closeSQLDatabase},
+		{name: "sql database closed, quick validation outpoint-only", route: seamRoute{quick: true, outpointOnly: true}, inject: closeSQLDatabase},
+		{name: "aerospike create out of memory, full validation", route: seamRoute{aerospike: true}, inject: failAerospikeCreates},
+		{name: "aerospike create out of memory, quick validation reading parents", route: seamRoute{quick: true, aerospike: true}, inject: failAerospikeCreates},
+		{name: "aerospike create out of memory, quick validation outpoint-only", route: seamRoute{quick: true, outpointOnly: true, aerospike: true}, inject: failAerospikeCreates},
+		{name: "block assembly behind, quick validation", commitErr: blockAssemblyGate{quickValidate: true}},
+		{name: "block assembly behind, below the checkpoint with quick validation off", commitErr: blockAssemblyGate{}},
+		{name: "block assembly behind, above the checkpoint", commitErr: blockAssemblyGate{quickValidate: true, aboveCheckpoint: true}},
+	} {
+		t.Run(row.name, func(t *testing.T) { runPassingFaultRow(t, row) })
+	}
+}
+
+// runPassingFaultRow parks the seam block on row's route, injects row's fault, commits the parked
+// block through the drain's own commit twice with the fault still there, and checks after each
+// attempt that the block is kept and nobody is blamed.
+func runPassingFaultRow(t *testing.T, row passingFaultRow) {
+	t.Helper()
+
+	cfg := newSettingsForSeam(t, row.route)
+	f := newSeamFixture(t, cfg)
+	cfg.params.Checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: &f.hash}}
+
+	var stack *legacyValidationStack
+	if row.route.aerospike {
+		stack = newLegacyValidationStack(t, cfg.settings, openSeamAerospike(t, cfg.settings))
+	} else {
+		stack = newLegacyValidationStack(t, cfg.settings)
+	}
+
+	for _, parent := range f.parents {
+		_, _, err := stack.utxos.SpendAndCreate(stack.ctx, parent, 0, utxo.WithCreateOnly(),
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: model.GenesisBlockID, BlockHeight: 0}),
+			utxo.WithSkipExtendedInputs(true))
+		require.NoError(t, err)
+	}
+
+	sm := newLegacySyncManager(t, stack, cfg.settings, cfg.params)
+	require.True(t, sm.headerCache.Fill(*cfg.params.GenesisHash, 1, []*wire.BlockHeader{&f.block.MsgBlock().Header}))
+	require.Equal(t, row.route.quick, sm.unifiedRoute(1), "fixture: the settings select the route the row names")
+
+	body := blockBodyBytes(t, f.block)
+	converted, err := sm.pipelineBlockSink(f.hash, &f.block.MsgBlock().Header, bytes.NewReader(body), sinkPayloadLen(body))
+	require.NoError(t, err)
+	require.True(t, converted)
+
+	// The on-disk handler's half: the written record joins the park's index.
+	require.True(t, sm.blockPark.AdoptWritten(parkedBlock{hash: f.hash, prevBlock: *cfg.params.GenesisHash, height: 1}))
+
+	// A live peer delivered the block, so a reject or a drop has somewhere to go.
+	peer, _, rec := connectRecordingPeer(t, 90, 1)
+
+	var commitErr error
+	if row.inject != nil {
+		row.inject(t, stack)
+	} else {
+		commitErr = handleBlockWithBlockAssemblyBehind(t, row.commitErr)
+		require.Contains(t, commitErr.Error(), "block assembly is behind", "fixture: the wait gave up")
+	}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		entry, ok := sm.blockPark.Take(f.hash)
+		require.True(t, ok, "attempt %d: the block is parked before the commit", attempt)
+
+		entry.peer = peer
+
+		if commitErr != nil {
+			require.False(t, sm.parkedBlockFailed(entry, commitErr), "attempt %d: the commit fails while the fault lasts", attempt)
+		} else {
+			require.False(t, sm.commitParkedBlock(entry), "attempt %d: the commit fails while the fault lasts", attempt)
+		}
+
+		_, failed := sm.recentlyFailedBlocks.Get(f.hash)
+		got := passingFaultOutcome{
+			Parked:       sm.blockPark.Has(f.hash),
+			MarkedFailed: failed,
+			Rejected:     rejectSent(t, peer, rec, f.hash),
+			PeerDropped:  !peer.Connected(),
+		}
+
+		require.Equal(t, passingFaultOutcome{Parked: true}, got, "attempt %d: a passing fault keeps the block and blames nobody", attempt)
+	}
+}
+
+// passingFaultOutcome is what a failed commit did to the block and its peer, compared whole so a
+// failure names every column that went wrong.
+type passingFaultOutcome struct {
+	Parked, MarkedFailed, Rejected, PeerDropped bool
+}
+
+// rejectSent reports whether peer was sent a reject for hash. The reject is queued, not written,
+// so a getdata is queued behind it and awaited first: one connection delivers in order.
+func rejectSent(t *testing.T, peer *peerpkg.Peer, rec *peerMsgRecorder, hash chainhash.Hash) bool {
+	t.Helper()
+
+	if !peer.Connected() {
+		return rec.wasRejected(hash)
+	}
+
+	before := rec.getDataCount()
+	marker := chainhash.HashH([]byte("no-reject-marker"))
+	getData := wire.NewMsgGetData()
+	require.NoError(t, getData.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &marker)))
+	peer.QueueMessage(getData, nil)
+
+	require.Eventually(t, func() bool { return rec.getDataCount() > before }, 5*time.Second, 5*time.Millisecond,
+		"the marker getdata must reach the remote end")
+
+	return rec.wasRejected(hash)
 }

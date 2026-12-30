@@ -39,6 +39,7 @@ import (
 type Interface interface {
 	Health(ctx context.Context, checkLiveness bool) (int, string, error)
 	GetTxMeta(ctx context.Context, hash *chainhash.Hash) (*meta.Data, error)
+	GetTxMetaPlaced(ctx context.Context, hash *chainhash.Hash) (*meta.Data, bool, error)
 	GetTransaction(ctx context.Context, hash *chainhash.Hash) ([]byte, error)
 	GetBlockStats(ctx context.Context) (*model.BlockStats, error)
 	GetBlockGraphData(ctx context.Context, periodMillis uint64) (*model.BlockDataPoints, error)

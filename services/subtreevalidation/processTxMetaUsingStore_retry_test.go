@@ -106,7 +106,7 @@ func TestProcessTxMetaUsingStore_RetriesTransientStorageError(t *testing.T) {
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	missed, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	missed, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.NoError(t, err, "a transient storage error must be retried, not turned into a block-validation verdict")
 	require.Equal(t, 0, missed)
 	require.Equal(t, 3, store.callCount(), "expected 2 failed attempts followed by a successful one")
@@ -133,7 +133,7 @@ func TestProcessTxMetaUsingStore_GivesUpAfterRetryLimit(t *testing.T) {
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrStorageError), "the storage cause must survive wrapping, got: %v", err)
 	require.Equal(t, 3, store.callCount(), "expected the initial attempt plus 2 retries")
@@ -150,7 +150,7 @@ func TestProcessTxMetaUsingStore_DoesNotRetryNonRetryableError(t *testing.T) {
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.Error(t, err)
 	require.Equal(t, 1, store.callCount(), "a non-retryable error must not be retried")
 }
@@ -177,7 +177,7 @@ func TestProcessTxMetaUsingStore_StopsRetryingOnContextCancel(t *testing.T) {
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	_, err := server.processTxMetaUsingStore(ctx, hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(ctx, hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.Error(t, err)
 	require.Less(t, store.callCount(), 100, "retries must stop once the context is cancelled")
 }
@@ -196,7 +196,7 @@ func TestProcessTxMetaUsingStore_NegativeRetryCountIsBounded(t *testing.T) {
 
 		hashes, metaSlice := retryTestHashes(4)
 
-		_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, true, false, false)
+		_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 		require.Error(t, err)
 		require.Equal(t, 1, store.callCount(), "a negative retry count (%d) must clamp to no retries, not infinite ones", retries)
 	}
@@ -212,7 +212,7 @@ func TestProcessTxMetaUsingStore_ZeroRetriesMakesOneAttempt(t *testing.T) {
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.Error(t, err)
 	require.Equal(t, 1, store.callCount(), "retries=0 must make exactly one attempt")
 }
@@ -238,7 +238,7 @@ func TestProcessTxMetaUsingStore_CancelledContextIsNotAStorageError(t *testing.T
 
 	hashes, metaSlice := retryTestHashes(4)
 
-	_, err := server.processTxMetaUsingStore(ctx, hashes, metaSlice, map[uint32]bool{}, true, false, false)
+	_, err := server.processTxMetaUsingStore(ctx, hashes, metaSlice, map[uint32]bool{}, nil, true, false, false)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrContextCanceled), "a cancelled context must surface as a context error, got: %v", err)
 	require.False(t, errors.Is(err, errors.ErrStorageError), "a cancelled context must not be reported as a storage fault, got: %v", err)
@@ -290,7 +290,7 @@ func TestProcessTxMetaUsingStore_UnbatchedRetriesTransientStorageError(t *testin
 
 	hashes, metaSlice := retryTestHashes(1)
 
-	missed, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, false, false, false)
+	missed, err := server.processTxMetaUsingStore(context.Background(), hashes, metaSlice, map[uint32]bool{}, nil, false, false, false)
 	require.NoError(t, err, "a transient storage error must be retried on the unbatched path too")
 	require.Equal(t, 0, missed)
 	require.True(t, metaSlice[0].isSet)
