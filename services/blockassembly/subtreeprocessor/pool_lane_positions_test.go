@@ -1114,15 +1114,19 @@ func TestMovedBackLanePositionsMatchTheTxsOneForOne(t *testing.T) {
 
 	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}}
 	at := func(own uint64) lane.TxPositions { return lane.TxPositions{Own: own, Parents: []uint64{own + 100}} }
-	files := [][]lane.TxPositions{{{}, at(11), at(12)}, {at(13), at(14)}} // the first is the coinbase's
-	dropped := map[int]struct{}{1: {}}                                    // the tx at 12
+	files := func() [][]lane.TxPositions {
+		return [][]lane.TxPositions{{{}, at(11), at(12)}, {at(13), at(14)}} // the first is the coinbase's
+	}
+	dropped := map[int]struct{}{1: {}} // the tx at 12
 
-	got, err := stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, 3), files, dropped)
+	read := files()
+	got, err := stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, 3), read, dropped)
 	require.NoError(t, err)
 	require.Equal(t, []lane.TxPositions{at(11), at(13), at(14)}, got)
+	require.Equal(t, make([][]lane.TxPositions, 2), read, "the files' slices are released once copied")
 
 	for _, txs := range []int{2, 4} {
-		_, err = stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, txs), files, dropped)
+		_, err = stp.movedBackLanePositions(t.Context(), block, make([]chainhash.Hash, txs), files(), dropped)
 		require.ErrorContains(t, err, "lane positions for")
 	}
 }

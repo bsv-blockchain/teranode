@@ -8272,7 +8272,8 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 // returns to block assembly: at utxostore_laneMigration lanes from filePositions, the positions its
 // subtrees' files hold, and below lanes as lanePositionsFromUtxoStore does. hashes are the nodes of
 // those subtrees in order, without the coinbase and the nodes at droppedAt, which counts from the
-// first node after the coinbase.
+// first node after the coinbase. Each entry of filePositions is set to nil once copied, so the
+// files' slices are not held while the txs go back into the pool.
 //
 // It is a pass of its own because the checks, made in the bulk build's loops, slowed a move-back on
 // a disk tx map with lanes off.
@@ -8297,6 +8298,8 @@ func (stp *SubtreeProcessor) movedBackLanePositions(ctx context.Context, block *
 				positions = append(positions, position)
 			}
 		}
+
+		filePositions[idx] = nil
 	}
 
 	if len(positions) != len(hashes) {
