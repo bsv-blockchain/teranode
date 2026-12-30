@@ -51,6 +51,8 @@
 | AllowRetentionBelowReorgDepth | bool | false | utxostore_allowRetentionBelowReorgDepth | utxoset - start even when the spend journal retention is below 100 blocks or the stamp depth below twice the coinbase maturity; logs a warning per lowered value; retention must still be at least 2. Every store at utxostore_laneMigration shadow or later - the lane depth (index fold, floor anchor, pruner lane rule) is the retention, when above 0, instead of at least the coinbase maturity; a process running a lane reader warns once at start when that lowers it; set it the same in every service context, the blockchain service's included |
 | RetainWindowsIndefinitely | bool | false | utxostore_retainWindowsIndefinitely | utxoset only - keep every tx_mined and undo partition instead of dropping them past retention; the stamp still runs, and the disk grows without bound |
 | NettedBelowWorkers | int | 16 | utxostore_nettedBelowWorkers | utxoset only - chunks of a list that the below-checkpoint netted write runs at once, each one database transaction; at most half of the pool's connections are used, whatever the value |
+| PackedSQLPartitions | int | 64 | utxostore_packedsql_partitions | packedsql only - hash partitions for `packed_txs` and `packed_tx_pages`; **CRITICAL** - stamped into `packed_meta` at first start and never changeable afterwards (a mismatch fails startup) |
+| PackedSQLPageSize | int | 64 | utxostore_packedsql_pageSize | packedsql only - output slots per row page; outputs past it overflow into `packed_tx_pages`; **CRITICAL** - stamped into `packed_meta` at first start and never changeable afterwards (a mismatch fails startup) |
 | ConflictingChildrenMaxNodes | int | 100000 | utxostore_conflictingChildrenMaxNodes | Fail-closed node budget per root of a conflicting-descendant walk (<=0 = unlimited). Subtree validation walks a block's conflicting transactions as one batch from N roots (the transactions and their counter-spenders) and allows N × this budget: the old aggregate bound of N separate walks. Worst case, the visited set reaches N × this budget entries, and a single runaway cone fails after N × this budget reads rather than this budget. A walk that stops on the budget still rejects the block with `TX_INVALID` if it already reached a counter-conflicting transaction (a conflicting transaction, a counter-spender or a counter-spender's descendant) mined on the candidate chain; the conflicting transactions' own descendants are only checked for frozen outputs. Otherwise the block fails with `UTXO_WALK_LIMIT_EXCEEDED` and is retried |
 
 ### PostgreSQL Connection Pool (PostgresPool)
@@ -165,6 +167,14 @@ utxostore_dbTimeoutDuration = "60s"
 ```text
 utxostore = "aerospike://host:3000/namespace"
 utxostore_spendBatcherSize = 200
+```
+
+### packedsql Store
+
+```text
+utxostore = "packedsql://user:pass@host:5432/db"
+utxostore_packedsql_partitions = 64
+utxostore_packedsql_pageSize = 64
 ```
 
 ### SQLite Store
