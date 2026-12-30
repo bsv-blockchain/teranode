@@ -167,6 +167,7 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 	req := NewSubtreeRequest{
 		Subtree:          st,
 		ParentTxMap:      stp.currentTxMap,
+		parents:          stp.holdParentTxMap(stp.currentTxMap),
 		superseded:       stp.supersedeToken(),
 		DeletedTxs:       stp.deletedTxs,
 		SkipNotification: true,

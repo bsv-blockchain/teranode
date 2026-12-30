@@ -42,14 +42,16 @@ import (
 // Lifetime: no method hands out arena bytes. Every read copies the record under
 // the bucket lock, into a fresh TxInpoints (Get), into the caller's buffer
 // (AppendSerialized, AppendMetaInpoints) or into another map (MoveTo,
-// MoveBucketFrom). The owner clears a half only when it is retired, but a reader
-// that captured the half (the subtree meta builder runs on its own goroutine) can
-// still be running; with the copy under the lock such a reader sees either the
-// whole record or a miss, exactly as it did when Clear emptied the swiss maps of
-// pointers. It never sees reused bytes of another record.
+// MoveBucketFrom). The owner clears a half only when it is retired, and while
+// store requests hold it (tx_map_readers.go) only when it needs the half again.
+// A reader that captured the half (the subtree meta builder runs on its own
+// goroutine) can then still be running; with the copy under the lock such a
+// reader sees either the whole record or a miss. It never sees reused bytes of
+// another record.
 type SplitTxInpointsMap struct {
 	buckets     []txInpointsBucket
 	nrOfBuckets uint16
+	readers     txMapReaders
 }
 
 type txInpointsBucket struct {
@@ -609,6 +611,16 @@ func (s *SplitTxInpointsMap) MoveBucketFromAt(src *SplitTxInpointsMap, bucket ui
 // Each bucket keeps only how many bytes it used, to size the next fill's first
 // chunk (see txInpointsBucket.hint).
 func (s *SplitTxInpointsMap) Clear() {
+	s.readers.op.Lock()
+	defer s.readers.op.Unlock()
+
+	s.clearLocked()
+}
+
+// clearLocked is Clear for a caller that holds readers.op.
+func (s *SplitTxInpointsMap) clearLocked() {
+	s.readers.endLocked()
+
 	for i := range s.buckets {
 		b := &s.buckets[i]
 

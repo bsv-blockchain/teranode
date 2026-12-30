@@ -174,7 +174,7 @@ func TestResetSubtreeState_DiskTxMap_ReorgKeepsCapturedMapReadable(t *testing.T)
 	require.NotEmpty(t, stp.diskTxMapRetired,
 		"every map displaced after the anchor must be retired for closing")
 
-	stp.closeRetiredDiskTxMaps()
+	stp.closeRetiredDiskTxMaps(false)
 	require.Empty(t, stp.diskTxMapRetired)
 	requireSameMap(t, originalCurrentTxMap, stp.diskTxMapAnchor,
 		"closing the retired maps must not take the anchor with them")

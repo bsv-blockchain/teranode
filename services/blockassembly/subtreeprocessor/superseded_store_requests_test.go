@@ -66,7 +66,8 @@ func TestResetSupersedesStoreRequestsBeforeClearingTheTxMap(t *testing.T) {
 	require.True(t, observer.supersededAtClear, "the request must already be superseded when currentTxMap is cleared")
 }
 
-// Every place that makes a store request stamps it with the current token, so a reset supersedes it.
+// A store request is stamped with the current token, so a reset supersedes it, and claims the tx map
+// it carries, so the map keeps its entries for the request's meta build.
 func TestSupersedeStoreRequests_EveryRequestSiteIsStamped(t *testing.T) {
 	t.Parallel()
 
@@ -175,6 +176,7 @@ func TestSupersedeStoreRequests_EveryRequestSiteIsStamped(t *testing.T) {
 			select {
 			case req := <-first:
 				require.False(t, req.Superseded(), "a request of the current state is not superseded")
+				require.NotNil(t, req.parents, "the request does not claim the tx map it carries")
 
 				stp.supersedeStoreRequests()
 

@@ -23,7 +23,7 @@ func (stp *SubtreeProcessor) announceDeferredReorgDrain() {
 
 	var snapshot *afterBlockSnapshot
 	if data := stp.incompleteSubtreeSnapshot(); data != nil {
-		snapshot = &afterBlockSnapshot{data: data, parentTxMap: stp.currentTxMap}
+		snapshot = stp.newAfterBlockSnapshot(data)
 	}
 
 	stp.afterBlockMiningData.Store(snapshot)

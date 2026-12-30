@@ -557,12 +557,19 @@ func TestHandleMoveForwardRequest_ServesLeftoverSnapshotDuringDrain(t *testing.T
 
 	var incompleteStored atomic.Int32
 
+	snapshotRequests := make(chan NewSubtreeRequest, 1)
+
 	go func() {
 		for req := range newSubtreeChan {
 			if req.Subtree != nil && req.Subtree.IsComplete() {
 				<-gate
 			} else {
 				incompleteStored.Add(1)
+
+				select {
+				case snapshotRequests <- req:
+				default:
+				}
 			}
 
 			if req.ErrChan != nil {
@@ -636,6 +643,11 @@ func TestHandleMoveForwardRequest_ServesLeftoverSnapshotDuringDrain(t *testing.T
 	releaseOnce.Do(func() { close(releaseDrain) })
 	gateOnce.Do(func() { close(gate) })
 	handlerDone.Wait()
+
+	// the snapshot's store has not ended, so emptying the map it was taken over supersedes it
+	snapshot := <-snapshotRequests
+	snapshot.ParentTxMap.Clear()
+	require.True(t, snapshot.Superseded(), "the snapshot's request does not claim the tx map it carries")
 }
 
 // TestStartLoop_NextRequestWaitsForDeferredDrain pins the ordering the
