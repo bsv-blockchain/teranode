@@ -27,7 +27,8 @@ type Options struct {
 
 	// ForceDeep allows rewinds deeper than the coinbase maturity window
 	// (100 blocks). Dangerous because removeCoinbaseUtxos may find children
-	// mined on surviving blocks.
+	// mined on surviving blocks. No effect at utxostore_laneMigration lanes,
+	// where the limit is the lower of the lane depth and 99 blocks.
 	ForceDeep bool
 
 	// Verify enables Phase 4 post-rewind consistency checks.

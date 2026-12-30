@@ -308,24 +308,62 @@ func TestDecorateFromUTXOTable(t *testing.T) {
 	require.Equal(t, parent.Outputs[0].LockingScript.String(), child.Inputs[0].PreviousTxScript.String(),
 		"the decorated script must be the parent's actual locking script")
 
-	// and once spent, the row is gone -- decorate must say so rather than inventing an answer
-	spent := bt.NewTx()
-	require.NoError(t, spent.FromUTXOs(&bt.UTXO{
-		TxIDHash: parent.TxIDChainHash(), Vout: 0,
-		LockingScript: parent.Outputs[0].LockingScript, Satoshis: parent.Outputs[0].Satoshis,
-	}))
+	// Once spent, the row is gone. Another transaction naming the coin is told it is not there.
+	spent := spendOutput(t, parent, 0, 0)
 	_, err = spendOnly(ctx, s, spent, 200)
 	require.NoError(t, err)
 
-	orphan := bt.NewTx()
-	require.NoError(t, orphan.FromUTXOs(&bt.UTXO{
-		TxIDHash: parent.TxIDChainHash(), Vout: 0,
-		LockingScript: parent.Outputs[0].LockingScript, Satoshis: parent.Outputs[0].Satoshis,
-	}))
+	orphan := spendOutput(t, parent, 0, 1)
 	orphan.Inputs[0].PreviousTxScript = nil
 
-	require.Error(t, s.PreviousOutputsDecorate(ctx, orphan),
-		"a spent parent has no UTXO row and decorate must not fabricate one")
+	require.ErrorIs(t, s.PreviousOutputsDecorate(ctx, orphan), errors.ErrTxNotFound,
+		"a coin another transaction spent must not be decorated")
+	require.Nil(t, orphan.Inputs[0].PreviousTxScript)
+
+	// The transaction that spent it reads that input back from the undo copy, beside an input whose
+	// coin is live. The batch call, which block validation makes, still answers not found.
+	other := mkTx(t, 1, 8888)
+	_, err = s.Create(ctx, other, 100)
+	require.NoError(t, err)
+
+	third := mkTx(t, 1, 9999)
+	_, err = s.Create(ctx, third, 100)
+	require.NoError(t, err)
+
+	both := spendOutput(t, other, 0, 1)
+	require.NoError(t, both.FromUTXOs(&bt.UTXO{
+		TxIDHash: third.TxIDChainHash(), Vout: 0,
+		LockingScript: third.Outputs[0].LockingScript, Satoshis: third.Outputs[0].Satoshis,
+	}))
+	_, err = spendOnly(ctx, s, both, 200)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, []*utxo.Spend{{
+		TxID: third.TxIDChainHash(), Vout: 0, SpendingData: spend.NewSpendingData(both.TxIDChainHash(), 1),
+	}}))
+
+	strip := func() {
+		for _, in := range both.Inputs {
+			in.PreviousTxScript = nil
+			in.PreviousTxSatoshis = 0
+		}
+	}
+
+	strip()
+	require.ErrorIs(t, s.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{both}), errors.ErrTxNotFound)
+
+	strip()
+	require.NoError(t, s.PreviousOutputsDecorate(ctx, both))
+
+	for i, want := range []*bt.Output{other.Outputs[0], third.Outputs[0]} {
+		require.Equal(t, want.Satoshis, both.Inputs[i].PreviousTxSatoshis)
+		require.NotNil(t, both.Inputs[i].PreviousTxScript)
+		require.Equal(t, want.LockingScript.String(), both.Inputs[i].PreviousTxScript.String())
+	}
+
+	// An own-spent input does not make up for one that nothing holds.
+	require.NoError(t, s.Delete(ctx, third.TxIDChainHash()))
+	strip()
+	require.ErrorIs(t, s.PreviousOutputsDecorate(ctx, both), errors.ErrTxNotFound)
 }
 
 // TestSpendAndCreateAtomic covers the contract PR 1326 introduces, and the property that

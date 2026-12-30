@@ -67,12 +67,22 @@ DELETE FROM tx_mined m
 // than an error, because a rewind re-run after a crash must not fail on the work it already
 // did.
 func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {
-	if len(removals) == 0 {
+	parents, children := conflictChildKeys(removals)
+	if len(parents) == 0 {
 		return nil
 	}
 
-	parents := make([][]byte, 0, len(removals))
-	children := make([][]byte, 0, len(removals))
+	if _, err := s.pool.Exec(ctx, removeConflictingChildrenSQL, parents, children); err != nil {
+		return errors.NewStorageError("[utxoset][RemoveFromConflictingChildren]", err)
+	}
+
+	return nil
+}
+
+// conflictChildKeys turns removals into removeConflictingChildrenSQL's two arrays.
+func conflictChildKeys(removals []utxo.ConflictingChildRemoval) (parents, children [][]byte) {
+	parents = make([][]byte, 0, len(removals))
+	children = make([][]byte, 0, len(removals))
 
 	for _, r := range removals {
 		if r.ParentHash == nil || r.ChildHash == nil {
@@ -83,15 +93,7 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 		children = append(children, r.ChildHash[:])
 	}
 
-	if len(parents) == 0 {
-		return nil
-	}
-
-	if _, err := s.pool.Exec(ctx, removeConflictingChildrenSQL, parents, children); err != nil {
-		return errors.NewStorageError("[utxoset][RemoveFromConflictingChildren]", err)
-	}
-
-	return nil
+	return parents, children
 }
 
 // RemoveBlockIDs makes transactions stop claiming blocks the caller has rewound.

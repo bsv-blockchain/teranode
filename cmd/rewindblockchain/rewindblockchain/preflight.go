@@ -6,11 +6,17 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
+
+// laneIndexWait bounds the wait for the lane index's first load at lanes.
+const laneIndexWait = 2 * time.Minute
 
 // preflightResult holds everything the phases need to know up-front.
 type preflightResult struct {
@@ -26,6 +32,12 @@ type preflightResult struct {
 	// refuses to raise it; Phase 4 asserts it never went up.
 	persisterHeight      uint32
 	persisterHeightKnown bool
+
+	// judge answers, at utxostore_laneMigration lanes, whether the chain ending at the target mined
+	// a lane position; nil below lanes.
+	judge *lanereader.ParentJudge
+	// forkJudges answer the same for the fork chains the rewind keeps (loadForkJudges).
+	forkJudges []*lanereader.ParentJudge
 }
 
 // blockToDelete is one row from the enumeration query, preserving processing
@@ -73,8 +85,9 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		return nil, errors.NewProcessingError("current tip %d is below requested target %d; refusing", tip, target)
 	}
 
-	// 4. Depth guard.
-	if tip-target > coinbaseMaturity && !e.opts.ForceDeep {
+	// 4. Depth guard. At lanes step 6-. sets a stricter limit with no override.
+	lanes := e.settings != nil && e.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+	if !lanes && tip-target > coinbaseMaturity && !e.opts.ForceDeep {
 		return nil, errors.NewProcessingError("rewind depth %d exceeds coinbase maturity (%d); pass --force-deep to override", tip-target, coinbaseMaturity)
 	}
 
@@ -130,6 +143,17 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 		persisterHeightKnown: persisterHeightKnown,
 	}
 
+	// 6-. At lanes, a depth limit with no override.
+	if err = e.refuseBeyondLaneRewindDepth(ctx, res); err != nil {
+		return nil, err
+	}
+
+	// 6a. At lanes the lane rows say which transactions survive. They are loaded before phase 0
+	// writes anything, and in a dry run too.
+	if err = e.loadLaneJudge(ctx, res); err != nil {
+		return nil, err
+	}
+
 	// 6b. A transaction whose parents' spends cannot be undone stops the run here, before phase 0
 	// writes anything, and in a dry run too.
 	if err = e.refuseUnrecordedInputs(ctx, res); err != nil {
@@ -144,6 +168,181 @@ func (e *env) preflight(ctx context.Context) (*preflightResult, error) {
 	}
 
 	return res, nil
+}
+
+// refuseBeyondLaneRewindDepth refuses, at utxostore_laneMigration lanes and with no override, a
+// rewind of more blocks below the highest stored one than the lower of the lane depth and 99 (within
+// 99 nothing kept can have spent a removed coinbase), and a target below the newest stored lane
+// floor's anchor: the pruner deletes a spent record only once its spender is the lane depth deep,
+// where the floors are anchored. The anchor check is only as recent as the newest floor: a run's
+// floors can land after its deletes, a failed run stores none, and a late lane row deletes floors at
+// and above its block.
+func (e *env) refuseBeyondLaneRewindDepth(ctx context.Context, pf *preflightResult) error {
+	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	highest := pf.tip
+	for _, block := range pf.deleteList {
+		highest = max(highest, block.height)
+	}
+
+	laneDepth := e.settings.LaneDepth()
+	limit := min(laneDepth, coinbaseMaturity-1)
+
+	if depth := highest - pf.target; depth > limit {
+		return errors.NewProcessingError("rewind depth %d (highest stored block %d, target %d) exceeds the limit of %d blocks at utxostore_laneMigration lanes, the lower of the lane depth %d and %d; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+			depth, highest, pf.target, limit, laneDepth, coinbaseMaturity-1)
+	}
+
+	floors, err := e.blockchainStore.NewestLaneFloors(ctx, highest+1)
+	if err != nil {
+		return errors.NewStorageError("could not read the newest lane floors; nothing was changed", err)
+	}
+
+	var anchor uint32
+	for _, floor := range floors {
+		anchor = max(anchor, floor.AnchorHeight)
+	}
+
+	if pf.target < anchor {
+		return errors.NewProcessingError("target %d is below the newest lane floor anchor %d at utxostore_laneMigration lanes: the pruner may already have deleted spent transactions in the blocks above it; nothing was changed; --force-deep does not apply at lanes, to go deeper reseed or resync the node",
+			pf.target, anchor)
+	}
+
+	return nil
+}
+
+// targetSource is a blockchain store that answers header and meta, the target block's, as the best
+// block.
+type targetSource struct {
+	lanereader.Source
+
+	header *model.BlockHeader
+	meta   *model.BlockHeaderMeta
+}
+
+func (s targetSource) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	return s.header, s.meta, nil
+}
+
+// loadLaneJudge sets pf.judge and pf.forkJudges at utxostore_laneMigration lanes, on the chain
+// ending at the target and on the surviving forks: on the tip's chain a transaction mined only in a
+// rewound block would read as mined. The lane reader it starts takes the target as its best block,
+// not the tip.
+func (e *env) loadLaneJudge(ctx context.Context, pf *preflightResult) error {
+	if e.settings == nil || !e.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
+	header, headerMeta, err := e.blockchainStore.GetBlockHeader(ctx, pf.targetHash)
+	if err != nil {
+		return errors.NewStorageError("could not read the header of the target block %s; nothing was changed", pf.targetHash.String(), err)
+	}
+
+	reader := lanereader.Start(ctx, e.logger, e.settings, targetSource{Source: e.blockchainStore, header: header, meta: headerMeta})
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneIndexWait)
+	defer cancel()
+
+	for reader.Snapshot() == nil {
+		select {
+		case <-waitCtx.Done():
+			return errors.NewServiceUnavailableError("the lane index did not load within %s; nothing was changed", laneIndexWait)
+		case <-time.After(time.Second):
+		}
+	}
+
+	judge := reader.ParentJudge(ctx, *pf.targetHash)
+
+	// A judge that can answer "not mined" for no position would stop the rewind after phase 0.
+	if reason := judge.Unjudgeable(); reason != "" {
+		return errors.NewProcessingError("the lane index cannot tell what the chain ending at the target block %s (height %d) did not mine (%s); nothing was changed",
+			pf.targetHash.String(), pf.target, reason)
+	}
+
+	pf.judge = judge
+
+	return e.loadForkJudges(ctx, pf, reader)
+}
+
+// loadForkJudges adds a judge for the chain of each valid fork block in the window, above the lane
+// depth below the target and at most the target's height, that no other such block builds on and
+// whose parents lead through such blocks to the target's chain at or above the window's lower
+// height. A chain that leaves the window without meeting the target's chain joins it below that
+// height, so switching to it would be a reorg deeper than the lane depth: it gets no judge.
+func (e *env) loadForkJudges(ctx context.Context, pf *preflightResult, reader *lanereader.Reader) error {
+	var low uint32
+	if depth := e.settings.LaneDepth(); pf.target > depth {
+		low = pf.target - depth
+	}
+
+	refs, err := e.blockchainStore.ListBlockRefsAboveHeight(ctx, low)
+	if err != nil {
+		return errors.NewStorageError("could not list the blocks above height %d; nothing was changed", low, err)
+	}
+
+	// The target's chain from the target down to low, both included.
+	headers, _, err := e.blockchainStore.GetBlockHeaders(ctx, pf.targetHash, uint64(pf.target-low)+1)
+	if err != nil {
+		return errors.NewStorageError("could not read the target's chain; nothing was changed", err)
+	}
+
+	onTargetChain := make(map[chainhash.Hash]bool, len(headers))
+	for _, header := range headers {
+		onTargetChain[*header.Hash()] = true
+	}
+
+	var forks []model.BlockRef
+
+	parents := make(map[chainhash.Hash]chainhash.Hash)
+	builtOn := make(map[chainhash.Hash]bool)
+
+	for _, ref := range refs {
+		if ref.Height > pf.target || onTargetChain[*ref.Hash] {
+			continue
+		}
+
+		header, headerMeta, err := e.blockchainStore.GetBlockHeader(ctx, ref.Hash)
+		if err != nil {
+			return errors.NewStorageError("could not read the header of block %s; nothing was changed", ref.Hash.String(), err)
+		}
+
+		// An invalid block's transactions get no mined write below lanes either.
+		if headerMeta.Invalid {
+			continue
+		}
+
+		forks = append(forks, ref)
+		parents[*ref.Hash] = *header.HashPrevBlock
+		builtOn[*header.HashPrevBlock] = true
+	}
+
+	for _, fork := range forks {
+		if builtOn[*fork.Hash] {
+			continue
+		}
+
+		// Down the fork blocks of the window to the first block that is not one.
+		below := parents[*fork.Hash]
+		for next, inWindow := parents[below]; inWindow; next, inWindow = parents[below] {
+			below = next
+		}
+
+		if !onTargetChain[below] {
+			continue
+		}
+
+		judge := reader.ParentJudge(ctx, *fork.Hash)
+		if reason := judge.Unjudgeable(); reason != "" {
+			return errors.NewProcessingError("the lane index cannot tell what the chain ending at the fork block %s (height %d), which the rewind keeps, did not mine (%s); nothing was changed",
+				fork.Hash.String(), fork.Height, reason)
+		}
+
+		pf.forkJudges = append(pf.forkJudges, judge)
+	}
+
+	return nil
 }
 
 // refuseBelowStampBoundary refuses a target that would leave the highest stamped height less

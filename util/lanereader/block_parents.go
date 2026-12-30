@@ -147,6 +147,24 @@ func (j *ParentJudge) LoadFailed() bool {
 	return j.loaded.Load() && j.view == nil
 }
 
+// Unjudgeable loads the chain and names why the judge can answer "not mined" for no position on it:
+// the chain did not load, the floors do not hold on it, or a block of it holds no rows. It is empty
+// when none of those holds; a single position can still be unjudged (Place).
+func (j *ParentJudge) Unjudgeable() string {
+	j.load()
+
+	switch {
+	case j.view == nil:
+		return j.noView
+	case !j.view.FloorValid():
+		return KindNotLoaded
+	case j.rowless > 0:
+		return KindNoRows
+	}
+
+	return ""
+}
+
 // Parent is the block hash whose chain the judge holds.
 func (j *ParentJudge) Parent() chainhash.Hash { return j.parent }
 
@@ -162,6 +180,29 @@ func (j *ParentJudge) Place(pos uint64) Placement {
 
 	p := j.r.place(j.view, pos)
 	p.Rowless = !p.Mined && p.Unjudged == "" && j.rowless > 0
+
+	return p
+}
+
+// PlaceWait is Place for a caller that may wait, such as a one-shot command: while pos needs a
+// spilled row the lookup queued (ViaUnread), it waits for the queued reads and asks again, at most
+// three times, and stops early when ctx ends. A row that landed since the first answer is asked
+// about once more, without a wait.
+func (j *ParentJudge) PlaceWait(ctx context.Context, pos uint64) Placement {
+	p := j.Place(pos)
+
+	for i := 0; i < 3 && p.Unjudged != "" && j.view != nil && j.r.over != nil; i++ {
+		unread := j.view.Lookup(pos).Via == lane.ViaUnread
+		if unread && j.r.over.Wait(ctx) != nil {
+			break
+		}
+
+		p = j.Place(pos)
+
+		if !unread {
+			break
+		}
+	}
 
 	return p
 }

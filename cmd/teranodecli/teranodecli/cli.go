@@ -746,7 +746,7 @@ func registerRewindFlags(fs *flag.FlagSet) *rewindFlags {
 		dryRun:       fs.Bool("dry-run", false, "Log actions but do not modify any store"),
 		assumeYes:    fs.Bool("assume-yes", false, "Skip interactive confirmation prompt"),
 		forceNotIdle: fs.Bool("force-not-idle", false, "Proceed even if FSM is not IDLE (DANGEROUS)"),
-		forceDeep:    fs.Bool("force-deep", false, "Allow rewind deeper than 100 blocks (coinbase-maturity risk)"),
+		forceDeep:    fs.Bool("force-deep", false, "Allow rewind deeper than 100 blocks (coinbase-maturity risk); no effect at utxostore_laneMigration lanes (limit: lower of lane depth and 99)"),
 		verify:       fs.Bool("verify", false, "Run post-rewind consistency checks"),
 		concurrency:  fs.Int("concurrency", 0, "Subtree-load concurrency (0 = settings.BlockAssembly.MoveBackBlockConcurrency or 4)"),
 	}

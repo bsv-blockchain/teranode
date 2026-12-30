@@ -7,9 +7,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -33,6 +35,18 @@ func dwpTx(t *testing.T, parents ...*chainhash.Hash) *bt.Tx {
 
 	return tx
 }
+
+// outpointStore answers UnspendsByOutpoint with byOutpoint.
+type outpointStore struct {
+	Store
+	byOutpoint bool
+}
+
+func (s *outpointStore) UnspendsByOutpoint() bool { return s.byOutpoint }
+
+type wrappingStore struct{ Store }
+
+func (s *wrappingStore) Unwrap() Store { return s.Store }
 
 func TestDeleteWithParents(t *testing.T) {
 	ctx := context.Background()
@@ -275,6 +289,60 @@ func TestClearParentRefs(t *testing.T) {
 		s.AssertNumberOfCalls(t, "Unspend", 2)
 	})
 
+	// A store that unspends by outpoint needs no parent output read, so a spent output it cannot
+	// decorate is still unspent. Any other store is decorated first. A wrapper does not hide it.
+	for _, tc := range []struct {
+		name       string
+		byOutpoint bool
+		wrapped    bool
+	}{
+		{name: "unspends by outpoint", byOutpoint: true},
+		{name: "unspends by outpoint, behind a wrapper", byOutpoint: true, wrapped: true},
+		{name: "answers that it does not unspend by outpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := dwpTx(t, dwpHash(0x01), dwpHash(0x02))
+			spender := tx.TxIDChainHash()
+
+			mockStore := &MockUtxostore{}
+			mockStore.On("Get", mock.Anything, spender, getFields).Return(&meta.Data{Tx: tx}, nil)
+
+			if tc.byOutpoint {
+				mockStore.On("PreviousOutputsDecorate", mock.Anything, tx).Return(errors.NewTxNotFoundError("spent"))
+			} else {
+				mockStore.On("PreviousOutputsDecorate", mock.Anything, tx).Return(nil)
+			}
+
+			var got []*Spend
+
+			mockStore.On("Unspend", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				got = args.Get(1).([]*Spend)
+			}).Return(nil)
+
+			var s Store = &outpointStore{Store: mockStore, byOutpoint: tc.byOutpoint}
+			if tc.wrapped {
+				s = &wrappingStore{Store: s}
+			}
+
+			require.NoError(t, ClearParentRefs(ctx, s, spender))
+
+			require.Len(t, got, 2)
+
+			for i, sp := range got {
+				require.Equal(t, *tx.Inputs[i].PreviousTxIDChainHash(), *sp.TxID)
+				require.Equal(t, tx.Inputs[i].PreviousTxOutIndex, sp.Vout)
+				require.Equal(t, *spender, *sp.SpendingData.TxID)
+				require.Equal(t, tc.byOutpoint, sp.OutpointOnly)
+			}
+
+			if tc.byOutpoint {
+				mockStore.AssertNotCalled(t, "PreviousOutputsDecorate", mock.Anything, mock.Anything)
+			} else {
+				mockStore.AssertNumberOfCalls(t, "PreviousOutputsDecorate", 1)
+			}
+		})
+	}
+
 	t.Run("conflicting tx removes each parent once", func(t *testing.T) {
 		p1, p2 := dwpHash(0x01), dwpHash(0x02)
 		tx := dwpTx(t, p1, p2, p1)
@@ -339,6 +407,26 @@ func TestUnspendTolerantOfMissingParents(t *testing.T) {
 		require.ErrorIs(t, UnspendTolerantOfMissingParents(ctx, s, spends), errors.ErrStorageError)
 		s.AssertNumberOfCalls(t, "Unspend", 1)
 	})
+}
+
+func TestSpendRestoreShortfallErrorAnswersForTheErrorItCarries(t *testing.T) {
+	err := error(&SpendRestoreShortfallError{Err: errors.NewProcessingError("x")})
+
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.NotErrorIs(t, err, errors.ErrTxNotFound)
+}
+
+// A frozen output and a coinbase placeholder name no stored transaction, so the rewind must not walk them.
+func TestKnownSpendersLeavesOutTheSentinels(t *testing.T) {
+	conflictingChild, outputSpender := dwpHash(1), dwpHash(2)
+	frozen, placeholder := subtree.FrozenBytesTxHash, subtree.CoinbasePlaceholderHashValue
+
+	spenders := KnownSpenders(&meta.Data{
+		ConflictingChildren: []chainhash.Hash{placeholder, *conflictingChild},
+		SpendingDatas:       []*spendpkg.SpendingData{nil, {TxID: &frozen}, {TxID: outputSpender}},
+	})
+
+	require.Equal(t, []chainhash.Hash{*conflictingChild, *outputSpender}, spenders)
 }
 
 func TestIsNotFoundErr(t *testing.T) {

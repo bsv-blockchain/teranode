@@ -3,6 +3,7 @@ package utxoset
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -663,6 +664,93 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 			require.Equal(t, held, identityCount(t, s, ctx, c), "the record is as it was")
 			require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
 		})
+	}
+}
+
+// DeleteWithParentRefs deletes, restores and unlists in one database transaction, so a spend it
+// cannot account for, or a lost commit, leaves the record, the coin and the parent's list as they were.
+func TestDeleteWithParentRefs(t *testing.T) {
+	// Sequential: it swaps the package-level unwindCommit hook, which a parallel store would see.
+	s, ctx := newTestStore(t)
+
+	commit0 := unwindCommit
+	t.Cleanup(func() { unwindCommit = commit0 })
+
+	for _, loser := range []bool{false, true} {
+		for _, fault := range []string{"", "shortfall", "commit"} {
+			t.Run(fmt.Sprintf("conflicting=%t/%s", loser, fault), func(t *testing.T) {
+				p, c := unwindFixture(t, s, ctx)
+				parent, hash := p.TxIDChainHash(), c.TxIDChainHash()
+
+				// A conflicting transaction is listed on its parent and has spent nothing.
+				var opts []utxo.CreateOption
+				if loser {
+					opts = []utxo.CreateOption{utxo.WithCreateOnly(), utxo.WithConflicting(true)}
+				}
+
+				_, _, err := s.SpendAndCreate(ctx, c, 101, opts...)
+				require.NoError(t, err)
+
+				spends, err := utxo.GetSpendsOutpointOnly(c)
+				require.NoError(t, err)
+
+				removals := []utxo.ConflictingChildRemoval{{ParentHash: parent, ChildHash: hash}}
+				listed, live := conflictChildrenOf(t, s, ctx, parent[:]), utxoCount(t, s, ctx, p)
+				require.Equal(t, loser, len(listed) == 1)
+
+				bogus := &utxo.Spend{TxID: hash, Vout: 9, UTXOHash: &chainhash.Hash{1}, SpendingData: spends[0].SpendingData}
+
+				call := func() error {
+					switch fault {
+					case "shortfall":
+						return s.DeleteWithParentRefs(ctx, hash, append(slices.Clone(spends), bogus), removals)
+					case "commit":
+						unwindCommit = func(ctx context.Context, dbTx pgx.Tx) error {
+							require.NoError(t, dbTx.Rollback(ctx))
+
+							return errors.NewStorageError("commit lost")
+						}
+						defer func() { unwindCommit = commit0 }()
+					}
+
+					return s.DeleteWithParentRefs(ctx, hash, spends, removals)
+				}
+
+				if fault != "" {
+					for range 2 {
+						err = call()
+
+						var shortfall *utxo.SpendRestoreShortfallError
+
+						require.Equal(t, fault == "shortfall", errors.As(err, &shortfall), "%v", err)
+						require.Error(t, err)
+						require.NotErrorIs(t, err, errors.ErrTxNotFound)
+						require.NotErrorIs(t, err, errors.ErrNotFound)
+						require.Equal(t, 1, identityCount(t, s, ctx, c), "the record is as it was")
+						require.Equal(t, live, utxoCount(t, s, ctx, p), "the parent's coin is as it was")
+						require.Equal(t, listed, conflictChildrenOf(t, s, ctx, parent[:]), "the parent's list is as it was")
+					}
+
+					fault = ""
+				}
+
+				// The second call finds the record gone and its spend accounted for.
+				for range 2 {
+					require.NoError(t, call())
+					require.Zero(t, identityCount(t, s, ctx, c))
+					require.Zero(t, utxoCount(t, s, ctx, c))
+					require.Equal(t, 1, utxoCount(t, s, ctx, p), "the input is free")
+					require.Empty(t, conflictChildrenOf(t, s, ctx, parent[:]))
+				}
+
+				// A record already gone whose spend is not accounted for is still an error.
+				fault = "shortfall"
+
+				var shortfall *utxo.SpendRestoreShortfallError
+
+				require.ErrorAs(t, call(), &shortfall)
+			})
+		}
 	}
 }
 
