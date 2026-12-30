@@ -102,6 +102,15 @@ func SetLaneWindowBatch(n int) (restore func()) {
 	return func() { laneWindowBatch = was }
 }
 
+// SetLaneWindowOnlyChunk sets how many keys one batch read of LaneWindow.Only holds, and returns the
+// function that puts it back.
+func SetLaneWindowOnlyChunk(n int) (restore func()) {
+	was := laneWindowOnlyChunk
+	laneWindowOnlyChunk = n
+
+	return func() { laneWindowOnlyChunk = was }
+}
+
 // SetMaxParentLanePositions lowers the most parent lane positions a create writes, and returns the
 // function that puts it back.
 func SetMaxParentLanePositions(n int) (restore func()) {

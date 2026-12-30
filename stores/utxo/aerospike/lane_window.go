@@ -45,6 +45,10 @@ var laneWindowBins = []string{
 	fields.ParentLanePositions.String(),
 }
 
+// laneWindowOnlyChunk is how many keys one batch read of LaneWindow.Only holds. A variable so a test
+// can make the read take several batches. Aerospike refuses a batch of more than 5,000 keys.
+var laneWindowOnlyChunk = 4_096
+
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
 // ReadLaneWindow reads block assembly's restart window: every record of the set whose last-update
@@ -52,7 +56,8 @@ var _ utxo.LaneWindowReader = (*Store)(nil)
 // expression, which the server answers from the index, so only records inside the window are read
 // from storage. A record with no createdAt bin is a pagination record (NotMaster). A record w.Wants
 // comes with its parents, read as the unmined scan reads them: an external record's from its file in
-// the external store, counted in ExternalRead.
+// the external store, counted in ExternalRead. With w.Only set it reads just those records, by key
+// (readLaneWindowOnly), whatever their last-update time.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
 
@@ -60,6 +65,10 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 	if s.client == nil {
 		return st, errors.NewProcessingError(errAerospikeClientNotInit)
+	}
+
+	if len(w.Only) > 0 {
+		return s.readLaneWindowOnly(ctx, w, fn, start)
 	}
 
 	queries, err := calculatePartitionQueries(s)
@@ -228,6 +237,84 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 		return st, errors.NewStorageError("[aerospike] read the restart window", err)
 	default:
 	}
+
+	return st, nil
+}
+
+// readLaneWindowOnly reads the records of w.Only by their master keys, laneWindowOnlyChunk at a time,
+// and hands each chunk to fn built as a window record is. A hash with no record is a Missing record.
+func (s *Store) readLaneWindowOnly(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error, start time.Time) (utxo.LaneWindowStats, error) {
+	var st utxo.LaneWindowStats
+
+	policy := util.GetAerospikeBatchPolicy(s.settings)
+	chunk := max(laneWindowOnlyChunk, 1)
+
+	for from := 0; from < len(w.Only); from += chunk {
+		if err := ctx.Err(); err != nil {
+			st.Duration = time.Since(start)
+
+			return st, err
+		}
+
+		hashes := w.Only[from:min(from+chunk, len(w.Only))]
+		keys := make([]*as.Key, len(hashes))
+
+		for i := range hashes {
+			key, err := as.NewKey(s.namespace, s.setName, hashes[i][:])
+			if err != nil {
+				return st, errors.NewProcessingError("[aerospike] key for %s in the restart window", hashes[i].String(), err)
+			}
+
+			keys[i] = key
+		}
+
+		records, err := s.client.BatchGet(policy, keys, laneWindowBins...)
+		if err != nil {
+			return st, errors.NewStorageError("[aerospike] read %d records of the restart window by hash", len(keys), err)
+		}
+
+		batch := make([]utxo.LaneWindowRecord, 0, len(hashes))
+
+		for i, record := range records {
+			if record == nil {
+				batch = append(batch, utxo.LaneWindowRecord{Hash: hashes[i], Missing: true})
+
+				continue
+			}
+
+			rec, n, external, rErr := s.laneWindowRecord(ctx, record.Bins, w)
+			if rErr != nil {
+				return st, rErr
+			}
+
+			// the key names the record, whether or not the bins carry its txid
+			rec.Hash = hashes[i]
+			if rec.Tx != nil {
+				rec.Tx.Node.Hash = hashes[i]
+			}
+
+			batch = append(batch, rec)
+			st.Bytes += n
+
+			if external {
+				st.External++
+
+				if rec.Tx != nil && rec.Tx.TxInpoints != nil {
+					st.ExternalRead++
+				}
+			}
+		}
+
+		st.Records += uint64(len(batch))
+
+		if fnErr := fn(batch); fnErr != nil {
+			st.Duration = time.Since(start)
+
+			return st, fnErr
+		}
+	}
+
+	st.Duration = time.Since(start)
 
 	return st, nil
 }

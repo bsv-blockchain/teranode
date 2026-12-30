@@ -18,10 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -362,4 +366,165 @@ func TestHandleReorg_PassesTheAnnouncementPassStartToTheProcessor(t *testing.T) 
 		require.False(t, seen.After(after))
 		require.True(t, items.blockAssembler.tipSeenAt.IsZero())
 	})
+}
+
+// laneCoinbaseSpend is block assembly at lanes on M, the tip of A1, H, B3, M. M holds X, which
+// spends the coinbase of H and has only a lane row of M to say it is mined.
+type laneCoinbaseSpend struct {
+	*laneProof
+	a1, h, b3, m *model.BlockHeader
+	x            *bt.Tx
+}
+
+// coinbaseSpendAtLanes builds that chain at a coinbase maturity of 2, far below height 1000, so a
+// reorg is incremental. Block assembly walks to H, which creates its coinbase, X is created
+// spending it, and block assembly walks on to M. failFirstDel makes the first delete of a saved
+// reorg-deleted-txs file fail.
+func coinbaseSpendAtLanes(t *testing.T, aero *laneAerospike, failFirstDel bool) *laneCoinbaseSpend {
+	t.Helper()
+	ctx := t.Context()
+
+	proof := newLaneProof(t, aero, withCoinbaseMaturity(2))
+	proof.blobs.failFirstDel.Store(failFirstDel)
+	items := proof.items
+
+	genesis := genesisHeader(t, items)
+	a1 := proof.storeBlock(t, genesis, 200000)
+	h := proof.storeBlock(t, a1, 201000)
+	proof.waitForIndexTip(t, h)
+
+	require.NoError(t, proof.store.SetBlockHeight(2))
+	startReplayAt(t, items, a1, 1)
+	proof.stp.InitCurrentBlockHeader(a1)
+	proof.moveTo(t, h)
+
+	coinbase := proof.coinbases[*h.Hash()]
+	_, hMeta, err := items.blockchainClient.GetBlockHeader(ctx, h.Hash())
+	require.NoError(t, err)
+
+	record, err := proof.store.Get(ctx, coinbase.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err)
+	require.Equal(t, lane.CoinbasePosition(hMeta.ID), record.LanePosition, "precondition: the coinbase of H is in the coinbase lane")
+
+	// M is at height 4, the first height at which the coinbase of H, at height 2, can be spent.
+	x := laneTestChild(t, coinbase)
+	proof.create(t, x, 4, lane.Pack(1, 9), true)
+
+	b3 := proof.storeBlock(t, h, 202000)
+	m := proof.storeBlock(t, b3, 203000, x)
+	proof.waitForIndexTip(t, m)
+	proof.requireLaneMined(t, x, m)
+	proof.moveTo(t, m)
+	require.False(t, proof.inPool(x), "precondition: block assembly's pool does not hold X, which M took")
+
+	return &laneCoinbaseSpend{laneProof: proof, a1: a1, h: h, b3: b3, m: m, x: x}
+}
+
+// storeChain adds count coinbase-only blocks on parent and returns the last.
+func (proof *laneProof) storeChain(t *testing.T, parent *model.BlockHeader, nonce uint32, count int) *model.BlockHeader {
+	t.Helper()
+
+	tip := parent
+	for offset := range count {
+		tip = proof.storeBlock(t, tip, nonce+uint32(offset)) //nolint:gosec // a small test count
+	}
+
+	return tip
+}
+
+// A tx spending the coinbase of H is deleted when H is moved back and put back in the pool when H
+// returns. When M, which took the tx, returns too, its move forward must take the tx out of the pool
+// again at lanes, where the recreated record says nothing about being mined.
+func TestReorgDeletedTxs_AtLanesATxItsBlockMinedIsNotPooledWhenTheBranchReturns(t *testing.T) {
+	aero := newLaneAerospike(t)
+
+	for _, tc := range []struct {
+		name string
+		// withM makes the branch that wins again go through M; without it the branch goes through H
+		// and then blocks that do not hold X.
+		withM bool
+		// failFirstDel fails the first delete of the saved file, so the retry finds X in the store.
+		failFirstDel bool
+		wantXInPool  bool
+	}{
+		{name: "the branch that returns holds M", withM: true},
+		{name: "the branch that returns does not hold M", wantXInPool: true},
+		{name: "the saved file cannot be deleted at first and the branch holds M", withM: true, failFirstDel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spend := coinbaseSpendAtLanes(t, aero, tc.failFirstDel)
+			items := spend.items
+			ba := items.blockAssembler
+			ctx := t.Context()
+
+			// A longer fork from A1 wins, and block assembly reorgs: H is moved back, which deletes X.
+			forkTip := spend.storeChain(t, spend.a1, 300000, 4)
+			spend.waitForIndexTip(t, forkTip)
+			spend.moveTo(t, forkTip)
+
+			require.Equal(t, 1, spend.log.count("handling reorg, moveBackBlocks: 3, moveForwardBlocks: 4"), "the move was an incremental reorg")
+			require.Zero(t, spend.log.count("large reorg detected"), "the move was not a reset")
+			require.Zero(t, spend.log.count("restamping"), "the move was not a restamp")
+			require.Zero(t, spend.log.count("error doing reorg"), "the reorg did not fall back to a reset")
+
+			_, err := spend.store.Get(ctx, spend.x.TxIDChainHash(), fields.Tx)
+			require.True(t, errors.Is(err, errors.ErrTxNotFound), "X is gone from the store, got %v", err)
+
+			saved, err := items.blobStore.Exists(ctx, spend.h.Hash()[:], fileformat.FileTypeReorgDeletedTxs)
+			require.NoError(t, err)
+			require.True(t, saved, "the saved file of H is there")
+			require.False(t, spend.inPool(spend.x))
+
+			// H's branch wins again by more blocks.
+			var returnTip *model.BlockHeader
+
+			if tc.withM {
+				returnTip = spend.storeChain(t, spend.m, 310000, 3)
+			} else {
+				returnTip = spend.storeChain(t, spend.h, 320000, 5)
+			}
+
+			spend.waitForIndexTip(t, returnTip)
+			spend.moveTo(t, returnTip)
+
+			require.Equal(t, 1, spend.log.count("recreated 1 txs deleted when the block was moved back and skipped 0"), "restoreReorgDeletedTxs recreated X")
+
+			wantFallbacks := 0
+			if tc.failFirstDel {
+				wantFallbacks = 1
+			}
+
+			require.Equal(t, wantFallbacks, spend.log.count("error doing reorg, will reset instead"), "only the injected failure sent a reorg to a reset")
+
+			_, err = spend.store.Get(ctx, spend.x.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err, "X is back in the store")
+
+			saved, err = items.blobStore.Exists(ctx, spend.h.Hash()[:], fileformat.FileTypeReorgDeletedTxs)
+			require.NoError(t, err)
+			require.False(t, saved, "the saved file of H is deleted")
+
+			require.Equal(t, tc.wantXInPool, spend.inPool(spend.x), "X in the pool")
+
+			// The candidate block's subtrees hold X exactly when the pool does. The filler txs, added after
+			// X, complete the subtree X would be in.
+			spend.addFillerTxs(t, 6)
+
+			candidate, subtrees, err := ba.GetMiningCandidate(ctx)
+			require.NoError(t, err)
+			require.NotNil(t, candidate)
+
+			inCandidate, nodes := false, 0
+
+			for _, candidateSubtree := range subtrees {
+				for _, node := range candidateSubtree.Nodes {
+					nodes++
+
+					inCandidate = inCandidate || node.Hash == *spend.x.TxIDChainHash()
+				}
+			}
+
+			t.Logf("mining candidate: %d subtrees, %d nodes, X in it: %v", len(subtrees), nodes, inCandidate)
+			require.Equal(t, tc.wantXInPool, inCandidate, "X in the subtrees of the mining candidate")
+		})
+	}
 }
