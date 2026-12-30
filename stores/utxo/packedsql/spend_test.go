@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -582,4 +583,106 @@ func TestDeleteAtHeightWithEmptyOverflowPage(t *testing.T) {
 		`SELECT delete_at_height FROM packed_txs WHERE hash = $1`,
 		tx.TxIDChainHash()[:]).Scan(&dah))
 	require.NotNil(t, dah, "fully spent transaction must be tombstoned")
+}
+
+// TestSpendOneOutputTwiceInOneCall pins that a transaction that names one output twice is refused
+// and changes nothing. Counting the output twice would make a parent with a live output prunable.
+func TestSpendOneOutputTwiceInOneCall(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	for i, vout := range []uint32{0, store.pageSize} {
+		parent := newExtendedTx(t, int(store.pageSize)+2, 880_000+uint64(i)*1000) //nolint:gosec
+
+		_, err := createTx(ctx, store, parent, 100,
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+		require.NoError(t, err)
+
+		_, spends, err := store.SpendAndCreate(ctx, newSpendingTx(t, parent, vout, vout), 101)
+		require.ErrorIs(t, err, errors.ErrSpent)
+		require.NoError(t, spends[0].Err)
+		require.ErrorIs(t, spends[1].Err, errors.ErrSpent)
+		require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, vout))
+	}
+}
+
+// TestDeleteAtHeightIsNotBelowTheMinedFloor pins that no writer stamps a mined record below its
+// highest block plus the retention. The store's height lags the block in progress, and the pruner
+// goes by the stamp alone.
+func TestDeleteAtHeightIsNotBelowTheMinedFloor(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	const minedAt = 1000
+
+	floor := minedAt + int64(store.settings.GetUtxoStoreSpentDeleteRetention())
+
+	setDAH := func(tx *bt.Tx, column string, value any) error {
+		_, err := store.pool.Exec(ctx, `UPDATE packed_txs SET `+column+` = $2 WHERE hash = $1`, tx.TxIDChainHash()[:], value)
+		return err
+	}
+
+	cases := []struct {
+		name  string
+		write func(tx *bt.Tx, hashes []chainhash.Hash) error
+	}{
+		{"the last spend", func(*bt.Tx, []chainhash.Hash) error { return nil }},
+		{"SetLocked, release", func(tx *bt.Tx, hashes []chainhash.Hash) error {
+			require.NoError(t, setDAH(tx, "delete_at_height", nil))
+			return store.SetLocked(ctx, hashes, false)
+		}},
+		{"SetLocked, release of a conflicting record", func(tx *bt.Tx, hashes []chainhash.Hash) error {
+			setFlags(t, store, tx, flagConflicting)
+			require.NoError(t, setDAH(tx, "delete_at_height", nil))
+
+			return store.SetLocked(ctx, hashes, false)
+		}},
+		{"SetConflicting", func(tx *bt.Tx, hashes []chainhash.Hash) error {
+			require.NoError(t, setDAH(tx, "delete_at_height", nil))
+			_, _, err := store.SetConflicting(ctx, hashes, true)
+
+			return err
+		}},
+		{"SetConflicting, a lower height", func(tx *bt.Tx, hashes []chainhash.Hash) error {
+			require.NoError(t, setDAH(tx, "delete_at_height", 5))
+			_, _, err := store.SetConflicting(ctx, hashes, true)
+
+			return err
+		}},
+		{"ProcessExpiredPreservations", func(tx *bt.Tx, _ []chainhash.Hash) error {
+			require.NoError(t, setDAH(tx, "preserve_until", 10))
+			return store.ProcessExpiredPreservations(ctx, 11)
+		}},
+		{"ProcessExpiredPreservations of a conflicting record", func(tx *bt.Tx, _ []chainhash.Hash) error {
+			setFlags(t, store, tx, flagConflicting)
+			require.NoError(t, setDAH(tx, "preserve_until", 10))
+
+			return store.ProcessExpiredPreservations(ctx, 11)
+		}},
+	}
+
+	for i, tc := range cases {
+		for _, outputs := range []int{1, int(store.pageSize) + 1} {
+			t.Run(fmt.Sprintf("%s, %d outputs", tc.name, outputs), func(t *testing.T) {
+				tx := newExtendedTx(t, outputs, 890_000+uint64(i)*1000) //nolint:gosec
+
+				_, err := createTx(ctx, store, tx, 100,
+					utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: minedAt, OnLongestChain: true}))
+				require.NoError(t, err)
+
+				all := make([]uint32, outputs)
+				for v := range all {
+					all[v] = uint32(v) //nolint:gosec
+				}
+
+				_, err = spendTx(ctx, store, newSpendingTx(t, tx, all...), 101)
+				require.NoError(t, err)
+				require.NoError(t, tc.write(tx, []chainhash.Hash{*tx.TxIDChainHash()}))
+
+				_, dah := minedStateOf(t, store, tx)
+				require.NotNil(t, dah)
+				require.Equal(t, floor, *dah)
+			})
+		}
+	}
 }

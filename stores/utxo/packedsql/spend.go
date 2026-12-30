@@ -96,45 +96,55 @@ func guardMask(ig utxo.IgnoreFlags) int16 {
 	return mask
 }
 
-// spendOnQuerier spends every output, and reports a refused one in its Spend.Err. Any other
-// failure stops it at once, because PostgreSQL has aborted the transaction. q must be a
-// transaction: the locks that make a refusal final last until it ends.
+// spendOnQuerier spends every output, and reports a refused one in its Spend.Err and in the error.
+// q must be a transaction: the locks that make a refusal final last until it ends.
 func (s *Store) spendOnQuerier(ctx context.Context, q pgxQuerier, spends []*utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) error {
+	refused, err := s.spendAll(ctx, q, spends, blockHeight, ig)
+	if err != nil {
+		return err
+	}
+
+	return refused
+}
+
+// spendAll is spendOnQuerier with the two kinds of error apart. refused means that an output
+// refused its spend, and the transaction can go on. err means that a statement failed: spendAll
+// stops at once, because PostgreSQL has aborted the transaction.
+func (s *Store) spendAll(ctx context.Context, q pgxQuerier, spends []*utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) (refused, err error) {
 	for _, sp := range spends {
 		sp.Err = nil
 		sp.ConflictingTxID = nil
 	}
 
-	var firstRefusal error
-
 	for _, g := range groupSpendsByParentPage(spends, s.pageSize) {
 		groupIg := ig
 		groupIg.SkipUTXOHashCheck = ig.SkipUTXOHashCheck || g.outpointOnly
 
-		if err := s.spendGroup(ctx, q, g, blockHeight, groupIg); err != nil {
-			return errors.NewUtxoError("packedsql: spend failed", err)
+		if err = s.spendGroup(ctx, q, g, blockHeight, groupIg); err != nil {
+			return nil, errors.NewUtxoError("packedsql: spend failed", err)
 		}
 
 		for _, sl := range g.slots {
-			if sl.spend.Err != nil && firstRefusal == nil {
-				firstRefusal = sl.spend.Err
+			if sl.spend.Err != nil && refused == nil {
+				refused = errors.NewUtxoError("packedsql: spend failed", sl.spend.Err)
 			}
 		}
 	}
 
-	if firstRefusal != nil {
-		return errors.NewUtxoError("packedsql: spend failed", firstRefusal)
-	}
-
-	return nil
+	return refused, nil
 }
 
 // spendGroup spends the slots of one row. The page 0 UPDATE locks the master row it changes, and
 // re-checks its guards on the locked row. Everything else (an overflow page, whose guards live on
 // the master row, and the answer to a refused UPDATE) first locks the master row, so a freeze, a
 // lock or another spend of the parent either committed before and is seen, or waits.
+//
+// One UPDATE for the whole group counts its slots, so a group that names a slot twice goes slot by
+// slot, and the second spend meets the first.
 func (s *Store) spendGroup(ctx context.Context, q pgxQuerier, g *parentSpendGroup, blockHeight uint32, ig utxo.IgnoreFlags) error {
-	if g.page == 0 {
+	together := !g.namesASlotTwice()
+
+	if together && g.page == 0 {
 		if ok, err := s.trySpendSlots(ctx, q, g, g.slots, blockHeight, ig, false); err != nil || ok {
 			return err
 		}
@@ -144,7 +154,7 @@ func (s *Store) spendGroup(ctx context.Context, q pgxQuerier, g *parentSpendGrou
 		return err
 	}
 
-	if g.page > 0 {
+	if together && g.page > 0 {
 		if ok, err := s.trySpendSlots(ctx, q, g, g.slots, blockHeight, ig, false); err != nil || ok {
 			return err
 		}
@@ -168,6 +178,19 @@ func (s *Store) spendGroup(ctx context.Context, q pgxQuerier, g *parentSpendGrou
 	return nil
 }
 
+func (g *parentSpendGroup) namesASlotTwice() bool {
+	if len(g.slots) < 2 {
+		return false
+	}
+
+	seen := make(map[uint32]struct{}, len(g.slots))
+	for _, sl := range g.slots {
+		seen[sl.slot] = struct{}{}
+	}
+
+	return len(seen) < len(g.slots)
+}
+
 // buildSpendSQL builds the conditional spend UPDATE for a group of slots on a single row.
 //
 // The utxo_hashes slot is always consulted, even when skipHashCheck is set. A slot that
@@ -175,7 +198,7 @@ func (s *Store) spendGroup(ctx context.Context, q pgxQuerier, g *parentSpendGrou
 // unspendable) has a zeroed hash slot AND a zeroed spend slot, so the "unspent" predicate
 // alone would let an outpoint-only spend succeed against a UTXO that does not exist. The
 // non-zero hash guard keeps those slots unspendable on both paths.
-func buildSpendSQL(page uint32, slots []spendSlot, skipHashCheck, skipOverridesBit bool) (string, int) {
+func buildSpendSQL(page uint32, slots []spendSlot, skipHashCheck, skipOverridesBit bool, minedFloor string) (string, int) {
 	var sb strings.Builder
 
 	overlay := "spends"
@@ -233,11 +256,11 @@ func buildSpendSQL(page uint32, slots []spendSlot, skipHashCheck, skipOverridesB
     WHEN $%d::bigint IS NOT NULL AND spent_count + %d >= page0_count AND pages_spent >= pages_total
          AND octet_length(coalesce(block_refs, ''::bytea)) > 0
          AND unmined_since IS NULL AND preserve_until IS NULL AND (flags & 4) = 0
-    THEN $%d ELSE delete_at_height END
+    THEN GREATEST(delete_at_height, $%d, %s) ELSE delete_at_height END
 WHERE hash = $%d
   AND (flags & $%d) = 0
   AND ((flags & 1) = 0 OR coinbase_spending_height <= $%d)`,
-			overlay, len(slots), dahParam, len(slots), dahParam, hashParam, maskParam, heightParam)
+			overlay, len(slots), dahParam, len(slots), dahParam, minedFloor, hashParam, maskParam, heightParam)
 	} else {
 		fmt.Fprintf(&sb, `UPDATE packed_tx_pages p SET
   spends = %s,
@@ -279,7 +302,7 @@ WHERE p.hash = $%d AND p.page = $%d AND m.hash = p.hash
 }
 
 func (s *Store) trySpendSlots(ctx context.Context, q pgxQuerier, g *parentSpendGroup, slots []spendSlot, blockHeight uint32, ig utxo.IgnoreFlags, skipOverridesBit bool) (bool, error) {
-	sql, _ := buildSpendSQL(g.page, slots, ig.SkipUTXOHashCheck, skipOverridesBit)
+	sql, _ := buildSpendSQL(g.page, slots, ig.SkipUTXOHashCheck, skipOverridesBit, s.minedFloorSQL(""))
 
 	args := make([]any, 0, 6+len(slots)*4)
 	args = append(args, g.hash[:])
@@ -350,7 +373,7 @@ func (s *Store) completePage(ctx context.Context, q pgxQuerier, g *parentSpendGr
     WHEN $2::bigint IS NOT NULL AND m.spent_count >= m.page0_count AND m.pages_spent + 1 >= m.pages_total
          AND octet_length(coalesce(m.block_refs, ''::bytea)) > 0
          AND m.unmined_since IS NULL AND m.preserve_until IS NULL AND (m.flags & 4) = 0
-    THEN $2 ELSE m.delete_at_height END
+    THEN GREATEST(m.delete_at_height, $2, `+s.minedFloorSQL("m.")+`) ELSE m.delete_at_height END
 WHERE m.hash = $1`,
 		g.hash[:], s.dahParam(blockHeight))
 	if err != nil {

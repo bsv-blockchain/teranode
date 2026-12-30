@@ -52,7 +52,7 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		}
 
 		if _, err = dbTx.Exec(ctx,
-			`UPDATE packed_txs SET flags = flags & ~8, `+unlockDAHSQL+` WHERE hash = ANY($1::bytea[])`,
+			`UPDATE packed_txs SET flags = flags & ~8, `+s.unlockDAHSQL()+` WHERE hash = ANY($1::bytea[])`,
 			[][]byte{hash[:]}, s.unlockDAH()); err != nil {
 			return errors.NewStorageError("packedsql: failed to clear the stuck lock of %s", hash, err)
 		}

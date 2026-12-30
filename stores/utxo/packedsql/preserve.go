@@ -97,11 +97,11 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		if _, err := dbTx.Exec(ctx,
 			`UPDATE packed_txs SET
 			   delete_at_height = CASE
-			     WHEN (flags & 4) <> 0 THEN $1::bigint
+			     WHEN (flags & 4) <> 0 THEN GREATEST($1::bigint, `+s.minedFloorSQL("")+`)
 			     WHEN unmined_since IS NULL
 			          AND octet_length(coalesce(block_refs, ''::bytea)) > 0
 			          AND spent_count >= page0_count AND pages_spent >= pages_total
-			     THEN $1::bigint
+			     THEN GREATEST($1::bigint, `+s.minedFloorSQL("")+`)
 			     ELSE NULL
 			   END,
 			   preserve_until = NULL

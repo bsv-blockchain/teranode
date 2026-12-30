@@ -2,6 +2,7 @@ package packedsql
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -121,8 +122,7 @@ func (s *Store) setConflictingIn(ctx context.Context, dbTx pgx.Tx, txHashes []ch
 		if value {
 			_, err = dbTx.Exec(ctx,
 				`UPDATE packed_txs SET flags = flags | 4,
-				   delete_at_height = CASE WHEN preserve_until IS NOT NULL THEN delete_at_height
-				                           ELSE COALESCE(delete_at_height, $2::bigint) END
+				   delete_at_height = `+s.conflictingDAHSQL()+`
 				 WHERE hash = $1`, txHash[:], newDAH)
 		} else {
 			_, err = dbTx.Exec(ctx,
@@ -234,12 +234,35 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 	})
 }
 
-const unlockDAHSQL = `delete_at_height = CASE
-		     WHEN $2::bigint IS NOT NULL AND preserve_until IS NULL AND (flags & 4) = 0
-		          AND unmined_since IS NULL
+// minedFloorSQL is the lowest delete_at_height of a mined row: its highest block plus the
+// retention. A stamp taken from the store's height, which lags the block in progress, could
+// otherwise let the pruner delete the row inside the retention window. It is NULL for a row in no
+// block, which GREATEST ignores. prefix is the table alias with its dot, or empty.
+func (s *Store) minedFloorSQL(prefix string) string {
+	return fmt.Sprintf(`(SELECT max(get_byte(%[1]sblock_refs, b.i * 12 + 4)::bigint + get_byte(%[1]sblock_refs, b.i * 12 + 5) * 256::bigint
+	         + get_byte(%[1]sblock_refs, b.i * 12 + 6) * 65536::bigint + get_byte(%[1]sblock_refs, b.i * 12 + 7) * 16777216::bigint) + %[2]d
+	       FROM generate_series(0, octet_length(%[1]sblock_refs) / 12 - 1) AS b(i))`,
+		prefix, s.settings.GetUtxoStoreSpentDeleteRetention())
+}
+
+// conflictingDAHSQL is the delete_at_height of a conflicting row: the one it has, or $2, raised to
+// the mined floor. $2 is NULL when the retention is off, and then nothing changes.
+func (s *Store) conflictingDAHSQL() string {
+	return `CASE WHEN $2::bigint IS NULL OR preserve_until IS NOT NULL THEN delete_at_height
+		     ELSE GREATEST(COALESCE(delete_at_height, $2), ` + s.minedFloorSQL("") + `) END`
+}
+
+// unlockDAHSQL is the delete_at_height of a row whose lock is released, with unlockDAH as $2. It
+// follows the rules of the sql store's setDAH.
+func (s *Store) unlockDAHSQL() string {
+	return `delete_at_height = CASE
+		     WHEN $2::bigint IS NULL OR preserve_until IS NOT NULL THEN delete_at_height
+		     WHEN (flags & 4) <> 0 THEN ` + s.conflictingDAHSQL() + `
+		     WHEN unmined_since IS NULL
 		          AND octet_length(coalesce(block_refs, ''::bytea)) > 0
 		          AND spent_count >= page0_count AND pages_spent >= pages_total
-		     THEN $2 ELSE delete_at_height END`
+		     THEN GREATEST(delete_at_height, $2, ` + s.minedFloorSQL("") + `) END`
+}
 
 func (s *Store) unlockDAH() *int64 {
 	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
@@ -275,7 +298,7 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 		}
 
 		if _, err := dbTx.Exec(ctx,
-			`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+unlockDAHSQL+`
+			`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+s.unlockDAHSQL()+`
 			 WHERE hash = ANY($1::bytea[])`,
 			hashBytes, s.unlockDAH()); err != nil {
 			return errors.NewStorageError("packedsql: failed to clear locked flag", err)

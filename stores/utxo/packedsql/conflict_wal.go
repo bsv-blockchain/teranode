@@ -256,7 +256,7 @@ func (s *Store) ReleaseConflictLocks(ctx context.Context, intentID chainhash.Has
 
 func (s *Store) releaseConflictLock(ctx context.Context, q pgxQuerier, intentID, parent chainhash.Hash) (bool, error) {
 	ct, err := q.Exec(ctx,
-		`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+unlockDAHSQL+`
+		`UPDATE packed_txs SET flags = flags & ~8, conflict_owner = NULL, `+s.unlockDAHSQL()+`
 		 WHERE hash = $1 AND conflict_owner = $3`, parent[:], s.unlockDAH(), intentID[:])
 	if err != nil {
 		return false, errors.NewStorageError("packedsql: failed to release conflict lock %s", parent, err)
