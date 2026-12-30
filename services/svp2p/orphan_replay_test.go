@@ -281,7 +281,7 @@ func TestReplayOpenFailureReachesTheScheduler(t *testing.T) {
 				reported = append(reported, outcome)
 			}
 
-			retained.Replay(context.Background(), parentHash, func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome {
+			retained.Replay(parentHash, func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome {
 				t.Fatal("a child that cannot be opened must not be ingested")
 
 				return protocol.IngestOutcome{}
@@ -344,6 +344,133 @@ func TestFailedParentRecheckDropsTheRetainedChildAndTellsTheScheduler(t *testing
 	require.True(t, got.TransientLocal)
 }
 
+// Stop joins a parent recheck in progress and refuses one that has not started, so none reaches the
+// bridge or the manager after Server.Stop returned.
+func TestOrphanBlocksStopJoinsTheParentRecheck(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x08}, 0x207fffff, 2)
+
+	br := &stubBridge{preAdmitFor: map[chainhash.Hash]bridge.PreAdmitResult{child.BlockHash(): {ParentMissing: true}}}
+
+	ingestor, _ := newTestIngestor(t, br)
+	ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1<<20)
+
+	reporting := make(chan struct{})
+	release := make(chan struct{})
+
+	ingestor.retained.report = func(chainhash.Hash, protocol.IngestOutcome) {
+		close(reporting)
+		<-release
+	}
+
+	outcome := ingestor.Ingest(context.Background(), testIngestRequest(child, &countingStream{Reader: bytes.NewReader([]byte("child"))}))
+	require.True(t, outcome.Retained)
+
+	br.mu.Lock()
+	br.preAdmitErr = errors.New(errors.ERR_SERVICE_UNAVAILABLE, "blockchain lookup failed")
+	br.mu.Unlock()
+
+	go outcome.AfterReport()
+	<-reporting
+
+	stopped := make(chan struct{})
+
+	go func() {
+		ingestor.retained.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop returned while a parent recheck was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	<-stopped
+
+	ingestor.retained.run(func() { t.Error("a recheck must not start after Stop") })
+}
+
+// TestRetainedRecheckOutlivesTheDeliveringPeer: the recheck and the replay it
+// starts belong to the service, not to the peer that sent the block. That peer
+// leaving must not throw away or fail a block that is spooled and good.
+func TestRetainedRecheckOutlivesTheDeliveringPeer(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x07}, 0x207fffff, 2)
+	childHash := child.BlockHash()
+
+	tests := []struct {
+		name         string
+		stopService  bool
+		wantIngested int
+		wantRetained int
+		wantReported int
+	}{
+		{name: "the child is replayed after its peer left", wantIngested: 1, wantReported: 1},
+		{name: "the child stays retained once the service stopped", stopService: true, wantRetained: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			br := &stubBridge{preAdmitSeq: map[chainhash.Hash][]bridge.PreAdmitResult{
+				childHash: {{ParentMissing: true}, {}},
+			}}
+
+			store := memory.New()
+
+			ingestor, _ := newTestIngestor(t, br)
+			ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, store, 1<<20)
+
+			var (
+				mu       sync.Mutex
+				reported []protocol.IngestOutcome
+			)
+
+			ingestor.retained.report = func(_ chainhash.Hash, outcome protocol.IngestOutcome) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				reported = append(reported, outcome)
+			}
+
+			peerCtx, peerLeaves := context.WithCancel(context.Background())
+			defer peerLeaves()
+
+			outcome := ingestor.Ingest(peerCtx, testIngestRequest(child, &countingStream{Reader: bytes.NewReader([]byte("child"))}))
+			require.True(t, outcome.Retained)
+
+			peerLeaves()
+
+			if tt.stopService {
+				ingestor.retained.Stop()
+			}
+
+			outcome.AfterReport()
+			ingestor.retained.Wait()
+
+			require.Len(t, br.ingestedBlocks(), tt.wantIngested)
+			require.Equal(t, tt.wantRetained, ingestor.retained.Len())
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			require.Len(t, reported, tt.wantReported)
+
+			for _, got := range reported {
+				require.NoError(t, got.Err)
+			}
+
+			spooled, err := store.Exists(context.Background(), childHash[:], fileformat.FileTypeBlock)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantRetained == 1, spooled, "the spool file lives as long as the retention")
+		})
+	}
+}
+
 // TestRetainChargesItsBudgetBeforeSpooling: two children that each fit the
 // budget alone must not both be retained, and a stream longer than its
 // grant is refused instead of overrunning the budget.
@@ -399,6 +526,44 @@ func TestRetainChargesItsBudgetBeforeSpooling(t *testing.T) {
 		require.True(t, res.kept)
 		require.Equal(t, int64(900), retained.Bytes())
 		require.Equal(t, 1, retained.Len())
+	})
+
+	t.Run("a second copy of a block still spooling is refused", func(t *testing.T) {
+		retained := newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1024)
+
+		child, _ := newChild(0x13)
+
+		gate := make(chan struct{})
+		firstReq := testIngestRequest(child, &gatedStream{Reader: bytes.NewReader(make([]byte, 300)), gate: gate})
+		firstReq.SizeBytes = 300
+
+		done := make(chan error, 1)
+
+		go func() {
+			_, err := retained.Retain(context.Background(), firstReq)
+			done <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			retained.mu.Lock()
+			defer retained.mu.Unlock()
+
+			return retained.reserved == 300
+		}, 5*time.Second, time.Millisecond)
+
+		secondReq := testIngestRequest(child, &countingStream{Reader: bytes.NewReader(make([]byte, 300))})
+		secondReq.SizeBytes = 300
+
+		kept, err := retained.Retain(context.Background(), secondReq)
+		require.NoError(t, err)
+		require.False(t, kept, "the same block must not be spooled twice at once")
+
+		close(gate)
+		require.NoError(t, <-done)
+		require.Equal(t, int64(300), retained.Bytes())
+
+		require.Len(t, retained.take(child.PrevBlock), 1)
+		require.Zero(t, retained.Bytes(), "the one retained copy must release every charged byte")
 	})
 
 	t.Run("an undeclared size cannot overrun the budget", func(t *testing.T) {

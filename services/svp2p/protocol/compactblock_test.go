@@ -396,7 +396,7 @@ func TestCompactState_Fill_ShortIDMismatch(t *testing.T) {
 }
 
 // TestCompactState_DuplicateShortIDs is InitData's short ID map check
-// (blockencodings.cpp:148-169), READ_STATUS_FAILED there and readInvalid here.
+// (blockencodings.cpp:148-169): two honest transactions can share a short ID.
 func TestCompactState_DuplicateShortIDs(t *testing.T) {
 	blk := compactFixtureBlock(t, compactFixtureTxCount)
 	msg := compactMsgFor(t, blk, 0)
@@ -405,7 +405,7 @@ func TestCompactState_DuplicateShortIDs(t *testing.T) {
 
 	c, status, err := newCompactState(msg, newCompactTestIndex())
 	require.NoError(t, err)
-	require.Equal(t, readInvalid, status)
+	require.Equal(t, readFailed, status)
 	require.Nil(t, c)
 }
 

@@ -75,6 +75,10 @@ func (s *stubBridge) PreAdmit(ctx context.Context, header *wire.BlockHeader) (br
 	}
 	s.mu.Unlock()
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return bridge.PreAdmitResult{}, ctxErr
+	}
+
 	if block != nil {
 		select {
 		case <-block:

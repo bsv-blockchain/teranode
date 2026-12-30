@@ -153,6 +153,9 @@ type blockingIngestor struct {
 
 	started chan struct{}
 	release chan struct{}
+
+	// outcome is what the ingest answers once it stops blocking.
+	outcome IngestOutcome
 }
 
 func newBlockingIngestor(prefix ingestPrefix) *blockingIngestor {
@@ -195,7 +198,7 @@ func (b *blockingIngestor) Ingest(ctx context.Context, req BlockIngestRequest) I
 	case <-ctx.Done():
 	}
 
-	return IngestOutcome{}
+	return b.outcome
 }
 
 // TestPeerIdleTimerToleratesLocalIngestWait is the ProgressReader rule the
@@ -545,7 +548,7 @@ type scoringDispatcher struct {
 func (d *scoringDispatcher) Established(*SyncPeer, wire.ServiceFlag) []wire.Message { return nil }
 
 func (d *scoringDispatcher) Headers(*SyncPeer, *wire.MsgHeaders) ([]wire.Message, int, error) {
-	return nil, 0, nil
+	return nil, d.delta, d.err
 }
 
 func (d *scoringDispatcher) Inv(*SyncPeer, *wire.MsgInv) ([]wire.Message, error) { return nil, nil }
@@ -737,6 +740,33 @@ func TestPeerScoresAPeerFaultBlockBeforeDisconnecting(t *testing.T) {
 	}
 }
 
+// A headers message that scores and disconnects at once, as a checkpoint
+// mismatch does, must reach the ban before the connection ends.
+func TestPeerScoresAHeadersFaultBeforeDisconnecting(t *testing.T) {
+	banned := make(chan struct{}, 1)
+
+	p, far := newTestPeer(t, time.Hour, time.Hour)
+	p.cfg.Sync = &scoringDispatcher{delta: scoreCheckpoint, err: ErrCheckpointMismatch}
+	p.cfg.BanThreshold = banScoreThreshold
+	p.cfg.OnBanThreshold = func() { banned <- struct{}{} }
+
+	errCh := make(chan error, 1)
+
+	go func() { errCh <- p.Run(context.Background()) }()
+
+	completeHandshake(t, far)
+	far.write(t, wire.NewMsgHeaders())
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, ErrCheckpointMismatch)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer was never disconnected")
+	}
+
+	require.Len(t, banned, 1)
+}
+
 // orderingDispatcher records the order BlockDone is called relative to an
 // outcome's AfterReport hook.
 type orderingDispatcher struct {
@@ -749,6 +779,47 @@ func (d *orderingDispatcher) BlockDone(*SyncPeer, chainhash.Hash, IngestOutcome)
 	d.events <- "reported"
 
 	return 0, nil
+}
+
+// TestPeerRunsAfterReportWhenThePeerLeavesFirst: an ingest that ends after its
+// peer left has no Run loop to take its report, and the work queued behind the
+// report must still run, or a retained block is never rechecked.
+func TestPeerRunsAfterReportWhenThePeerLeavesFirst(t *testing.T) {
+	ran := make(chan struct{}, 2)
+
+	ingestor := newBlockingIngestor(ingestReadsNothing)
+	ingestor.outcome = IngestOutcome{Retained: true, AfterReport: func() { ran <- struct{}{} }}
+
+	p, far := newIngestingTestPeer(t, time.Hour, time.Hour, ingestor)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_ = p.Run(context.Background())
+	}()
+
+	completeHandshake(t, far)
+
+	far.writeAsync(blockFor(minedChild(syncGenesis(), testEasyBits, 40)))
+
+	select {
+	case <-ingestor.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ingest never started")
+	}
+
+	p.Disconnect("peer left")
+	<-done
+
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the work behind the report never ran")
+	}
+
+	require.Never(t, func() bool { return len(ran) > 0 }, 100*time.Millisecond, 10*time.Millisecond, "it runs once")
 }
 
 // TestPeerRunsAfterReportOnlyAfterTheSchedulerHasTheOutcome pins the order of a

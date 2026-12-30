@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
@@ -133,6 +136,505 @@ func TestManagerRejectsBannedInbound(t *testing.T) {
 	_, err = nc.Read(buf)
 	require.Error(t, err)
 	require.Equal(t, int32(0), m.ConnectedCount())
+}
+
+// routedListener accepts loopback connections as if they came from remote.
+type routedListener struct {
+	net.Listener
+	remote string
+}
+
+func (l routedListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return routedConn{Conn: nc, remote: &net.TCPAddr{IP: net.ParseIP(l.remote), Port: 40000}}, nil
+}
+
+// acceptFrom serves inbound connections that appear to come from remote, and
+// returns the address to dial.
+func acceptFrom(t *testing.T, m *PeerManager, remote string) string {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	m.wg.Add(1)
+
+	go func() {
+		defer m.wg.Done()
+		m.acceptLoop(ctx, routedListener{Listener: ln, remote: remote})
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+
+	return ln.Addr().String()
+}
+
+// reachBanThreshold sends the version message until its one point a time
+// reaches banScoreThreshold.
+func (s *scriptedPeer) reachBanThreshold(t *testing.T) {
+	t.Helper()
+
+	for range banScoreThreshold {
+		s.write(t, remoteVersion(4321))
+	}
+}
+
+// net_processing.cpp SendRejectsAndCheckIfBanned: the threshold bans the host
+// for 24 hours, except a whitelisted, configured or local peer.
+func TestManager_BanAtTheMisbehaviorThreshold(t *testing.T) {
+	const host = "203.0.113.7"
+
+	tests := []struct {
+		name          string
+		remote        string
+		whitelist     []string
+		disabled      bool
+		wantBanned    bool
+		wantConnected bool
+	}{
+		{name: "a remote peer is banned", remote: host, wantBanned: true},
+		{name: "a local peer is only disconnected", remote: "127.0.0.1"},
+		{name: "a whitelisted network is not scored", remote: host, whitelist: []string{"203.0.113.0/24"}, wantConnected: true},
+		{name: "a whitelisted address is not scored", remote: host, whitelist: []string{host}, wantConnected: true},
+		{name: "another whitelisted address does not exempt", remote: host, whitelist: []string{"203.0.113.8"}, wantBanned: true},
+		{name: "banning disabled", remote: host, disabled: true, wantConnected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.DisableBanning = tt.disabled }, func(m *PeerManager) {
+				require.NoError(t, m.SetWhitelist(tt.whitelist))
+			})
+			addr := acceptFrom(t, m, tt.remote)
+
+			other := dialScripted(t, addr)
+			t.Cleanup(func() { _ = other.nc.Close() })
+			other.completeOutboundHandshake(t)
+
+			far := dialScripted(t, addr)
+			t.Cleanup(func() { _ = far.nc.Close() })
+			far.completeOutboundHandshake(t)
+
+			require.Eventually(t, func() bool { return establishedCount(m) == 2 }, 5*time.Second, 10*time.Millisecond)
+
+			far.reachBanThreshold(t)
+
+			if tt.wantConnected {
+				far.write(t, wire.NewMsgPing(77))
+
+				pong, ok := far.readUntil(t, wire.CmdPong).(*wire.MsgPong)
+				require.True(t, ok)
+				require.Equal(t, uint64(77), pong.Nonce)
+				require.False(t, m.banList.IsBanned(tt.remote))
+
+				for _, snap := range m.Snapshots() {
+					require.Zero(t, snap.MisbehaviorScore)
+				}
+
+				return
+			}
+
+			if !tt.wantBanned {
+				require.Eventually(t, func() bool { return m.ConnectedCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+				require.False(t, m.banList.IsBanned(tt.remote))
+
+				return
+			}
+
+			// CConnman::Ban drops every connection of the host, not only the
+			// one that misbehaved.
+			require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+
+			entries := m.banList.List()
+			require.Len(t, entries, 1)
+			require.Equal(t, tt.remote, entries[0].Host)
+			require.WithinDuration(t, time.Now().Add(24*time.Hour), entries[0].Until, time.Minute)
+
+			requireEOF(t, dialRaw(t, addr), 5*time.Second)
+		})
+	}
+}
+
+// A ban must also reach a connection the node accepted or dialed before it but
+// did not hold as a peer yet, or that connection outlives the ban.
+func TestManager_BanReachesAConnectionNotYetAPeer(t *testing.T) {
+	const host = "203.0.113.7"
+
+	t.Run("inbound, before its version", func(t *testing.T) {
+		m := startedManagerWith(t, nil, nil)
+		addr := acceptFrom(t, m, host)
+
+		held := dialScripted(t, addr)
+		t.Cleanup(func() { _ = held.nc.Close() })
+
+		far := dialScripted(t, addr)
+		t.Cleanup(func() { _ = far.nc.Close() })
+		far.completeOutboundHandshake(t)
+		far.reachBanThreshold(t)
+
+		require.Eventually(t, func() bool { return m.banList.IsBanned(host) && m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+
+		held.write(t, remoteVersion(4321))
+		requireClosed(t, held.nc)
+		require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+	})
+
+	// Only automatic bans spare these hosts. An operator's ban does not.
+	exempt := []struct {
+		name         string
+		whitelist    []string
+		connectPeers []string
+	}{
+		{name: "whitelisted", whitelist: []string{host}},
+		{name: "configured", connectPeers: []string{host + ":8333"}},
+	}
+
+	for _, tt := range exempt {
+		t.Run("inbound, "+tt.name+", banned by the operator", func(t *testing.T) {
+			m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = tt.connectPeers }, func(m *PeerManager) {
+				require.NoError(t, m.SetWhitelist(tt.whitelist))
+				m.dialTCP = func(string) (net.Conn, error) { return nil, errors.New(errors.ERR_NETWORK_ERROR, "no route") }
+			})
+
+			held := dialScripted(t, acceptFrom(t, m, host))
+			t.Cleanup(func() { _ = held.nc.Close() })
+
+			require.Eventually(t, func() bool {
+				m.admitMu.Lock()
+				defer m.admitMu.Unlock()
+
+				return m.inboundTotal == 1 && m.isBanExempt(&net.TCPAddr{IP: net.ParseIP(host)})
+			}, 5*time.Second, 10*time.Millisecond)
+
+			require.NoError(t, m.banList.Add(host, time.Now().Add(time.Hour)))
+			m.DisconnectHost(host)
+
+			held.write(t, remoteVersion(4321))
+			requireClosed(t, held.nc)
+			require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+
+	t.Run("outbound, dial in progress", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = ln.Close() })
+
+		m := startedManagerWith(t, nil, nil)
+		m.dialTCP = func(string) (net.Conn, error) {
+			// The ban lands while the dial is in progress.
+			if err := m.banList.Add(host, time.Now().Add(time.Hour)); err != nil {
+				return nil, err
+			}
+
+			m.DisconnectHost(host)
+
+			nc, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+
+			return routedConn{Conn: nc, remote: &net.TCPAddr{IP: net.ParseIP(host), Port: 8333}}, nil
+		}
+
+		addrMan := NewAddrMan(ulogger.TestLogger{}, AddrManOptions{})
+		m.openNetworkConnection(t.Context(), addrMan, resolveService(t, host, 8333), 0)
+
+		nc, err := ln.Accept()
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = nc.Close() })
+
+		requireClosed(t, nc)
+		require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+// A ban that cannot be saved still drops the host, and one that ends too soon
+// is extended to the full 24 hours, never cut.
+func TestManager_BanWithAnExistingEntryOrAFailedWrite(t *testing.T) {
+	const host = "203.0.113.7"
+
+	addr := &net.TCPAddr{IP: net.ParseIP(host), Port: 40000}
+
+	tests := []struct {
+		name     string
+		path     string
+		existing string
+		left     time.Duration
+		want     time.Duration
+	}{
+		{name: "the ban list cannot be written", path: filepath.Join(t.TempDir(), "missing", "banlist.json"), want: 24 * time.Hour},
+		{name: "a shorter ban is extended", existing: host, left: time.Minute, want: 24 * time.Hour},
+		{name: "a longer ban is kept", existing: host, left: 48 * time.Hour, want: 48 * time.Hour},
+		{name: "a shorter subnet ban is extended for the host", existing: "203.0.113.0/24", left: time.Minute, want: 24 * time.Hour},
+		{name: "a longer subnet ban is kept", existing: "203.0.113.0/24", left: 48 * time.Hour, want: 48 * time.Hour},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			banList, err := NewBanList(tt.path)
+			require.NoError(t, err)
+
+			if tt.existing != "" {
+				require.NoError(t, banList.Add(tt.existing, time.Now().Add(tt.left)))
+			}
+
+			m := newTestManager(t, banList)
+
+			local, remote := net.Pipe()
+			t.Cleanup(func() { _ = remote.Close() })
+
+			other := NewPeer(PeerConfig{Conn: transport.New(routedConn{Conn: local, remote: addr}, transport.Config{})})
+			m.peers[other] = nil
+
+			require.NoError(t, remote.SetReadDeadline(time.Now().Add(5*time.Second)))
+			m.banMisbehaving(nil, addr)
+
+			var longest time.Time
+
+			for _, entry := range banList.List() {
+				if entry.Until.After(longest) {
+					longest = entry.Until
+				}
+			}
+
+			require.WithinDuration(t, time.Now().Add(tt.want), longest, time.Minute)
+
+			_, err = remote.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF, "the host's connection must be closed")
+		})
+	}
+}
+
+// SVNode never bans an addnode peer. The configured host is exempt when it is
+// the one that connects too, or the ban stops the node dialing it for 24 hours.
+func TestManager_ConfiguredHostIsNotBannedWhenItConnects(t *testing.T) {
+	const host = "203.0.113.7"
+
+	for _, configured := range []string{host + ":8333", "seed.example.com:8333"} {
+		t.Run(configured, func(t *testing.T) {
+			dials := make(chan struct{}, 16)
+
+			m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = []string{configured} }, func(m *PeerManager) {
+				m.dnsLookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP(host)}, nil }
+				m.dialTCP = func(string) (net.Conn, error) {
+					select {
+					case dials <- struct{}{}:
+					default:
+					}
+
+					return nil, errors.New(errors.ERR_NETWORK_ERROR, "no route")
+				}
+			})
+
+			<-dials
+
+			far := dialScripted(t, acceptFrom(t, m, host))
+			t.Cleanup(func() { _ = far.nc.Close() })
+			far.completeOutboundHandshake(t)
+			far.reachBanThreshold(t)
+
+			require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+			require.Empty(t, m.banList.List())
+
+			select {
+			case <-dials:
+			case <-time.After(4 * dialRetryBase):
+				t.Fatal("the configured host is not dialed again")
+			}
+		})
+	}
+}
+
+// A name can resolve to one IP and be reached at another. Both must stay exempt
+// when the name is looked up again, and an IP it no longer has must not.
+func TestManager_ConfiguredNameKeepsTheIPItWasReachedAt(t *testing.T) {
+	const configured = "seed.example.com:8333"
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	at := func(ip string) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: 8333} }
+
+	var lookups atomic.Int32
+
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = []string{configured} }, func(m *PeerManager) {
+		m.dnsLookup = func(context.Context, string) ([]net.IP, error) {
+			if lookups.Add(1) == 1 {
+				return []net.IP{net.ParseIP("203.0.113.8")}, nil
+			}
+
+			return []net.IP{net.ParseIP("203.0.113.9")}, nil
+		}
+		m.dialTCP = func(string) (net.Conn, error) {
+			nc, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+
+			return routedConn{Conn: nc, remote: at("203.0.113.7")}, nil
+		}
+	})
+
+	require.Eventually(t, func() bool { return m.ConnectedCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.True(t, m.isBanExempt(at("203.0.113.7")))
+	require.True(t, m.isBanExempt(at("203.0.113.8")))
+
+	m.resolveConfiguredPeer(t.Context(), configured)
+
+	require.True(t, m.isBanExempt(at("203.0.113.7")), "the IP of the open connection was dropped")
+	require.False(t, m.isBanExempt(at("203.0.113.8")))
+	require.True(t, m.isBanExempt(at("203.0.113.9")))
+}
+
+// A configured name shows its IP only once the dial is through, so an operator's
+// ban of that IP is checked again there, before the node speaks to the host.
+func TestManager_ConfiguredNameAtABannedIPIsNotConnected(t *testing.T) {
+	const host = "203.0.113.7"
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = []string{"seed.example.com:8333"} }, func(m *PeerManager) {
+		require.NoError(t, m.banList.Add(host, time.Now().Add(time.Hour)))
+
+		m.dnsLookup = func(context.Context, string) ([]net.IP, error) { return []net.IP{net.ParseIP(host)}, nil }
+		m.dialTCP = func(string) (net.Conn, error) {
+			nc, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+
+			return routedConn{Conn: nc, remote: &net.TCPAddr{IP: net.ParseIP(host), Port: 8333}}, nil
+		}
+	})
+
+	nc, err := ln.Accept()
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = nc.Close() })
+
+	requireEOF(t, nc, 5*time.Second)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	require.Empty(t, m.nonces, "no peer may be started for a banned IP, or the redial backoff starts over")
+}
+
+// Until a configured name is looked up, the node cannot tell its host from a
+// stranger, and could ban it. So no connection is accepted before that.
+func TestManager_AcceptsOnlyAfterTheFirstLookupOfConfiguredNames(t *testing.T) {
+	release := make(chan struct{})
+
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = []string{"seed.example.com:8333"} }, func(m *PeerManager) {
+		m.dnsLookup = func(ctx context.Context, _ string) ([]net.IP, error) {
+			select {
+			case <-release:
+				return []net.IP{net.ParseIP("203.0.113.7")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		m.dialTCP = func(string) (net.Conn, error) { return nil, errors.New(errors.ERR_NETWORK_ERROR, "no route") }
+	})
+
+	far := dialScripted(t, m.ListenAddrs()[0])
+	t.Cleanup(func() { _ = far.nc.Close() })
+	far.write(t, remoteVersion(4321))
+
+	require.Never(t, func() bool { return m.ConnectedCount() != 0 }, 300*time.Millisecond, 10*time.Millisecond)
+
+	close(release)
+
+	require.Eventually(t, func() bool { return m.ConnectedCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// SVNode never bans an addnode peer: a configured peer that reaches the
+// threshold is disconnected, and dialed again.
+func TestManager_ConfiguredPeerIsNotBannedAtTheThreshold(t *testing.T) {
+	const configured = "203.0.113.7:8333"
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.ConnectPeers = []string{configured} }, func(m *PeerManager) {
+		m.dialTCP = func(string) (net.Conn, error) {
+			nc, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return nil, err
+			}
+
+			return routedConn{Conn: nc, remote: &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 8333}}, nil
+		}
+	})
+
+	nc, err := ln.Accept()
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = nc.Close() })
+
+	far := &scriptedPeer{nc: nc}
+	require.IsType(t, &wire.MsgVersion{}, far.read(t))
+
+	for range banScoreThreshold + 1 {
+		far.write(t, remoteVersion(4321))
+	}
+
+	require.Eventually(t, func() bool { return m.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Empty(t, m.banList.List())
+}
+
+// A ban ends after 24 hours, so a banned configured peer is dialed again once
+// it does, not lost until the node restarts.
+func TestManager_ConfiguredPeerIsDialedAgainAfterItsBan(t *testing.T) {
+	banList, err := NewBanList("")
+	require.NoError(t, err)
+	require.NoError(t, banList.Add("203.0.113.7", time.Now().Add(2*time.Second)))
+
+	dialed := make(chan struct{}, 1)
+
+	m := newTestManager(t, banList)
+	m.tSettings.Legacy.ConnectPeers = []string{"203.0.113.7:8333"}
+	m.dialTCP = func(string) (net.Conn, error) {
+		select {
+		case dialed <- struct{}{}:
+		default:
+		}
+
+		return nil, errors.New(errors.ERR_NETWORK_ERROR, "no route")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	require.NoError(t, m.Start(ctx, nil))
+
+	defer func() { require.NoError(t, m.Stop()) }()
+
+	select {
+	case <-dialed:
+		require.False(t, banList.IsBanned("203.0.113.7"), "a banned peer must not be dialed")
+	case <-time.After(3 * dialRetryBase):
+		t.Fatal("the configured peer was not dialed after its ban ended")
+	}
 }
 
 func TestManagerDialsConfiguredPeer(t *testing.T) {

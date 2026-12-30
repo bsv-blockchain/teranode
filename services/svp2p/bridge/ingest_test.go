@@ -6,11 +6,13 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	txmap "github.com/bsv-blockchain/go-tx-map"
@@ -22,8 +24,10 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation"
+	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/services/svp2p/bridge/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -150,10 +154,21 @@ func serializeTxStream(t *testing.T, txs []*bsvutil.Tx) []byte {
 	return buf.Bytes()
 }
 
+func sealMerkleRoot(msgBlock *wire.MsgBlock) {
+	hashes := make([]chainhash.Hash, len(msgBlock.Transactions))
+	for i, tx := range msgBlock.Transactions {
+		hashes[i] = tx.TxHash()
+	}
+
+	msgBlock.Header.MerkleRoot = merkleRootOfHashes(hashes)
+}
+
 // grindEasyPoW gives a synthetic block the regtest power-of-work limit and a
 // nonce that meets it, so HasMetTargetDifficulty passes without a real miner.
 func grindEasyPoW(t *testing.T, msgBlock *wire.MsgBlock) {
 	t.Helper()
+
+	sealMerkleRoot(msgBlock)
 
 	msgBlock.Header.Bits = 0x207fffff
 
@@ -425,6 +440,74 @@ func TestIngestBlock_ReleasesWaitingOrphansAfterAnAcceptedBlock(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{childHash}, announced, "the released orphan must reach the announcement path")
 }
 
+// At utxostore_laneMigration lanes the accepted block's lane rows are written after ProcessBlock returns,
+// so nothing the validator reports says its transactions are mined. The block's own list must decide, on
+// the inline and the subtree-validation route.
+func TestIngestBlock_DoesNotAnnounceOrphansTheAcceptedBlockMined(t *testing.T) {
+	tests := []struct {
+		name   string
+		dbName string
+		height uint32
+	}{
+		{"below the checkpoint, inline", "ingest_mined_orphans_inline", parentHeight},
+		{"above the checkpoint, subtree validation", "ingest_mined_orphans_normal", 2000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			block := buildSpendableBlock(t)
+			txs := block.Transactions()
+
+			h := newIngestHarness(ctx, t, tt.dbName, false, 0, tt.height)
+
+			for _, tx := range txs[1:3] {
+				prev := tx.MsgTx().TxIn[0].PreviousOutPoint
+				parent := makeIngestTestTx(t, prev.Hash.String())
+				parent.Inputs[0].UnlockingScript = &bscript.Script{}
+
+				_, _, err := h.utxoStore.SpendAndCreate(ctx, parent, 1, utxo.WithCreateOnly(), utxo.WithTXID(&prev.Hash))
+				require.NoError(t, err)
+			}
+
+			subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+			subtreeValidation.On("CheckSubtreeFromBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			h.sm.subtreeValidation = subtreeValidation
+
+			tSettings := newOrphanTestSettings(time.Hour, 100)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			h.sm.orphanPool = newOrphanPool(tSettings, h.sm.logger, func(context.Context, *bt.Tx) (*meta.Data, error) {
+				return &meta.Data{Fee: 100, SizeInBytes: 200}, nil
+			})
+			t.Cleanup(h.sm.orphanPool.stop)
+
+			var raw bytes.Buffer
+			require.NoError(t, txs[3].MsgTx().Serialize(&raw))
+
+			mined, err := bt.NewTxFromBytes(raw.Bytes())
+			require.NoError(t, err)
+
+			child := makeChildOrphanTx(t, *mined.TxIDChainHash(), "child-of-mined-orphan")
+
+			h.sm.orphanPool.add(mined)
+			h.sm.orphanPool.add(child)
+
+			var announced []chainhash.Hash
+
+			h.sm.announceOrphan = func(hash chainhash.Hash, _, _ uint64) {
+				announced = append(announced, hash)
+			}
+
+			header := block.MsgBlock().Header
+			require.NoError(t, h.sm.IngestBlock(ctx, &header, uint64(len(txs)), bytes.NewReader(serializeTxStream(t, txs)), "peer-a"))
+
+			require.Equal(t, []chainhash.Hash{*child.TxIDChainHash()}, announced, "only the orphan the block did not mine is new")
+			require.Zero(t, h.sm.orphanPool.m.Len(), "the mined orphan leaves the pool too")
+		})
+	}
+}
+
 func TestIngestBlock_ParityWithHandleBlockDirect_CoinbaseOnly(t *testing.T) {
 	ctx := context.Background()
 
@@ -593,6 +676,59 @@ func TestIngestBlock_TruncatedStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A body that does not hash to the header's merkle root is refused before any
+// UTXO is written, so a swapped body cannot leave fabricated outputs behind.
+func TestIngestBlock_RejectsABodyThatDoesNotMatchTheHeader(t *testing.T) {
+	ctx := context.Background()
+
+	block := buildSpendableBlock(t)
+	txs := block.Transactions()
+
+	swapped := txs[len(txs)-1].MsgTx().Copy()
+	swapped.TxOut[0].Value--
+
+	body := append([]*bsvutil.Tx{}, txs[:len(txs)-1]...)
+	body = append(body, bsvutil.NewTx(swapped))
+
+	h := newIngestHarness(ctx, t, "ingest_swapped_body", false, 0)
+
+	header := block.MsgBlock().Header
+	err := h.sm.IngestBlock(ctx, &header, uint64(len(body)), bytes.NewReader(serializeTxStream(t, body)), "peer")
+	require.ErrorIs(t, err, errors.ErrBlockInvalid)
+
+	require.Empty(t, h.subtreeStore.ListKeys())
+	require.Nil(t, h.captured.block())
+
+	for _, tx := range body[1:] {
+		hash := *tx.Hash()
+		_, getErr := h.utxoStore.Get(ctx, &hash, fields.BlockIDs)
+		require.Error(t, getErr, "no UTXO may exist for %s", hash)
+	}
+}
+
+// A peer that declares a huge transaction count and sends only the coinbase
+// must not make the node reserve memory for the declared count.
+func TestIngestBlock_DeclaredCountDoesNotSizeAllocations(t *testing.T) {
+	ctx := context.Background()
+
+	block := buildSpendableBlock(t)
+	coinbaseOnly := serializeTxStream(t, block.Transactions()[:1])
+
+	h := newIngestHarness(ctx, t, "ingest_declared_count", false, 0)
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+
+	header := block.MsgBlock().Header
+	err := h.sm.IngestBlock(ctx, &header, 429_000_000, bytes.NewReader(coinbaseOnly), "peer")
+
+	runtime.ReadMemStats(&after)
+
+	require.Error(t, err)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "allocation must not follow the declared count")
 }
 
 // countingCloser is a reader that records how often it was closed, so every

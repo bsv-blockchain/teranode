@@ -112,6 +112,17 @@ func requireEOF(t *testing.T, nc net.Conn, timeout time.Duration) {
 	require.False(t, isTimeout(err), "the node did not close the connection: %v", err)
 }
 
+// requireClosed is requireEOF for a connection that may still hold bytes the
+// node sent before it closed.
+func requireClosed(t *testing.T, nc net.Conn) {
+	t.Helper()
+
+	require.NoError(t, nc.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	_, err := io.Copy(io.Discard, nc)
+	require.False(t, err != nil && isTimeout(err), "the node did not close the connection: %v", err)
+}
+
 func isTimeout(err error) bool {
 	var ne net.Error
 
@@ -181,32 +192,45 @@ func TestInbound_CreateStreamAttachesAndAcksOnNewStream(t *testing.T) {
 // net.cpp:3220-3230: a createstream from a different IP is a DoS attempt →
 // ban + disconnect.
 func TestInbound_CreateStreamFromOtherIPIsBanned(t *testing.T) {
-	m := startedManager(t)
+	tests := []struct {
+		name       string
+		whitelist  []string
+		wantBanned bool
+	}{
+		{name: "banned", wantBanned: true},
+		{name: "whitelisted, refused only", whitelist: []string{"127.0.0.2", "::1"}},
+	}
 
-	id := testAssociationID(8)
-	_ = establishAssociation(t, m, id)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := startedManagerWith(t, nil, func(m *PeerManager) { require.NoError(t, m.SetWhitelist(tt.whitelist)) })
 
-	otherHost, raw := dialFromOtherIP(t, m)
+			id := testAssociationID(8)
+			_ = establishAssociation(t, m, id)
 
-	writeMsg(t, raw, &wire.MsgCreateStream{
-		AssociationID:    id,
-		StreamType:       wire.StreamTypeData1,
-		StreamPolicyName: wire.BlockPriorityStreamPolicy,
-	})
+			otherHost, raw := dialFromOtherIP(t, m)
 
-	rej, ok := readMsg(t, raw, 5*time.Second).(*wire.MsgReject)
-	require.True(t, ok, "a refused createstream must be rejected before the disconnect")
-	require.Equal(t, rejectStreamSetup, rej.Code)
+			writeMsg(t, raw, &wire.MsgCreateStream{
+				AssociationID:    id,
+				StreamType:       wire.StreamTypeData1,
+				StreamPolicyName: wire.BlockPriorityStreamPolicy,
+			})
 
-	// net.cpp:3227-3229 names both endpoints in its own message; ours must
-	// not, or the attacker learns the victim's address.
-	require.Equal(t, reasonOtherAddress, rej.Reason)
-	require.False(t, strings.Contains(rej.Reason, "127.0.0.1"), "the reject must not echo the association's address: %q", rej.Reason)
+			rej, ok := readMsg(t, raw, 5*time.Second).(*wire.MsgReject)
+			require.True(t, ok, "a refused createstream must be rejected before the disconnect")
+			require.Equal(t, rejectStreamSetup, rej.Code)
 
-	requireEOF(t, raw, 5*time.Second)
+			// net.cpp:3227-3229 names both endpoints in its own message; ours must
+			// not, or the attacker learns the victim's address.
+			require.Equal(t, reasonOtherAddress, rej.Reason)
+			require.False(t, strings.Contains(rej.Reason, "127.0.0.1"), "the reject must not echo the association's address: %q", rej.Reason)
 
-	require.True(t, m.banList.IsBanned(otherHost), "the misbehaving IP must be banned")
-	require.False(t, m.associationByID(id).HasStream(wire.StreamTypeData1))
+			requireEOF(t, raw, 5*time.Second)
+
+			require.Equal(t, tt.wantBanned, m.banList.IsBanned(otherHost))
+			require.False(t, m.associationByID(id).HasStream(wire.StreamTypeData1))
+		})
+	}
 }
 
 // dialFromOtherIP reaches the node from a local address that is not the

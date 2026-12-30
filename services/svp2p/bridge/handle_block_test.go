@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/services/svp2p/bridge/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/validator"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -558,6 +559,7 @@ func TestSyncManager_prepareSubtrees(t *testing.T) {
 		Transactions: []*wire.MsgTx{coinbaseMsgTx, regularMsgTx},
 	}
 
+	sealMerkleRoot(msgBlock)
 	block := bsvutil.NewBlock(msgBlock)
 	block.SetHeight(100)
 
@@ -1577,20 +1579,28 @@ func TestCreateTxMap_RejectsABlockWhoseFirstTxIsNotACoinbase(t *testing.T) {
 }
 
 func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
-	for _, preExisting := range []bool{false, true} {
-		name := "created"
-		if preExisting {
-			name = "merged into existing record"
-		}
-
-		t.Run(name, func(t *testing.T) {
+	for i, tc := range []struct {
+		name        string
+		preExisting bool
+		priorID     uint32
+		step        settings.LaneMigration
+		wantIDs     []uint32
+		wantIdxs    []int
+	}{
+		{name: "created", wantIDs: []uint32{42}, wantIdxs: []int{3}},
+		{name: "merged into existing record", preExisting: true, wantIDs: []uint32{42}, wantIdxs: []int{3}},
+		{name: "merged alongside an uncommitted id", preExisting: true, priorID: 7, wantIDs: []uint32{7, 42}, wantIdxs: []int{0, 3}},
+		{name: "merged at shadow", preExisting: true, priorID: 7, step: settings.LaneMigrationShadow, wantIDs: []uint32{7, 42}, wantIdxs: []int{0, 3}},
+		{name: "not merged at lanes, where the mined write has stopped", preExisting: true, priorID: 7, step: settings.LaneMigrationLanes, wantIDs: []uint32{7}, wantIdxs: []int{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
 			logger := ulogger.TestLogger{}
 			tSettings := test.CreateBaseTestSettings(t)
 
-			storeURL, err := url.Parse("sqlitememory:///test_create_utxos_subtree_idx_" + name[:3])
+			storeURL, err := url.Parse(fmt.Sprintf("sqlitememory:///test_create_utxos_subtree_idx_%d", i))
 			require.NoError(t, err)
 
 			utxoStore, err := utxosql.New(ctx, logger, tSettings, storeURL)
@@ -1601,10 +1611,16 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
 			txHash := *tx.TxIDChainHash()
 
-			if preExisting {
-				_, err = utxoStore.Create(ctx, tx, 100)
+			if tc.preExisting {
+				if tc.priorID != 0 {
+					_, err = utxoStore.Create(ctx, tx, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: tc.priorID, BlockHeight: 100}))
+				} else {
+					_, err = utxoStore.Create(ctx, tx, 100)
+				}
 				require.NoError(t, err)
 			}
+
+			tSettings.UtxoStore.LaneMigration = tc.step
 
 			sm := &svp2pBridge{settings: tSettings, logger: logger, utxoStore: utxoStore}
 
@@ -1618,8 +1634,99 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 
 			got, err := utxoStore.Get(ctx, &txHash, fields.BlockIDs, fields.SubtreeIdxs)
 			require.NoError(t, err)
-			require.Equal(t, []uint32{42}, got.BlockIDs)
-			require.Equal(t, []int{3}, got.SubtreeIdxs)
+			require.Equal(t, tc.wantIDs, got.BlockIDs)
+			require.Equal(t, tc.wantIdxs, got.SubtreeIdxs)
+		})
+	}
+}
+
+func TestMerkleRootOfHashesMatchesTheSubtreeTree(t *testing.T) {
+	for n := 1; n <= 9; n++ {
+		hashes := make([]chainhash.Hash, n)
+		nodes := make([]subtreepkg.Node, n)
+
+		for i := range hashes {
+			hashes[i] = chainhash.DoubleHashH([]byte{byte(n), byte(i)})
+			nodes[i] = subtreepkg.Node{Hash: hashes[i]}
+		}
+
+		tree, err := subtreepkg.BuildMerkleTreeStoreFromBytes(nodes)
+		require.NoError(t, err)
+
+		want := (*tree)[len(*tree)-1]
+
+		require.Equal(t, want, merkleRootOfHashes(hashes), "%d hashes", n)
+	}
+
+	require.Equal(t, chainhash.Hash{}, merkleRootOfHashes(nil))
+}
+
+func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T) {
+	ctx := context.Background()
+	txOrder := []chainhash.Hash{{0xcb}, {0xaa}}
+
+	blockWithNonce := func(nonce uint32) *model.Block {
+		return &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Nonce: nonce}}
+	}
+
+	oursBlock, otherBlock := blockWithNonce(1), blockWithNonce(2)
+	ours, other := *oursBlock.Header.Hash(), *otherBlock.Header.Hash()
+	require.NotEqual(t, ours, other)
+
+	tests := []struct {
+		name      string
+		blockIDs  []uint32
+		stored    map[uint64]*model.Block
+		wantID    uint32
+		wantFound bool
+		lookupErr error
+		utxoErr   error
+	}{
+		{name: "the id belongs to this block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: oursBlock}, wantID: 7, wantFound: true},
+		{name: "an uncommitted id may be reserved for another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}},
+		{name: "the id belongs to another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: otherBlock}},
+		{name: "a failed lookup fails the block", blockIDs: []uint32{7}, lookupErr: errors.NewServiceError("down")},
+		{name: "the second id is the one that fits", blockIDs: []uint32{7, 9}, stored: map[uint64]*model.Block{7: otherBlock, 9: oursBlock}, wantID: 9, wantFound: true},
+		{name: "a missing utxo record means nothing is recorded", utxoErr: errors.NewTxNotFoundError("no tx")},
+		{name: "a failed utxo read fails the block", utxoErr: errors.NewStorageError("down")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			utxoStore := &utxo.MockUtxostore{}
+			if tt.utxoErr != nil {
+				utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return((*meta.Data)(nil), tt.utxoErr)
+			} else {
+				utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return(&meta.Data{BlockIDs: tt.blockIDs}, nil)
+			}
+
+			bc := &blockchain.Mock{}
+			for _, id := range tt.blockIDs {
+				if tt.lookupErr != nil {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return((*model.Block)(nil), tt.lookupErr)
+				} else if b, ok := tt.stored[uint64(id)]; ok {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return(b, nil)
+				} else {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return((*model.Block)(nil), errors.NewBlockNotFoundError("no block"))
+				}
+			}
+
+			sm := &svp2pBridge{logger: ulogger.TestLogger{}, utxoStore: utxoStore, blockchainClient: bc}
+
+			id, found, err := sm.reuseBlockIDFromUTXO(ctx, blockIdent{hash: ours}, txOrder)
+			if tt.lookupErr != nil {
+				require.ErrorIs(t, err, tt.lookupErr)
+				return
+			}
+
+			if tt.utxoErr != nil && !errors.Is(tt.utxoErr, errors.ErrTxNotFound) {
+				require.ErrorIs(t, err, tt.utxoErr)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.wantFound, found)
+			require.Equal(t, tt.wantID, id)
 		})
 	}
 }

@@ -1,13 +1,22 @@
 package protocol
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"math/big"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -431,6 +440,117 @@ func TestGetNextWorkRequired_InsufficientContext(t *testing.T) {
 	// no ancestors, so it is reported as uncheckable rather than panicking.
 	_, validated = GetNextWorkRequired(chain.idx, params, HeaderNode{Height: 600000}, 0)
 	require.False(t, validated)
+}
+
+// Runs this port and services/blockchain's calculator, which block validation judges a block's nBits
+// with, over the same chains. A difference would refuse an honest header here or accept one there.
+func TestGetNextWorkRequired_MatchesBlockchainCalculator(t *testing.T) {
+	mainnet := *daaTestParams()
+	teratestnet := chaincfg.TeraTestNetParams
+	teratestnet.BIP0034Height = 1_000_000 // every stored block reuses one coinbase
+
+	uniform := func(interval int64) func(int) int64 { return func(int) int64 { return interval } }
+
+	tests := []struct {
+		name     string
+		params   chaincfg.Params
+		shift    uint // the chain's target is powLimit >> shift
+		interval func(i int) int64
+		// wantRatio is the new target over the chain's own, or 0 when it is not a round figure.
+		wantRatio float64
+	}{
+		{"on schedule", mainnet, 8, uniform(600), 1},
+		{"at the 72 spacing clamp", mainnet, 8, uniform(300), 0.5},
+		{"below the 72 spacing clamp", mainnet, 8, uniform(60), 0.5},
+		{"no time passed", mainnet, 8, uniform(0), 0.5},
+		{"time runs backwards", mainnet, 8, uniform(-30), 0.5},
+		{"at the 288 spacing clamp", mainnet, 8, uniform(1200), 2},
+		{"above the 288 spacing clamp", mainnet, 8, uniform(3000), 2},
+		{"clipped to the powLimit", mainnet, 0, uniform(3000), 1},
+		{"uneven, with equal and reversed timestamps", mainnet, 8, func(i int) int64 { return []int64{700, 0, -200, 1500, 431}[i%5] }, 0},
+		{"teratestnet, below the clamp", teratestnet, 8, uniform(60), 0.5},
+		{"teratestnet, uneven", teratestnet, 8, func(i int) int64 { return []int64{700, 0, -200, 900, 431}[i%5] }, 0},
+	}
+
+	const tipHeight = 156
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.ChainCfgParams = &tt.params
+
+			store, err := blockchainstore.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, store.Close(context.Background())) })
+
+			calculator, err := blockchain.NewDifficulty(store, ulogger.TestLogger{}, tSettings)
+			require.NoError(t, err)
+
+			genesis, err := model.NewBlockFromMsgBlock(tt.params.GenesisBlock, nil)
+			require.NoError(t, err)
+
+			coinbase := genesis.CoinbaseTx
+			coinbase.LockTime = 1 // so the store does not take a block for a second genesis
+
+			idx, err := NewHeaderIndex(&tt.params.GenesisBlock.Header)
+			require.NoError(t, err)
+
+			chain := &daaChain{idx: idx, tip: &tt.params.GenesisBlock.Header, count: 1}
+			startBits := compactFromTarget(new(big.Int).Rsh(tt.params.PowLimit, tt.shift))
+			spacing := targetSpacingSeconds(&tt.params)
+
+			for height := int32(1); height <= tipHeight; height++ {
+				chain.extend(t, tt.interval(int(height)), startBits)
+
+				var raw bytes.Buffer
+				require.NoError(t, chain.tip.Serialize(&raw))
+
+				header, err := model.NewBlockHeaderFromBytes(raw.Bytes())
+				require.NoError(t, err)
+
+				_, _, err = store.StoreBlock(t.Context(), &model.Block{Header: header, CoinbaseTx: coinbase, TransactionCount: 1}, "test")
+				require.NoError(t, err)
+
+				if height < daaMinParentHeight-1 {
+					continue
+				}
+
+				parent, ok := chain.idx.Lookup(chain.tip.BlockHash())
+				require.True(t, ok)
+				require.Equal(t, height, parent.Height)
+
+				// The second time is past the minimum-difficulty threshold where the network has one.
+				for _, headerTime := range []int64{parent.Time + spacing, parent.Time + 2*spacing + 1} {
+					want, err := calculator.CalcNextWorkRequired(t.Context(), header, uint32(height), headerTime) //nolint:gosec // a fixture height
+					require.NoError(t, err)
+
+					wantBits := binary.LittleEndian.Uint32(want.CloneBytes())
+					minDifficulty := tt.params.ReduceMinDifficulty && headerTime > parent.Time+2*spacing
+
+					got, validated := GetNextWorkRequired(chain.idx, &tt.params, parent, headerTime)
+
+					// By design the two differ for a parent at 147: the window is one block short,
+					// so services/blockchain answers the powLimit and this port gives no answer.
+					if height < daaMinParentHeight && !minDifficulty {
+						require.False(t, validated, "parent %d", height)
+						require.Equal(t, tt.params.PowLimitBits, wantBits, "parent %d", height)
+
+						continue
+					}
+
+					require.True(t, validated, "parent %d", height)
+					require.Equal(t, wantBits, got, "parent %d: want %#x, got %#x", height, wantBits, got)
+
+					if minDifficulty {
+						require.Equal(t, tt.params.PowLimitBits, got)
+					} else if tt.wantRatio != 0 {
+						ratio, _ := new(big.Rat).SetFrac(testTarget(got), testTarget(startBits)).Float64()
+						require.InDelta(t, tt.wantRatio, ratio, 0.001, "parent %d", height)
+					}
+				}
+			}
+		})
+	}
 }
 
 // TestGetNextWorkRequired_ShallowestParentMatchesBlockchain pins that the first

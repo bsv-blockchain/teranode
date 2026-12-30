@@ -24,7 +24,12 @@ func newByteBudget(limit int64) *byteBudget {
 }
 
 // tryCharge reserves n bytes and reports whether the reservation was granted.
+// A nil budget grants every charge.
 func (b *byteBudget) tryCharge(n int64) bool {
+	if b == nil {
+		return true
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -39,6 +44,10 @@ func (b *byteBudget) tryCharge(n int64) bool {
 
 // release returns n bytes reserved by a successful tryCharge.
 func (b *byteBudget) release(n int64) {
+	if b == nil {
+		return
+	}
+
 	b.mu.Lock()
 	b.used -= n
 	b.mu.Unlock()

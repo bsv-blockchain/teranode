@@ -80,13 +80,11 @@ func Test_HandleBlockDirect(t *testing.T) {
 	_ = blockchainClient.AddBlock(ctx, &blockToAdd, "test")
 
 	blockAssemblyClient.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{
-		BlockAssemblyState:    "",
-		SubtreeProcessorState: "",
-		SubtreeCount:          0,
-		TxCount:               0,
-		QueueCount:            0,
-		CurrentHeight:         0,
-		CurrentHash:           "",
+		BlockAssemblyState: "",
+		SubtreeCount:       0,
+		TxCount:            0,
+		QueueCount:         0,
+		CurrentHeight:      0,
 	}, nil)
 
 	blockBytes, err := block.Bytes()

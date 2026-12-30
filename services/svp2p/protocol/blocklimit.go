@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
 	"github.com/bsv-blockchain/teranode/settings"
 )
 
@@ -24,4 +25,17 @@ func BlockPayloadLimit(tSettings *settings.Settings) uint64 {
 	}
 
 	return uint64(tSettings.Policy.ExcessiveBlockSize)
+}
+
+// TxPayloadLimit is the largest transaction a connection delivers, taken from
+// the maxtxsizepolicy setting: validation refuses a larger one, so buffering it
+// only spends memory. With no policy limit it is SVNode's consensus
+// transaction size, the most any tx message may declare.
+func TxPayloadLimit(tSettings *settings.Settings) uint64 {
+	if tSettings == nil || tSettings.Policy == nil || tSettings.Policy.MaxTxSizePolicy <= 0 ||
+		uint64(tSettings.Policy.MaxTxSizePolicy) > transport.MaxTxPayloadConsensus {
+		return transport.MaxTxPayloadConsensus
+	}
+
+	return uint64(tSettings.Policy.MaxTxSizePolicy)
 }

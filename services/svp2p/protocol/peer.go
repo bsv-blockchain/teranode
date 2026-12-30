@@ -342,7 +342,14 @@ type PeerConfig struct {
 	// SVNode has no equivalent — Misbehaving (net_processing.cpp:609) is
 	// unconditional and only `-banscore` is tunable — so this is a Teranode
 	// behavior carried from legacy, cited by file rather than by C++ line.
+	//
+	// The manager sets it for a whitelisted peer too: legacy addBanScore
+	// returns before the counter for one as well.
 	DisableBanning bool
+
+	// OnBanThreshold runs when the score reaches BanThreshold, before the
+	// connection closes, so the host is banned by the time it can redial.
+	OnBanThreshold func()
 
 	// Sync is the manager's sync dispatch, or nil when block sync is not
 	// wired (the Phase 1 shape: handshake and ping only).
@@ -523,9 +530,12 @@ type ingestReport struct {
 const ingestReportQueue = 4
 
 func NewPeer(cfg PeerConfig) *Peer {
+	handshake := cfg.Handshake
+	handshake.DisableBanning = cfg.DisableBanning
+
 	return &Peer{
 		cfg:         cfg,
-		hs:          NewHandshake(withBanning(cfg.Handshake, cfg.DisableBanning)),
+		hs:          NewHandshake(handshake),
 		established: make(chan struct{}),
 		connectedAt: time.Now(),
 		gone:        make(chan struct{}),
@@ -578,6 +588,10 @@ func NewPeer(cfg PeerConfig) *Peer {
 func (p *Peer) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Runs after p.gone closes, so a report queued behind it is drained by the
+	// ingest goroutine itself (startIngestRequest).
+	defer p.drainIngestReports()
 
 	defer p.goneOnce.Do(func() { close(p.gone) })
 	// Runs after Run's loop, the only caller of queueTx, has ended, so no
@@ -672,28 +686,29 @@ func (p *Peer) Run(ctx context.Context) error {
 			// waiting on us, unable to send anything else.
 			resetIdle()
 
-			if p.cfg.Sync == nil && report.outcome.AfterReport != nil {
-				go report.outcome.AfterReport()
-			}
+			var (
+				delta int
+				err   error
+			)
 
 			if p.cfg.Sync != nil {
 				// A block the pipeline rejected is the peer's fault, and the
 				// dispatcher says so by returning an error. It also returns
 				// the misbehavior delta the reject earned.
-				delta, err := p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
+				delta, err = p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
+			}
 
-				if report.outcome.AfterReport != nil {
-					go report.outcome.AfterReport()
-				}
+			report.runAfterReport()
 
+			if p.cfg.Sync != nil {
 				// Scored BEFORE the error is acted on, matching SVNode's own
 				// order and dispatchAddr's: BlockDownloadTracker::BlockChecked
 				// calls Misbehaving(node, nDoS, ...) for the sourcing node and
 				// the ban decision follows from the counter
 				// (net/block_download_tracker.cpp:113-127,
 				// net_processing.cpp:609-633). A disconnect that skipped the
-				// score would lose the evidence the ban threshold is counting,
-				// and the peer would reconnect with a clean record.
+				// score would skip the ban with it, and the peer could
+				// reconnect at once: the score itself dies with the connection.
 				if scoreErr := p.scoreMisbehavior(delta); scoreErr != nil && err == nil {
 					return p.disconnect(scoreErr)
 				}
@@ -987,12 +1002,13 @@ func (p *Peer) dispatchSync(msg wire.Message, established, firstEstablished bool
 
 		// A disconnect error still leaves the round held by this peer: the
 		// caller drops it, and PeerManager.runPeer drives PeerDisconnected,
-		// which is what releases the sync slot (headersync.go OnHeaders).
-		if err != nil {
-			return err
+		// which is what releases the sync slot (headersync.go OnHeaders). The
+		// score is applied first, or the ban it earns is lost.
+		if scoreErr := p.scoreMisbehavior(delta); scoreErr != nil && err == nil {
+			return scoreErr
 		}
 
-		if err := p.scoreMisbehavior(delta); err != nil {
+		if err != nil {
 			return err
 		}
 
@@ -1242,6 +1258,10 @@ func (p *Peer) scoreMisbehavior(delta int) error {
 
 func (p *Peer) checkBanThreshold(score int) error {
 	if p.cfg.BanThreshold > 0 && score >= p.cfg.BanThreshold {
+		if p.cfg.OnBanThreshold != nil {
+			p.cfg.OnBanThreshold()
+		}
+
 		return errors.New(errors.ERR_NETWORK_PEER_MALICIOUS, "svp2p: misbehavior threshold reached (score %d)", score)
 	}
 
@@ -1331,11 +1351,42 @@ func (p *Peer) startIngestRequest(ctx context.Context, hash chainhash.Hash, req 
 			p.cfg.Logger.Debugf("[svp2p] block stream %s from %s closed with: %v", hash, req.PeerAddr, err)
 		}
 
+		report := ingestReport{hash: hash, outcome: outcome}
+
 		select {
-		case p.ingestCh <- ingestReport{hash: hash, outcome: outcome}:
+		case p.ingestCh <- report:
 		case <-p.gone:
+			report.runAfterReport()
+		}
+
+		// The send above can win against a closed p.gone, after Run drained.
+		select {
+		case <-p.gone:
+			p.drainIngestReports()
+		default:
 		}
 	}()
+}
+
+// runAfterReport starts the work the outcome queued behind its report, if any.
+func (r ingestReport) runAfterReport() {
+	if r.outcome.AfterReport != nil {
+		go r.outcome.AfterReport()
+	}
+}
+
+// drainIngestReports takes the reports Run will never read, once the peer is
+// gone. The manager releases the peer's downloads itself (peerGone), so only the
+// work queued behind each report is left to do.
+func (p *Peer) drainIngestReports() {
+	for {
+		select {
+		case report := <-p.ingestCh:
+			report.runAfterReport()
+		default:
+			return
+		}
+	}
 }
 
 // queueTx hands one inbound tx to txIngestLoop instead of validating it on
@@ -1399,7 +1450,7 @@ func (p *Peer) startIngestRequest(ctx context.Context, hash chainhash.Hash, req 
 func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
 	size := int64(msg.SerializeSize())
 
-	if p.cfg.TxBudget != nil && !p.cfg.TxBudget.tryCharge(size) {
+	if !p.cfg.TxBudget.tryCharge(size) {
 		p.dropTx(hash, "byte budget exhausted")
 
 		return
@@ -1408,10 +1459,7 @@ func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
 	select {
 	case p.txMsgCh <- msg:
 	default:
-		if p.cfg.TxBudget != nil {
-			p.cfg.TxBudget.release(size)
-		}
-
+		p.cfg.TxBudget.release(size)
 		p.dropTx(hash, "queue full")
 	}
 }
@@ -1453,9 +1501,7 @@ func (p *Peer) txIngestLoop(ctx context.Context) {
 
 // releaseTx returns a queued transaction's bytes to the node-wide budget.
 func (p *Peer) releaseTx(msg *wire.MsgTx) {
-	if p.cfg.TxBudget != nil {
-		p.cfg.TxBudget.release(int64(msg.SerializeSize()))
-	}
+	p.cfg.TxBudget.release(int64(msg.SerializeSize()))
 }
 
 // drainTxQueue releases the budget held by transactions still queued when the
@@ -1708,11 +1754,4 @@ func randNonce() uint64 {
 	_, _ = rand.Read(b[:])
 
 	return binary.LittleEndian.Uint64(b[:])
-}
-
-// withBanning carries the peer's no-banning switch into its handshake config.
-func withBanning(cfg HandshakeConfig, disabled bool) HandshakeConfig {
-	cfg.DisableBanning = disabled
-
-	return cfg
 }

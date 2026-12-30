@@ -36,7 +36,8 @@ const defaultFirstMessageTimeout = 60 * time.Second
 const extLengthMarker = uint32(0xffffffff)
 
 // misbehavingBanDuration is the bantime SVNode gives BanReasonNodeMisbehaving
-// (net.cpp:3225 Ban(fromAddr, BanReasonNodeMisbehaving), DEFAULT_MISBEHAVING_BANTIME).
+// (net.cpp:3225 Ban(fromAddr, BanReasonNodeMisbehaving), DEFAULT_MISBEHAVING_BANTIME),
+// and legacy's defaultBanDuration.
 const misbehavingBanDuration = 24 * time.Hour
 
 var (
@@ -326,8 +327,8 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 	if !sameHost(nc.RemoteAddr(), a.RemoteAddr()) {
 		to := hostOf(a.RemoteAddr())
 
-		if err := m.banList.Add(from, time.Now().Add(misbehavingBanDuration)); err != nil {
-			m.logger.Errorf("[svp2p] cannot ban %s: %v", from, err)
+		if !m.isBanExempt(nc.RemoteAddr()) {
+			m.banHost(from, nil)
 		}
 
 		return streamSetupFailure(reasonOtherAddress,
@@ -366,6 +367,7 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 		RecvQueueLen:    recvQueueLen,
 		WriteTimeout:    writeTimeout,
 		MaxBlockPayload: m.maxBlockPayload,
+		MaxTxPayload:    m.maxTxPayload,
 		Logger:          m.logger,
 		StreamType:      cs.StreamType,
 	})
@@ -704,6 +706,7 @@ func (m *PeerManager) openNewStreamConnection(ctx context.Context, ps pendingStr
 		RecvQueueLen:    recvQueueLen,
 		WriteTimeout:    writeTimeout,
 		MaxBlockPayload: m.maxBlockPayload,
+		MaxTxPayload:    m.maxTxPayload,
 		Logger:          m.logger,
 		StreamType:      ack.StreamType,
 	})

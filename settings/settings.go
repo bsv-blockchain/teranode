@@ -938,6 +938,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// only the old key keeps the behaviour, with a deprecation warning.
 			DisableDNSSeed: getBoolWithFallback("legacy_disableDNSSeed", "legacy_config_DisableDNSSeed", false, alternativeContext...),
 			DisableBanning: getBoolWithFallback("legacy_disableBanning", "legacy_config_DisableBanning", false, alternativeContext...),
+			Whitelists:     getMultiStringWithFallback("legacy_whitelists", "legacy_config_Whitelists", "|", []string{}, alternativeContext...),
 			CompactBlocks:  getBool("legacy_compactBlocks", false, alternativeContext...),
 			CompactBlocksRecentTxs: func() int {
 				n := getInt("legacy_compactBlocksRecentTxs", defaultCompactBlocksRecentTxs, alternativeContext...)

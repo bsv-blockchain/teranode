@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/services/svp2p/svp2ptest"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -26,6 +27,41 @@ func compactBlocksManager(t *testing.T, tweak func(*settings.Settings)) *PeerMan
 	}, func(m *PeerManager) {
 		m.SetTxIndex(&fakeTxIndex{})
 	})
+}
+
+// A cmpctblock header is judged as a headers entry is, so one that contradicts a
+// checkpoint must earn the same score, or the sender escapes the ban.
+func TestCompactBlock_ScoresAHeaderThatContradictsACheckpoint(t *testing.T) {
+	f := newSyncFixture(t, 120)
+	held := f.chain[59].BlockHash()
+	other := chainhash.Hash{0xDE, 0xAD}
+
+	tests := []struct {
+		name        string
+		checkpoint  chaincfg.Checkpoint
+		header      *wire.BlockHeader
+		wantMessage string
+	}{
+		{name: "fork below the last checkpoint", checkpoint: chaincfg.Checkpoint{Height: 60, Hash: &held}, header: minedChild(f.chain[29], testEasyBits, 7001), wantMessage: "forks below the last checkpoint"},
+		{name: "wrong hash at a checkpoint height", checkpoint: chaincfg.Checkpoint{Height: 121, Hash: &other}, header: minedChild(f.tip(), testEasyBits, 7002), wantMessage: "does not match expected checkpoint hash"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newTestManager(t, nil)
+			m.tSettings.Legacy.CompactBlocks = true
+			m.tSettings.ChainCfgParams = syncTestParams([]chaincfg.Checkpoint{tt.checkpoint})
+			m.SetTxIndex(&fakeTxIndex{})
+			require.NoError(t, m.ConfigureSync(SyncConfig{Index: f.idx, Ingestor: &recordingBodyIngestor{}}))
+
+			out, ready, score, err := m.CompactBlock(t.Context(), fullNodePeer("1.2.3.4:8333"), &wire.MsgCmpctBlock{Header: *tt.header})
+
+			require.ErrorContains(t, err, tt.wantMessage)
+			require.Equal(t, scoreCheckpoint, score)
+			require.Nil(t, out)
+			require.Nil(t, ready)
+		})
+	}
 }
 
 // TestSendCmpct_SentOnceToInboundPeerWhenEnabled is SVNode's

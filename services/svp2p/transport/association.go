@@ -156,6 +156,20 @@ func (a *Association) MaxBlockPayload(t wire.StreamType) (uint64, bool) {
 	return c.MaxBlockPayload(), true
 }
 
+// MaxTxPayload is MaxBlockPayload for the largest transaction the named stream
+// delivers.
+func (a *Association) MaxTxPayload(t wire.StreamType) (uint64, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	c, ok := a.streams[t]
+	if !ok {
+		return 0, false
+	}
+
+	return c.MaxTxPayload(), true
+}
+
 func (a *Association) HasStream(t wire.StreamType) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()

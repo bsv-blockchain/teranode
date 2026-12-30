@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	inmemorykafka "github.com/bsv-blockchain/teranode/util/kafka/in_memory_kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +30,8 @@ type txmetaTestEntry struct {
 	hash   chainhash.Hash
 	action byte
 	meta   meta.Data
+	// raw, when set, is the entry's content as is, in place of one built from meta.
+	raw []byte
 }
 
 func buildTXmetaBatchMessage(t *testing.T, entries []txmetaTestEntry) []byte {
@@ -41,17 +44,17 @@ func buildTXmetaBatchMessage(t *testing.T, entries []txmetaTestEntry) []byte {
 		buf = append(buf, entry.hash[:]...)
 		buf = append(buf, entry.action)
 
-		if entry.action == txmetacache.WireActionADD {
+		content := entry.raw
+
+		if content == nil && entry.action == txmetacache.WireActionADD {
 			metaBytes, err := entry.meta.MetaBytes()
 			require.NoError(t, err)
 
-			lenBuf := make([]byte, 4)
-			binary.LittleEndian.PutUint32(lenBuf, uint32(len(metaBytes))) //nolint:gosec // test data
-			buf = append(buf, lenBuf...)
-			buf = append(buf, metaBytes...)
-		} else {
-			buf = append(buf, 0, 0, 0, 0)
+			content = metaBytes
 		}
+
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(content))) //nolint:gosec // test data
+		buf = append(buf, content...)
 	}
 
 	return buf
@@ -310,13 +313,14 @@ func TestHandleTxMetaMessage_CoinbaseAndInBlockSkip(t *testing.T) {
 		size uint64
 	}
 
-	err := handleTxMetaMessage(ulogger.TestLogger{}, &kafka.KafkaMessage{Value: data}, nil, func(hash chainhash.Hash, fee, size uint64) {
+	err := handleTxMetaMessage(ulogger.TestLogger{}, &settings.Settings{}, &kafka.KafkaMessage{Value: data}, nil, func(hash chainhash.Hash, fee, size uint64) {
 		got = append(got, struct {
 			hash chainhash.Hash
 			fee  uint64
 			size uint64
 		}{hash, fee, size})
 	})
+
 	require.NoError(t, err)
 
 	require.Len(t, got, 1, "only the plain, non-coinbase, not-in-block ADD entry should reach onTx")
@@ -325,14 +329,73 @@ func TestHandleTxMetaMessage_CoinbaseAndInBlockSkip(t *testing.T) {
 	require.Equal(t, uint64(250), got[0].size)
 }
 
+// From utxostore_laneMigration shadow on, the validator sends lane encodings in place of the plain one.
+// A transaction in either is relayed as a plain one is; strict lane input takes the full one only.
+func TestHandleTxMetaMessage_LaneEntriesAreRelayed(t *testing.T) {
+	plainHash, laneHash, ownHash, inBlockHash, badHash := testHash(1), testHash(2), testHash(3), testHash(4), testHash(5)
+
+	content := func(fee uint64, inBlock, ownOnly bool) []byte {
+		data := meta.Data{Fee: fee, SizeInBytes: 250, InBlock: inBlock, LanePosition: lane.Pack(9, 100)}
+
+		encode := func() ([]byte, error) { return data.LaneMetaBytesInto(nil, nil) }
+		if ownOnly {
+			encode = data.CacheBytes
+		}
+
+		b, err := encode()
+		require.NoError(t, err)
+
+		return b
+	}
+
+	plain := meta.Data{Fee: 100, SizeInBytes: 250}
+	plainBytes, err := plain.MetaBytes()
+	require.NoError(t, err)
+
+	data := buildTXmetaBatchMessage(t, []txmetaTestEntry{
+		{hash: badHash, action: txmetacache.WireActionADDLane, raw: plainBytes},
+		{hash: plainHash, action: txmetacache.WireActionADD, raw: plainBytes},
+		{hash: laneHash, action: txmetacache.WireActionADDLane, raw: content(200, false, false)},
+		{hash: ownHash, action: txmetacache.WireActionADDOwn, raw: content(300, false, true)},
+		{hash: inBlockHash, action: txmetacache.WireActionADDLane, raw: content(400, true, false)},
+	})
+
+	all := map[chainhash.Hash]uint64{plainHash: 100, laneHash: 200, ownHash: 300}
+
+	tests := []struct {
+		step settings.LaneMigration
+		want map[chainhash.Hash]uint64
+	}{
+		{settings.LaneMigrationOff, all},
+		{settings.LaneMigrationShadow, all},
+		{settings.LaneMigrationLanes, map[chainhash.Hash]uint64{laneHash: 200}},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.step), func(t *testing.T) {
+			tSettings := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: tt.step}}
+			idx := NewRecentTxIndex(16, noFetch)
+			relayed := map[chainhash.Hash]uint64{}
+
+			err := handleTxMetaMessage(ulogger.TestLogger{}, tSettings, &kafka.KafkaMessage{Value: data}, idx, func(hash chainhash.Hash, fee, _ uint64) {
+				relayed[hash] = fee
+			})
+			require.NoError(t, err)
+			require.Equal(t, tt.want, relayed)
+			require.Equal(t, len(tt.want), idx.Len(), "compact block reconstruction needs the same transactions")
+		})
+	}
+}
+
 // TestHandleTxMetaMessage_UnparseableMessageIsSkippedNotRetried mirrors
 // handleBlocksFinalMessage's own never-going-to-become-parseable discipline:
 // a message decodeTxMetaBatch cannot parse logs and returns nil, not an
 // error, so the Kafka consumer never retries it.
 func TestHandleTxMetaMessage_UnparseableMessageIsSkippedNotRetried(t *testing.T) {
-	err := handleTxMetaMessage(ulogger.TestLogger{}, &kafka.KafkaMessage{Value: []byte{0x01}}, nil, func(chainhash.Hash, uint64, uint64) {
+	err := handleTxMetaMessage(ulogger.TestLogger{}, &settings.Settings{}, &kafka.KafkaMessage{Value: []byte{0x01}}, nil, func(chainhash.Hash, uint64, uint64) {
 		t.Fatal("onTx must not be called for an unparseable message")
 	})
+
 	require.NoError(t, err)
 }
 

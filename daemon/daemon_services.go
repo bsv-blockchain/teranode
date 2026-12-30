@@ -840,9 +840,9 @@ func needsLaneReader(subtreeValidation, blockValidation, validator, blockAssembl
 }
 
 // laneReaderWanted is needsLaneReader for the services args and the config switch on, as Start
-// reads them.
+// reads them. svp2p always keeps the index: it judges by it whether an orphan is mined.
 func laneReaderWanted(args []string, localValidator bool) bool {
-	return needsLaneReader(
+	return serviceEnabled(serviceSvp2pFormal, args) || needsLaneReader(
 		serviceEnabled(serviceSubtreeValidationFormal, args),
 		serviceEnabled(serviceBlockValidationFormal, args),
 		serviceEnabled(serviceValidatorFormal, args),
@@ -862,9 +862,10 @@ func createsRecords(validator, blockValidation, subtreeValidation, blockAssembly
 }
 
 // laneLeaseWanted is createsRecords for the services args and the config switch on, as Start reads
-// them.
+// them. svp2p always takes a lease: below the checkpoint it creates a block's records itself,
+// whichever validator it uses.
 func laneLeaseWanted(args []string, localValidator bool) bool {
-	return createsRecords(
+	return serviceEnabled(serviceSvp2pFormal, args) || createsRecords(
 		serviceEnabled(serviceValidatorFormal, args),
 		serviceEnabled(serviceBlockValidationFormal, args),
 		serviceEnabled(serviceSubtreeValidationFormal, args),

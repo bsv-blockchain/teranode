@@ -23,15 +23,12 @@ Three things are deliberately absent:
   version second (`net_processing.cpp:2390-2394`; go-wire's `MsgSendcmpct` is
   `{SendCmpct bool, Version uint64}`). That announce bool IS BIP152
   high-bandwidth mode. There is no separate flag for it.
-- **svp2p never serves a compact block, and it answers nothing when asked for
-  one.** A `getdata` for `MSG_CMPCT_BLOCK` is not recognised: `OnGetData` maps
-  only `InvTypeTx`, `InvTypeBlock` and `InvTypeFilteredBlock`
-  (`services/svp2p/protocol/serving.go:495-505`), and everything else becomes
-  `getDataUnsupported` (`serving.go:336-339`). That entry draws a warning log
-  and no reply at all — not even a `notfound` (`getdata.go:246-248`) — and it
-  does not end the serving pass, because `blockType()` is false for it
-  (`serving.go:342-345`). SVNode instead falls back to the full block
-  (`net_processing.cpp:1310-1312`). This port does not.
+- **svp2p never serves a compact block. It answers a request for one with the
+  full block**, which BIP152 allows. `OnGetData`
+  (`services/svp2p/protocol/serving.go`) classifies `MSG_CMPCT_BLOCK` as an
+  ordinary block request, so it also ends the serving pass as `MSG_BLOCK` does.
+  SVNode falls back to the full block in the same way for a block too deep to
+  serve compact (`net_processing.cpp:1310-1312`).
 - **svp2p records what it never acts on.** An inbound `sendcmpct` sets
   `fPreferHeaderAndIDs` from the peer's announce bool
   (`services/svp2p/protocol/syncstate.go:538-552`). Nothing reads it, because
@@ -145,9 +142,9 @@ happens to the peer.
 |---|---|---|---|
 | `readInvalid` | `cmpctblock` with a null header, or with no short IDs and no prefilled transactions, or over the transaction-count cap (`blockencodings.cpp:87-94`) | 100, disconnect (`net_processing.cpp:3849-3855`) | Claim released |
 | `readInvalid` | A prefilled index that is not strictly increasing, or out of range (`blockencodings.cpp:101-122`) | 100, disconnect (`net_processing.cpp:3849-3855`) | Claim released |
-| `readInvalid` | Two equal short IDs in one message (divergence, see section 7) | 100, disconnect | Claim released |
 | `readInvalid` | `blocktxn` carrying a different count from the one requested (`blockencodings.cpp:254-256`, `:267-269`) | 100, disconnect (`net_processing.cpp:3610-3616`) | Claim released |
 | `readInvalid` | A gap transaction that does not decode | 100, disconnect | Claim released |
+| `readFailed` | Two equal short IDs in one message (`blockencodings.cpp:159-162`) | None | Released, re-offered by `getdata` (`net_processing.cpp:3856-3861`) |
 | `readFailed` | The index answered a different number of short IDs from the number asked | None | Released, re-offered by `getdata` (`net_processing.cpp:3856-3861`) |
 | `readFailed` | A gap transaction whose short ID does not match its slot | None | Released, re-offered by `getdata` (`net_processing.cpp:3618-3623`) |
 | `readFailed` | A held transaction the store can no longer open, or one whose bytes under-run or over-run the length the store declared | None | Released, re-offered by `getdata` |
@@ -199,44 +196,39 @@ Three further points of the fallback:
 
 ## 7. Divergences from SVNode
 
-1. **A duplicate short ID inside one message is `readInvalid` here and
-   `READ_STATUS_FAILED` in SVNode** (`blockencodings.cpp:159-162`). svp2p scores
-   the peer 100 for it. A peer cannot produce two equal short IDs for two
-   distinct transactions by accident at the rate this would need.
-2. **The bucket-size guard is not ported.** SVNode fails a reconstruction when
+1. **The bucket-size guard is not ported.** SVNode fails a reconstruction when
    any hash bucket holds more than 12 short IDs
    (`blockencodings.cpp:150-153`). That guard defends `std::unordered_map`
    against a crafted distribution. The Go map svp2p builds has no equivalent
    exposure.
-3. **`READ_STATUS_CHECKBLOCK_FAILED` is not carried**
+2. **`READ_STATUS_CHECKBLOCK_FAILED` is not carried**
    (`blockencodings.h:148-149`). SVNode uses it to separate a merkle-root mismatch
    from other `CheckBlock` failures. svp2p checks each gap transaction's short
    ID against its slot directly, so it reaches the collision verdict without
    running `CheckBlock`.
-4. **Optimistic reconstruction is not ported**
+3. **Optimistic reconstruction is not ported**
    (`net_processing.cpp:3883-3900`). SVNode reconstructs a block already in
    flight from ANOTHER peer, on the chance it needs no round trip. That needs a
    second partial block per hash and buys one saved round trip.
-5. **The two above-the-ceiling branches are reached by other machinery**
+4. **The two above-the-ceiling branches are reached by other machinery**
    (`net_processing.cpp:3902-3923`). SVNode either pushes a `getdata` for a
    block already in flight (`:3904-3911`), or reprocesses the announcement as a
    plain `headers` message (`:3913-3921`). svp2p's scheduler re-offers the block
    on its own tick, and svp2p's header accept runs ahead of every guard. The end
    state is the same.
-6. **svp2p never serves a compact block, and a peer that asks gets silence.**
-   `MAX_CMPCTBLOCK_DEPTH` and `MAX_BLOCKTXN_DEPTH` have no counterpart here.
+5. **svp2p never serves a compact block, and a peer that asks gets the full
+   block.** `MAX_CMPCTBLOCK_DEPTH` and `MAX_BLOCKTXN_DEPTH` have no counterpart here.
    Section 1 gives the mechanism. Note the consequence of turning the flag on:
    SVNode reads our `sendcmpct` as "we are willing to provide version 1 or 2
    cmpctblocks ... they may wish to request compact blocks from us"
    (`net_processing.cpp:1942-1946`), so a peer MAY now send a `getdata` for
-   `MSG_CMPCT_BLOCK`. svp2p answers that entry with nothing. An inbound
-   `getblocktxn` is refused with nothing for the same reason
-   (`services/svp2p/protocol/peer.go:843-849`).
-7. **svp2p never requests a compact block either.** In low-bandwidth mode SVNode
+   `MSG_CMPCT_BLOCK`. svp2p answers that entry with the full block. An inbound
+   `getblocktxn` draws no reply, because svp2p never sent the compact block it
+   would belong to.
+6. **svp2p never requests a compact block either.** In low-bandwidth mode SVNode
    asks for one by rewriting a single-block direct fetch to `getdata
    MSG_CMPCT_BLOCK` (`net_processing.cpp:3553-3560`). BIP152 makes that request
-   optional, and the decision for this port is not to support `MSG_CMPCT_BLOCK`
-   in either direction. So a stock SVNode peer, which announces in low-bandwidth
+   optional, and the decision for this port is not to send it. So a stock SVNode peer, which announces in low-bandwidth
    mode by default, sends this node full blocks. The receive path in this page
    is exercised only by a peer that pushes `cmpctblock` unasked.
 

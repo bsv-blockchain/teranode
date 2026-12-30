@@ -83,8 +83,8 @@ func NewServing(idx *HeaderIndex, hs *HeaderSync) (*Serving, error) {
 // competes with our own header processing and costs the sync its
 // three-minute window. SVNode refuses on IsInitialBlockDownload() instead
 // (net_processing.cpp:2995-3000) — the same intent measured against the state
-// this port does not carry — and exempts whitelisted peers, which this port
-// has no notion of. The caller logs the refusal: the machines hold no logger.
+// this port does not carry — and exempts whitelisted peers; legacy_whitelists
+// exempts a host from scores and bans only. The caller logs the refusal: the machines hold no logger.
 //
 // An empty locator is not a peer error. SVNode reads that case as "the peer
 // named its start with hashStop" (GetFirstBlockIndexFromLocatorNL,
@@ -334,8 +334,8 @@ const (
 	getDataFilteredBlock
 
 	// getDataUnsupported is an inv type this port does not implement and which
-	// is NOT a block type — MSG_CMPCT_BLOCK and MSG_DATAREF_TX included, since
-	// go-wire decodes neither into a named constant.
+	// is NOT a block type, such as MSG_DATAREF_TX. MSG_CMPCT_BLOCK is not one:
+	// it is answered as getDataBlock (see blockType).
 	getDataUnsupported
 )
 
@@ -483,7 +483,7 @@ type getDataItem struct {
 //     residual.
 //   - The historical-block outbound limit (:1240-1256), which disconnects a
 //     non-whitelisted peer once OutboundTargetReached. This port tracks no
-//     outbound byte target and has no whitelist.
+//     outbound byte target.
 //
 // One legacy guard is also not ported: the decaying ban score for oversized
 // inventory queries (peer_server.go:1436-1442, `uint32(length)*99/wire.MaxInvPerMsg`).

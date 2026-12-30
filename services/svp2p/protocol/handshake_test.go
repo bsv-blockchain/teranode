@@ -141,8 +141,10 @@ func TestDuplicateVersionScoresMisbehavior(t *testing.T) {
 }
 
 func TestHandshakeOffencesScoreNothingWhenBanningIsDisabled(t *testing.T) {
-	cfg := withBanning(outboundConfig(), true)
-	require.True(t, cfg.DisableBanning, "the peer's no-banning switch must reach its handshake")
+	cfg := outboundConfig()
+	cfg.DisableBanning = true
+	require.True(t, NewPeer(PeerConfig{Handshake: outboundConfig(), DisableBanning: true}).hs.cfg.DisableBanning,
+		"the peer's no-banning switch must reach its handshake")
 
 	h := NewHandshake(cfg)
 	_ = h.Initial()
@@ -164,7 +166,7 @@ func TestHandshakeOffencesScoreNothingWhenBanningIsDisabled(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, pre.MisbehaviorScore(), "a message before version must not score with banning off")
 
-	enabled := NewHandshake(withBanning(outboundConfig(), false))
+	enabled := NewHandshake(outboundConfig())
 	_ = enabled.Initial()
 
 	_, err = enabled.OnMessage(remoteVersion(1))

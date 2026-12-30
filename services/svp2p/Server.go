@@ -302,6 +302,10 @@ func (s *Server) Init(_ context.Context) error {
 	s.banList = banList
 	s.manager = protocol.NewPeerManager(s.logger, s.settings, banList)
 
+	if err := s.manager.SetWhitelist(s.settings.Legacy.Whitelists); err != nil {
+		return err
+	}
+
 	// The address table. Persistence is behind legacy_savePeers, which
 	// defaults to false ("by default we do not save the peers",
 	// settings/settings.go:674); an empty path is that disabled state
@@ -621,12 +625,11 @@ func (s *Server) Stop(_ context.Context) error {
 	// order. A replay runs on its own goroutine, reaches the bridge and the
 	// admission gate, and reports its outcome into the manager when it
 	// finishes; joining before the manager would prove nothing, because a peer
-	// still running could start another one. The manager's join is what stops
-	// new replays; this one waits out the replays already in flight, so no
-	// goroutine is left to touch manager state or the four resources the defer
-	// above releases.
+	// still running could start another one. This ends the replays already in
+	// flight and refuses new ones, so no goroutine is left to touch manager
+	// state or the four resources the defer above releases.
 	if s.retained != nil {
-		s.retained.Wait()
+		s.retained.Stop()
 	}
 
 	// Stopped AFTER the manager, which is the reverse of the start order and
@@ -748,23 +751,43 @@ func (s *Server) startSync(ctx context.Context) error {
 	return s.syncHeaderIndex(ctx)
 }
 
-// refuseNettedStore stops the service when the UTXO store nets the blocks below
-// the checkpoint. Block validation takes those blocks only through quick
-// validation, and only for a caller that proves the block's header ancestry
-// (ProcessBlock headerProven). svp2p computes no such proof yet, so on this
-// store every block below the checkpoint would be refused, after the bridge had
-// already done its inline create and spend, and on every retry. Failing at
-// startup says so once instead.
-func refuseNettedStore(tSettings *settings.Settings, store utxo.Store) error {
-	if tSettings == nil || tSettings.ChainCfgParams == nil {
+// refuseUnsupportedCheckpointRoute stops the service when it cannot take the
+// blocks below the checkpoint the way the node is configured to.
+//
+// A UTXO store that nets those blocks takes them only through quick validation,
+// and only for a caller that proves the block's header ancestry (ProcessBlock
+// headerProven). svp2p computes no such proof yet, so on this store every block
+// below the checkpoint would be refused, after the bridge had already done its
+// inline create and spend, and on every retry.
+//
+// blockvalidation_quick_validate_below_checkpoint set to false asks for full
+// validation of those blocks, scripts included. The bridge creates and spends
+// them inline with no script checks, so it would not honour the setting.
+//
+// Under strict lane input the mined step refuses a block whose subtrees have no
+// lane bitmaps file. The inline route writes none, so such a block would never
+// get its lane rows and the sync would stall. The refusal covers a node already
+// past the checkpoint too: it can still be asked for a block below it.
+//
+// Failing at startup says so once instead.
+func refuseUnsupportedCheckpointRoute(tSettings *settings.Settings, store utxo.Store) error {
+	if tSettings == nil || tSettings.ChainCfgParams == nil || len(tSettings.ChainCfgParams.Checkpoints) == 0 {
 		return nil
 	}
 
-	if !model.NettedRouteAt(tSettings, store, model.HighestCheckpointHeight(tSettings.ChainCfgParams.Checkpoints)) {
-		return nil
+	if model.NettedRouteAt(tSettings, store, model.HighestCheckpointHeight(tSettings.ChainCfgParams.Checkpoints)) {
+		return errors.NewConfigurationError("[svp2p] the UTXO store nets the blocks below the checkpoint, which block validation only accepts with a header proof svp2p does not produce yet; run the legacy service, or a UTXO store that does not net below the checkpoint")
 	}
 
-	return errors.NewConfigurationError("[svp2p] the UTXO store nets the blocks below the checkpoint, which block validation only accepts with a header proof svp2p does not produce yet; run the legacy service, or a UTXO store that does not net below the checkpoint")
+	if !tSettings.BlockValidation.QuickValidateBelowCheckpoint {
+		return errors.NewConfigurationError("[svp2p] blockvalidation_quick_validate_below_checkpoint is false, which asks for full validation below the checkpoint, and svp2p only quick-validates those blocks; run the legacy service, or set it to true")
+	}
+
+	if tSettings.UtxoStore.LaneStrict() {
+		return errors.NewConfigurationError("[svp2p] utxostore_laneMigration=%s has strict lane input, which needs a lane bitmaps file for each subtree, and svp2p writes none for the blocks below the checkpoint; run the legacy service", tSettings.UtxoStore.LaneMigration)
+	}
+
+	return nil
 }
 
 // newBlockIngestor constructs the real bridge and its admission gate from the
@@ -779,7 +802,7 @@ func (s *Server) newBlockIngestor() (*blockIngestor, error) {
 		return nil, nil
 	}
 
-	if err := refuseNettedStore(s.settings, s.deps.UtxoStore); err != nil {
+	if err := refuseUnsupportedCheckpointRoute(s.settings, s.deps.UtxoStore); err != nil {
 		return nil, err
 	}
 
@@ -1135,11 +1158,16 @@ func (s *Server) GetPeers(_ context.Context, _ *emptypb.Empty) (*peer_api.GetPee
 func (s *Server) BanPeer(_ context.Context, req *peer_api.BanPeerRequest) (*peer_api.BanPeerResponse, error) {
 	host := banHost(req.Addr)
 
-	if err := s.banList.Add(host, time.Unix(req.Until, 0)); err != nil {
+	err := s.banList.Add(host, time.Unix(req.Until, 0))
+
+	// A ban that cannot be saved is in force until the node restarts, so its
+	// connections go before the error is reported.
+	s.manager.DisconnectHost(host)
+
+	if err != nil {
 		return nil, err
 	}
 
-	s.manager.DisconnectHost(host)
 	s.logger.Infof("[svp2p] banned %s until %d", host, req.Until)
 
 	return &peer_api.BanPeerResponse{Ok: true}, nil

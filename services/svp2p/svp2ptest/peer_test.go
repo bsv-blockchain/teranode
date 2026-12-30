@@ -86,6 +86,15 @@ func newTestPeer(t *testing.T, height int, script Script) (*ScriptedPeer, *Fixtu
 	return peer, chain
 }
 
+// requireSent waits for the peer to have recorded n sent messages. It records a
+// message after the write returns, so a client can read one before it counts.
+func requireSent(t *testing.T, peer *ScriptedPeer, cmd string, n int) {
+	t.Helper()
+
+	require.Eventually(t, func() bool { return peer.Transcript.Count(Out, cmd) == n }, 5*time.Second, 5*time.Millisecond,
+		"want %d %s sent", n, cmd)
+}
+
 func getHeadersFrom(locator chainhash.Hash) *wire.MsgGetHeaders {
 	m := wire.NewMsgGetHeaders()
 	m.ProtocolVersion = wire.ProtocolVersion
@@ -113,7 +122,7 @@ func TestScriptedPeer_HonestGetHeadersServesFromLocator(t *testing.T) {
 	require.Equal(t, chain.Tip(), headers.Headers[29].BlockHash())
 
 	require.Equal(t, 1, peer.Transcript.Count(In, "getheaders"))
-	require.Equal(t, 1, peer.Transcript.Count(Out, "headers"))
+	requireSent(t, peer, "headers", 1)
 }
 
 func TestScriptedPeer_ScriptOverridesGetHeaders(t *testing.T) {
@@ -185,7 +194,9 @@ func TestScriptedPeer_WriteDelayThrottles(t *testing.T) {
 	}
 
 	require.GreaterOrEqual(t, time.Since(start), 200*time.Millisecond)
-	require.Equal(t, 5, peer.ServedBlocks())
+
+	requireSent(t, peer, "block", 5)
+	require.Eventually(t, func() bool { return peer.ServedBlocks() == 5 }, 5*time.Second, 5*time.Millisecond)
 }
 
 func TestScriptedPeer_TranscriptRecordsWhoClosed(t *testing.T) {
@@ -248,7 +259,7 @@ func TestRaw_EncodesPayloadVerbatimUnderItsCommand(t *testing.T) {
 
 	msg := c.readUntil("addr", 3*time.Second)
 	require.Equal(t, "addr", msg.Command())
-	require.Equal(t, 1, peer.Transcript.Count(Out, "addr"))
+	requireSent(t, peer, "addr", 1)
 }
 
 func TestScriptedPeer_BeforeVersionIsSentAheadOfTheVersion(t *testing.T) {

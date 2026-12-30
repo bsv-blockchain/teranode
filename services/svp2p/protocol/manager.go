@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,8 +38,8 @@ const (
 	//
 	// 100 equals banScoreThreshold, so one invalid block reaches the threshold
 	// on its own. That is SVNode's own arithmetic, and it is why the reject
-	// disconnects immediately as well as scoring: the score is what survives
-	// the reconnect.
+	// scores as well as disconnecting: the score dies with the connection, and
+	// the 24-hour ban it triggers (banMisbehaving) is what keeps the peer out.
 	//
 	// SVNode gates that Misbehaving call TWICE, and this port satisfies both
 	// gates rather than skipping them.
@@ -85,6 +86,10 @@ const (
 	// unchanged from the value dialLoop carried inline before the addrman-fed
 	// dialer shared the seam with it.
 	dialTimeout = 30 * time.Second
+
+	// configuredLookupTimeout bounds the DNS lookup of a legacy_connect_peers
+	// name, which runs before each dial and which Stop waits for.
+	configuredLookupTimeout = 5 * time.Second
 
 	// maxSentNonces bounds the self-connection nonce registry, mirroring
 	// bsvd's sentNonces mruNonceMap size (50).
@@ -194,11 +199,19 @@ type PeerManager struct {
 	banList   *BanList
 	txBudget  *byteBudget
 
+	// whitelist is the hosts whose misbehavior is neither scored nor banned.
+	// Set before Start by SetWhitelist and read without a lock after it.
+	whitelist []banEntry
+
 	// maxBlockPayload is the node's excessiveblocksize, read once at
 	// construction and given to every stream this manager builds. Server.Init
 	// gives the same number to wire.SetLimits, so the buffered and the
 	// streaming block paths share one ceiling.
 	maxBlockPayload uint64
+
+	// maxTxPayload is the largest transaction a connection delivers, read
+	// once at construction from maxtxsizepolicy.
+	maxTxPayload uint64
 
 	// mu guards the connection registry only: peers, listeners, nonces and
 	// the started flag.
@@ -214,6 +227,12 @@ type PeerManager struct {
 	// appears when the peer's handshake completes and goes when its runPeer
 	// returns.
 	associations map[string]*transport.Association
+
+	// configuredIPs is the IPs each legacy_connect_peers entry stands for, from
+	// its last lookup, and dialedIPs the one its last dial reached, which a lookup
+	// need not repeat. Both are keyed by the entry and guarded by mu.
+	configuredIPs map[string][]net.IP
+	dialedIPs     map[string]net.IP
 
 	// admitMu guards the inbound admission counts. Every accepted connection
 	// holds one reservation from accept until its handler returns, so a silent
@@ -338,10 +357,13 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		banList:         banList,
 		txBudget:        newByteBudget(txIngestBudgetBytes),
 		maxBlockPayload: BlockPayloadLimit(tSettings),
+		maxTxPayload:    TxPayloadLimit(tSettings),
 		peers:           make(map[*Peer]*SyncPeer),
 		associations:    make(map[string]*transport.Association),
 		outboundDials:   make(map[string]struct{}),
 		inboundByIP:     make(map[string]int),
+		configuredIPs:   make(map[string][]net.IP),
+		dialedIPs:       make(map[string]net.IP),
 		quit:            make(chan struct{}),
 		syncTick:        defaultSyncTick,
 		outboundTick:    defaultOpenConnectionsTick,
@@ -372,6 +394,40 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 	}
 
 	return m
+}
+
+// SetWhitelist names the IPs and CIDR subnets that are never banned for
+// misbehavior, SVNode's and legacy's -whitelist. It must be called before Start.
+func (m *PeerManager) SetWhitelist(hosts []string) error {
+	whitelist := make([]banEntry, 0, len(hosts))
+
+	for _, host := range hosts {
+		entry, err := parseBanHost(host)
+		if err != nil {
+			return errors.New(errors.ERR_CONFIGURATION, "svp2p: invalid legacy_whitelists entry %q", host, err)
+		}
+
+		whitelist = append(whitelist, entry)
+	}
+
+	m.whitelist = whitelist
+
+	return nil
+}
+
+func (m *PeerManager) isWhitelisted(addr net.Addr) bool {
+	ip := net.ParseIP(hostOf(addr))
+	if ip == nil {
+		return false
+	}
+
+	for _, entry := range m.whitelist {
+		if entry.matches(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // SetAddrMan gives the manager the address table getaddr and addr work from.
@@ -697,11 +753,20 @@ func (m *PeerManager) Start(ctx context.Context, listenAddresses []string) error
 	listeners := append([]net.Listener(nil), m.listeners...)
 	m.mu.Unlock()
 
+	// The accept loops wait for the first lookup of every configured peer, at most
+	// configuredLookupTimeout, or a host configured by name could connect and be
+	// banned before the node knows its IP.
+	var firstLookups sync.WaitGroup
+
+	firstLookups.Add(len(m.tSettings.Legacy.ConnectPeers))
+
 	for _, ln := range listeners {
 		m.wg.Add(1)
 
 		go func(ln net.Listener) {
 			defer m.wg.Done()
+
+			firstLookups.Wait()
 			m.acceptLoop(ctx, ln)
 		}(ln)
 	}
@@ -723,6 +788,10 @@ func (m *PeerManager) Start(ctx context.Context, listenAddresses []string) error
 
 		go func(addr string) {
 			defer m.wg.Done()
+
+			m.resolveConfiguredPeer(ctx, addr)
+			firstLookups.Done()
+
 			m.dialLoop(ctx, addr)
 		}(addr)
 	}
@@ -959,13 +1028,18 @@ func (m *PeerManager) dialLoop(ctx context.Context, addr string) {
 	delay := dialRetryBase
 
 	for {
+		// A ban can expire or be lifted, so a banned peer is looked at again on
+		// the ordinary backoff rather than given up for the life of the node.
 		if m.banList.IsBanned(addr) {
 			m.logger.Infof("[svp2p] not dialing banned peer %s", addr)
-			return
-		}
+		} else if nc, err := m.dialTCP(addr); err == nil && m.banList.IsBanned(nc.RemoteAddr().String()) {
+			// An entry that is a name shows its IP only now.
+			m.logger.Infof("[svp2p] not connecting to banned peer %s (%s)", addr, nc.RemoteAddr())
 
-		nc, err := m.dialTCP(addr)
-		if err == nil {
+			_ = nc.Close()
+		} else if err == nil {
+			m.addConfiguredIP(addr, nc.RemoteAddr())
+
 			runErr := m.runPeer(ctx, nc, false, nil)
 
 			// net.cpp: never redial a peer that proved to be ourselves.
@@ -992,6 +1066,8 @@ func (m *PeerManager) dialLoop(ctx context.Context, addr string) {
 		if delay > dialRetryMax {
 			delay = dialRetryMax
 		}
+
+		m.resolveConfiguredPeer(ctx, addr)
 	}
 }
 
@@ -1019,6 +1095,7 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		RecvQueueLen:    recvQueueLen,
 		WriteTimeout:    writeTimeout,
 		MaxBlockPayload: m.maxBlockPayload,
+		MaxTxPayload:    m.maxTxPayload,
 		Logger:          m.logger,
 		StreamType:      wire.StreamTypeGeneral,
 		Prefix:          first,
@@ -1079,7 +1156,9 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		addrs = m
 	}
 
-	peer := NewPeer(PeerConfig{
+	var peer *Peer
+
+	peer = NewPeer(PeerConfig{
 		Handshake: HandshakeConfig{
 			Inbound:   inbound,
 			Nonce:     m.newNonce(),
@@ -1101,7 +1180,8 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		BanThreshold: banScoreThreshold,
 		// The legacy `--nobanning` switch, read from the same setting the
 		// legacy service reads it from (see PeerConfig.DisableBanning).
-		DisableBanning: m.tSettings.Legacy.DisableBanning,
+		DisableBanning: m.tSettings.Legacy.DisableBanning || m.isWhitelisted(nc.RemoteAddr()),
+		OnBanThreshold: func() { m.banMisbehaving(peer, nc.RemoteAddr()) },
 		Sync:           dispatch,
 		Addrs:          addrs,
 		Compact:        m,
@@ -1120,6 +1200,17 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 	m.mu.Lock()
 	m.peers[peer] = syncPeer
 	m.mu.Unlock()
+
+	// The host may have been banned since the accept or dial checked it. A ban
+	// enters the list before disconnectHost reads m.peers, so checking after the
+	// insert leaves no gap: either disconnectHost sees this peer, or this sees
+	// the ban. The closed connection ends Run below at once.
+	//
+	// isBanExempt is not asked: it keeps a host out of automatic bans, so a ban on
+	// such a host is the operator's.
+	if m.banList.IsBanned(nc.RemoteAddr().String()) {
+		peer.Disconnect("banned while connecting")
+	}
 
 	// The association only becomes reachable by ID once the handshake is
 	// done, because an inbound peer's ID arrives in its version message. This
@@ -1967,9 +2058,9 @@ func (m *PeerManager) BlockDone(syncPeer *SyncPeer, hash chainhash.Hash, outcome
 			// (net/block_download_tracker.cpp:113-127) reads the DoS level out
 			// of the validation state and calls Misbehaving(node, nDoS,
 			// state.GetRejectReason()) for the node that sourced the block.
-			// Without the score a peer that reconnects arrives with a clean
-			// counter, so a peer feeding invalid blocks pays one reconnect per
-			// block instead of accumulating towards a ban.
+			// The score reaches banScoreThreshold on its own, which bans the
+			// host. Without it a peer feeding invalid blocks would pay one
+			// reconnect per block: no score survives the connection.
 			delta = scoreInvalidBlock
 			disconnect = errors.New(errors.ERR_NETWORK_PEER_MALICIOUS,
 				"svp2p: block %s was rejected", hash, outcome.Err)
@@ -2803,23 +2894,140 @@ func (m *PeerManager) Snapshots() []PeerSnapshot {
 	return snaps
 }
 
+// banMisbehaving is the ban half of net_processing.cpp
+// SendRejectsAndCheckIfBanned, for a peer whose score reached
+// banScoreThreshold. The caller disconnects the peer itself.
+//
+// SVNode's exemptions apply: a local address and an addnode peer are not
+// banned. The configured hosts (legacy_connect_peers) are this port's addnode
+// peers, whichever side opened the connection: a ban on the IP would stop
+// dialLoop too. A whitelisted peer never gets here, because it is not scored.
+func (m *PeerManager) banMisbehaving(peer *Peer, addr net.Addr) {
+	if m.isBanExempt(addr) {
+		m.logger.Warnf("[svp2p] misbehaving configured or whitelisted peer %s is not banned", addr)
+		return
+	}
+
+	if ip := net.ParseIP(hostOf(addr)); ip != nil && newNetAddr(ip).isLocal() {
+		m.logger.Warnf("[svp2p] misbehaving local peer %s is not banned", addr)
+		return
+	}
+
+	m.banHost(hostOf(addr), peer)
+}
+
+// banHost is net.cpp CConnman::Ban for an automatic ban: it bans the host for at
+// least misbehavingBanDuration and drops its connections, except the one the
+// caller closes itself. A ban that cannot be saved is still in force until the
+// node restarts, so the connections go either way.
+func (m *PeerManager) banHost(host string, except *Peer) {
+	added, err := m.banList.AddAtLeast(host, time.Now().Add(misbehavingBanDuration))
+	if err != nil {
+		m.logger.Errorf("[svp2p] cannot save the ban of %s: %v", host, err)
+	}
+
+	if added {
+		m.logger.Warnf("[svp2p] banned misbehaving host %s for %s", host, misbehavingBanDuration)
+	}
+
+	m.disconnectHost(host, "banned for misbehavior", except)
+}
+
+// isBanExempt reports whether addr is a host no automatic ban may cover: one in
+// legacy_whitelists or legacy_connect_peers.
+func (m *PeerManager) isBanExempt(addr net.Addr) bool {
+	return m.isWhitelisted(addr) || m.isConfiguredHost(addr)
+}
+
+func (m *PeerManager) isConfiguredHost(addr net.Addr) bool {
+	ip := net.ParseIP(hostOf(addr))
+	if ip == nil {
+		return false
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, ips := range m.configuredIPs {
+		if slices.ContainsFunc(ips, ip.Equal) {
+			return true
+		}
+	}
+
+	for _, dialed := range m.dialedIPs {
+		if dialed.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// resolveConfiguredPeer records the IPs a legacy_connect_peers entry stands
+// for, so an inbound connection from a host configured by name is recognized as
+// that host. A failed lookup keeps the last answer.
+func (m *PeerManager) resolveConfiguredPeer(ctx context.Context, addr string) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+
+	ips := []net.IP{net.ParseIP(host)}
+
+	if ips[0] == nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, configuredLookupTimeout)
+		defer cancel()
+
+		if ips, err = m.dnsLookup(lookupCtx, host); err != nil || len(ips) == 0 {
+			m.logger.Debugf("[svp2p] cannot resolve configured peer %s: %v", addr, err)
+			return
+		}
+	}
+
+	m.mu.Lock()
+	m.configuredIPs[addr] = ips
+	m.mu.Unlock()
+}
+
+// addConfiguredIP records the IP a dial of a legacy_connect_peers entry reached,
+// which can differ from the ones resolveConfiguredPeer got for the same name.
+func (m *PeerManager) addConfiguredIP(addr string, remote net.Addr) {
+	ip := net.ParseIP(hostOf(remote))
+	if ip == nil {
+		return
+	}
+
+	m.mu.Lock()
+	m.dialedIPs[addr] = ip
+	m.mu.Unlock()
+}
+
+// DisconnectHost drops every connection of a host or subnet the operator banned.
 func (m *PeerManager) DisconnectHost(host string) {
+	m.disconnectHost(host, "banned by operator", nil)
+}
+
+// disconnectHost drops the connections host covers, an IP or a CIDR subnet as in
+// the ban list. A host the ban list refuses covers none.
+func (m *PeerManager) disconnectHost(host, reason string, except *Peer) {
+	banned, err := parseBanHost(host)
+	if err != nil {
+		return
+	}
+
 	m.mu.Lock()
 	peers := make([]*Peer, 0, len(m.peers))
 
 	for p := range m.peers {
-		peers = append(peers, p)
+		if p != except {
+			peers = append(peers, p)
+		}
 	}
 	m.mu.Unlock()
 
 	for _, p := range peers {
-		peerHost, _, err := net.SplitHostPort(p.Info().Addr)
-		if err != nil {
-			peerHost = p.Info().Addr
-		}
-
-		if peerHost == host {
-			p.Disconnect("banned by operator")
+		if ip := net.ParseIP(hostOf(p.cfg.Conn.RemoteAddr())); ip != nil && banned.matches(ip) {
+			p.Disconnect(reason)
 		}
 	}
 }

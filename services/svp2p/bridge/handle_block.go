@@ -349,11 +349,12 @@ type blockIdent struct {
 // decoded block on every use.
 func (sm *svp2pBridge) prepareSubtrees(ctx context.Context, block *bsvutil.Block) (subtrees []*chainhash.Hash, subtreeSlices []*subtreepkg.Subtree, blockID uint32, err error) {
 	return sm.prepareSubtreesFromSource(ctx, sourceBlock{
-		hash:      *block.Hash(),
-		prevBlock: block.MsgBlock().Header.PrevBlock,
-		height:    block.Height(),
-		timestamp: block.MsgBlock().Header.Timestamp,
-		txCount:   len(block.Transactions()),
+		hash:       *block.Hash(),
+		prevBlock:  block.MsgBlock().Header.PrevBlock,
+		height:     block.Height(),
+		timestamp:  block.MsgBlock().Header.Timestamp,
+		txCount:    len(block.Transactions()),
+		merkleRoot: block.MsgBlock().Header.MerkleRoot,
 	}, newSliceTxSource(block.Transactions()))
 }
 
@@ -399,6 +400,46 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 		return nil, nil, 0, errors.NewProcessingError("[prepareSubtrees] failed to partition block", err)
 	}
 
+	blockHeight32, convErr := safeconversion.Int32ToUint32(sb.height)
+	if convErr != nil {
+		return nil, nil, 0, errors.NewProcessingError("[prepareSubtrees] failed to convert block height", convErr)
+	}
+
+	// Scalar identity for every stage below createTxMap — see blockIdent.
+	bi := blockIdent{
+		hash:      sb.hash,
+		prevBlock: sb.prevBlock,
+		height:    blockHeight32,
+		timestamp: sb.timestamp,
+	}
+
+	txMap := txmap.NewSyncedMap[chainhash.Hash, *TxMapWrapper](txCount)
+
+	// Last use of the transaction source: createTxMap clones every script into
+	// txMap and returns the block-order tx hash list. From here on the decoded
+	// wire block (buffered entry) is unreferenced and its decode arena can be
+	// GC'd; on the streaming entry the payload has been fully consumed.
+	txOrder, err := sm.createTxMapFromSource(ctx, sb, src, txMap)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	if root := merkleRootOfHashes(txOrder); root != sb.merkleRoot {
+		return nil, nil, 0, errors.NewBlockInvalidError("[prepareSubtrees][%s %d] merkle root %s does not match the header's %s", sb.hash.String(), sb.height, root.String(), sb.merkleRoot.String())
+	}
+
+	if sb.txOrder != nil {
+		*sb.txOrder = txOrder
+	}
+
+	// createTxMap is the only writer of txMap and it runs single-threaded; every
+	// stage below only reads it (concurrently, from many goroutines in extend /
+	// createUtxos / pre-validate). Freeze it so those reads skip the RWMutex —
+	// the per-read reader-counter atomic becomes a cache-line contention point
+	// across cores on a large block. After Freeze any txMap write panics, which
+	// is the intended guard since nothing should mutate it past this point.
+	txMap.Freeze()
+
 	slices := make([]*subtreepkg.Subtree, numSubtrees)
 	subtreeDatas := make([]*subtreepkg.Data, numSubtrees)
 	subtreeMetas := make([]*subtreepkg.Meta, numSubtrees)
@@ -424,38 +465,6 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 		subtreeDatas[i] = subtreepkg.NewSubtreeData(st)
 		subtreeMetas[i] = subtreepkg.NewSubtreeMeta(st)
 	}
-
-	blockHeight32, convErr := safeconversion.Int32ToUint32(sb.height)
-	if convErr != nil {
-		return nil, nil, 0, errors.NewProcessingError("[prepareSubtrees] failed to convert block height", convErr)
-	}
-
-	// Scalar identity for every stage below createTxMap — see blockIdent.
-	bi := blockIdent{
-		hash:      sb.hash,
-		prevBlock: sb.prevBlock,
-		height:    blockHeight32,
-		timestamp: sb.timestamp,
-	}
-
-	txMap := txmap.NewSyncedMap[chainhash.Hash, *TxMapWrapper](txCount)
-
-	// Last use of the transaction source: createTxMap clones every script into
-	// txMap and returns the block-order tx hash list. From here on the decoded
-	// wire block (buffered entry) is unreferenced and its decode arena can be
-	// GC'd; on the streaming entry the payload has been fully consumed.
-	txOrder, err := sm.createTxMapFromSource(ctx, sb, src, txMap)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	// createTxMap is the only writer of txMap and it runs single-threaded; every
-	// stage below only reads it (concurrently, from many goroutines in extend /
-	// createUtxos / pre-validate). Freeze it so those reads skip the RWMutex —
-	// the per-read reader-counter atomic becomes a cache-line contention point
-	// across cores on a large block. After Freeze any txMap write panics, which
-	// is the intended guard since nothing should mutate it past this point.
-	txMap.Freeze()
 
 	// Compute the below-checkpoint fast-path mode ONCE for this block and thread it into
 	// the phases (extend, create-subtrees) so decorate-skip and fee=0 cannot disagree.
@@ -504,13 +513,15 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 			// AddBlock(WithID, WithMinedSet(true)) and cause the setMinedChan worker to
 			// skip setTxMinedStatus (MinedSet guard in BlockValidation.go).
 			//
-			// Restart-safety + cross-path consistency: if this block's transactions were
-			// already created in a prior attempt (or by the blockvalidation catchup path),
-			// reuse the block id recorded in the UTXO store so the committed block matches
-			// the existing UTXO mined-info. Otherwise fall back to the idempotent per-hash
-			// AssignBlockID. Both paths converging on one id is what prevents orphaned
-			// (phantom) block ids that wedge sync in checkOldBlockIDs.
-			if reused, ok := sm.reuseBlockIDFromUTXO(ctx, bi, txOrder); ok {
+			// Reuse a recorded id only when its committed block has this hash.
+			// Otherwise AssignBlockID reserves this block's own id; createUtxos
+			// merges it into any existing transaction metadata below.
+			reused, ok, reuseErr := sm.reuseBlockIDFromUTXO(ctx, bi, txOrder)
+			if reuseErr != nil {
+				return nil, nil, 0, reuseErr
+			}
+
+			if ok {
 				blockID = reused
 			} else {
 				id, idErr := sm.blockchainClient.AssignBlockID(ctx, &bi.hash)
@@ -602,7 +613,7 @@ func (sm *svp2pBridge) legacyOutpointOnly(height uint32) bool {
 // does not compute one yet. Without the proof blockvalidation fully validates the
 // block, so svp2p must do the UTXO work inline. That holds only while the UTXO
 // store does not net below the checkpoint: such a store refuses an unproven block
-// outright, so the service does not start on one (Server.refuseNettedStore).
+// outright, so the service does not start on one (Server.refuseUnsupportedCheckpointRoute).
 func (sm *svp2pBridge) legacyUnified(uint32) bool {
 	return false
 }
@@ -1167,6 +1178,12 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// Chunked via the shared helper (issue 936): a single SetMinedMulti call with every
 	// existing tx in the block overruns the aerospike client connection pool on fat
 	// blocks (e.g. mainnet 755880 = 2.87M txs).
+	// At utxostore_laneMigration lanes this stamp stops with the mined write, as in
+	// quick validation: the block's lane rows say where it mined them.
+	if sm.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return nil
+	}
+
 	subtreeIdxs := make([]int, 0, len(existingTxHashes))
 	for idx := range existingTxHashes {
 		subtreeIdxs = append(subtreeIdxs, idx)
@@ -1193,36 +1210,46 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 
 // reuseBlockIDFromUTXO returns an already-recorded block id for this block by
 // reading the BlockIDs of its first non-coinbase transaction from the UTXO
-// store. This recovers the id after a restart (when the blockchain service's
-// in-memory reservation is gone) or when another ingestion path created the
-// UTXOs first, keeping the committed block id consistent with the UTXO
-// mined-info. Returns ok=false when nothing is recorded yet.
-func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash) (uint32, bool) {
+// store. Only a committed block proves ownership of that id: an uncommitted
+// id may still be reserved for a different block. Returns ok=false when no
+// committed id for this block is recorded yet.
+func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash) (uint32, bool, error) {
 	if len(txOrder) < 2 { // index 0 is the coinbase; need a real tx
-		return 0, false
+		return 0, false, nil
 	}
 	// Use the same tx-hash key shape the UTXO store is keyed by. createUtxos
 	// creates entries from bt.Tx via its TxIDChainHash; the txOrder hashes and
 	// bt.Tx.TxIDChainHash() both resolve to the same 32-byte txid as
 	// chainhash.Hash from github.com/bsv-blockchain/go-bt/v2/chainhash
 	// — the type utxoStore.Get expects.
-	// We trust BlockIDs[0] as this block's id: the first non-coinbase tx of a
-	// block is created by that block during sync, so the first recorded mined-in
-	// id is this block's. (blockvalidation's quick path keys the same recovery on
-	// its first non-coinbase tx — keep the two in sync if this assumption changes.)
 	meta, err := sm.utxoStore.Get(ctx, &txOrder[1], fields.BlockIDs)
+	if err != nil && !errors.Is(err, errors.ErrTxNotFound) {
+		return 0, false, errors.NewProcessingError("[reuseBlockIDFromUTXO] failed to read the block ids of tx %s for block %s", txOrder[1].String(), bi.hash.String(), err)
+	}
+
 	if err != nil || meta == nil || len(meta.BlockIDs) == 0 {
-		return 0, false
+		return 0, false, nil
 	}
-	if len(meta.BlockIDs) > 1 {
-		// Normal sync records exactly one mined-in block per fresh tx. More than
-		// one means this tx is referenced by multiple blocks (reorg / re-mine), so
-		// BlockIDs[0] may not be THIS block — surface it loudly rather than risk a
-		// silent mis-assignment that could re-create the phantom-id wedge.
-		sm.logger.Warnf("[reuseBlockIDFromUTXO] tx %s has %d mined-in block ids %v; reusing [0] for block %s — verify if sync stalls",
-			txOrder[1].String(), len(meta.BlockIDs), meta.BlockIDs, bi.hash.String())
+
+	for _, id := range meta.BlockIDs {
+		stored, getErr := sm.blockchainClient.GetBlockByID(ctx, uint64(id))
+
+		switch {
+		case getErr == nil && stored != nil && stored.Header != nil:
+			if *stored.Header.Hash() == bi.hash {
+				return id, true, nil
+			}
+		case errors.Is(getErr, errors.ErrBlockNotFound):
+			continue
+		case getErr != nil:
+			return 0, false, errors.NewProcessingError("[reuseBlockIDFromUTXO] failed to look up block id %d for block %s", id, bi.hash.String(), getErr)
+		}
 	}
-	return meta.BlockIDs[0], true
+
+	sm.logger.Warnf("[reuseBlockIDFromUTXO] tx %s carries block ids %v without a committed match; assigning this block's id for block %s",
+		txOrder[1].String(), meta.BlockIDs, bi.hash.String())
+
+	return 0, false, nil
 }
 
 // PreValidateTransactions pre-validates all the transactions in the block before
@@ -1841,6 +1868,37 @@ func calculateTransactionFee(tx *bt.Tx) (uint64, error) {
 	return inputValue - outputValue, nil
 }
 
+const maxTxOrderPrealloc = 4096
+
+func merkleRootOfHashes(hashes []chainhash.Hash) chainhash.Hash {
+	if len(hashes) == 0 {
+		return chainhash.Hash{}
+	}
+
+	level := make([]chainhash.Hash, len(hashes))
+	copy(level, hashes)
+
+	var pair [2 * chainhash.HashSize]byte
+
+	for len(level) > 1 {
+		if len(level)%2 == 1 {
+			level = append(level, level[len(level)-1])
+		}
+
+		next := level[:len(level)/2]
+
+		for i := range next {
+			copy(pair[:chainhash.HashSize], level[2*i][:])
+			copy(pair[chainhash.HashSize:], level[2*i+1][:])
+			next[i] = chainhash.DoubleHashH(pair[:])
+		}
+
+		level = next
+	}
+
+	return level[0]
+}
+
 // createTxMap converts every transaction in the block to an arena-independent
 // bt.Tx in txMap (coinbase excluded) and returns the block-order tx hash list
 // (coinbase included at index 0). The returned order is what the downstream
@@ -1848,11 +1906,12 @@ func calculateTransactionFee(tx *bt.Tx) (uint64, error) {
 // that needs the decoded wire block.
 func (sm *svp2pBridge) createTxMap(ctx context.Context, block *bsvutil.Block, txMap *txmap.SyncedMap[chainhash.Hash, *TxMapWrapper]) ([]chainhash.Hash, error) {
 	return sm.createTxMapFromSource(ctx, sourceBlock{
-		hash:      *block.Hash(),
-		prevBlock: block.MsgBlock().Header.PrevBlock,
-		height:    block.Height(),
-		timestamp: block.MsgBlock().Header.Timestamp,
-		txCount:   len(block.Transactions()),
+		hash:       *block.Hash(),
+		prevBlock:  block.MsgBlock().Header.PrevBlock,
+		height:     block.Height(),
+		timestamp:  block.MsgBlock().Header.Timestamp,
+		txCount:    len(block.Transactions()),
+		merkleRoot: block.MsgBlock().Header.MerkleRoot,
 	}, newSliceTxSource(block.Transactions()), txMap)
 }
 
@@ -1872,7 +1931,7 @@ func (sm *svp2pBridge) createTxMapFromSource(ctx context.Context, sb sourceBlock
 	)
 	defer deferFn()
 
-	txOrder := make([]chainhash.Hash, 0, sb.txCount)
+	txOrder := make([]chainhash.Hash, 0, min(sb.txCount, maxTxOrderPrealloc))
 
 	for i := 0; i < sb.txCount; i++ {
 		wireTx, err := src.Next()

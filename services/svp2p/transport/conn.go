@@ -41,6 +41,11 @@ type Config struct {
 	// same as it bounds a basic one.
 	MaxBlockPayload uint64
 
+	// MaxTxPayload is the largest transaction the connection delivers. A
+	// larger one, up to SVNode's consensus transaction size, is read off the
+	// socket and dropped. Zero defers to the advertised receive limit.
+	MaxTxPayload uint64
+
 	// Logger receives the transport's own debug lines. It is optional: nil
 	// turns that logging off, which is what a test building a Conn directly
 	// wants.
@@ -275,22 +280,14 @@ func (c *Conn) readLoop() {
 			continue
 		}
 
-		// Every other command keeps go-wire's framing path, checksum
-		// verification included: replay the header bytes we already took.
-		// This is reached only by basic frames — an extended non-block
-		// header is refused above — so the 24-byte header accounting below
-		// stays correct.
-		r := io.MultiReader(bytes.NewReader(hdr.raw[:]), c.nc)
-
-		total, msg, _, err := wire.ReadMessageWithEncodingN(r, c.pver.Load(), c.cfg.Net, wire.BaseEncoding)
-
-		if total > wire.MessageHeaderSize {
-			c.received.Add(uint64(total - wire.MessageHeaderSize)) //nolint:gosec // header bytes are already counted
-		}
-
+		msg, err := c.readBuffered(hdr)
 		if err != nil {
 			c.fail(err)
 			return
+		}
+
+		if msg == nil {
+			continue
 		}
 
 		select {
@@ -299,6 +296,130 @@ func (c *Conn) readLoop() {
 			return
 		}
 	}
+}
+
+// SVNode's per-command payload limits (protocol.cpp:63-99 GetMaxMessageLength).
+const (
+	// protocol.h:40 LEGACY_MAX_PROTOCOL_PAYLOAD_LENGTH, the protoconf limit.
+	legacyMaxPayload = uint64(1 << 20)
+
+	// MaxTxPayloadConsensus is consensus.h:28 MAX_TX_SIZE_CONSENSUS_AFTER_GENESIS.
+	MaxTxPayloadConsensus = uint64(1_000_000_000)
+
+	// protocol.cpp:78-80 MIN_TX_SIZE and SHORT_TXID_SIZE, which size a
+	// getblocktxn from the block limit.
+	minRealisticTxBytes = 215
+	shortTxIDBytes      = 6
+)
+
+// maxBufferedPayload is the largest payload a peer may declare for a buffered
+// command, checked before go-wire sees the header. go-wire's own maxima follow
+// the block limit for every command, so they do not bound a small message.
+func (c *Conn) maxBufferedPayload(cmd string) uint64 {
+	// Match go-wire's process-wide message ceiling derived from the excessive
+	// block size before copying any payload off the socket.
+	maxPayload := c.MaxBlockPayload() / 1_000_000 * (1 << 20) * 2
+	var commandMax uint64
+
+	switch cmd {
+	case wire.CmdProtoconf:
+		commandMax = legacyMaxPayload
+	case wire.CmdTx:
+		commandMax = MaxTxPayloadConsensus
+	case wire.CmdExtendedTx:
+		// The protocol does not handle exttx. Keep its unsupported body small.
+		commandMax = uint64(wire.DefaultMaxRecvPayloadLength)
+	case wire.CmdGetBlockTxn:
+		commandMax = c.MaxBlockPayload()/minRealisticTxBytes*shortTxIDBytes + wire.MessageHeaderSize
+	case wire.CmdCmpctBlock:
+		commandMax = c.MaxBlockPayload()
+	default:
+		commandMax = uint64(wire.DefaultMaxRecvPayloadLength)
+	}
+
+	if commandMax < maxPayload {
+		return commandMax
+	}
+
+	return maxPayload
+}
+
+// MaxTxPayload is the largest transaction this connection delivers, or the
+// advertised receive limit when the connection did not set one.
+func (c *Conn) MaxTxPayload() uint64 {
+	if c.cfg.MaxTxPayload != 0 {
+		return c.cfg.MaxTxPayload
+	}
+
+	return uint64(wire.DefaultMaxRecvPayloadLength)
+}
+
+// readBuffered reads one non-streamed message through go-wire's framing path,
+// checksum verification included, by replaying the header bytes already taken.
+// It is reached only by basic frames, because an extended non-block header is
+// refused earlier, so the 24 byte header accounting stays correct.
+//
+// go-wire allocates the whole declared payload before it reads a byte. A
+// payload above the advertised receive limit is therefore read here first, into
+// a buffer that grows only with the bytes that arrive, so a header alone makes
+// this node allocate nothing. A nil message with a nil error means the payload
+// was skipped.
+func (c *Conn) readBuffered(hdr wireHeader) (wire.Message, error) {
+	if hdr.magic != c.cfg.Net {
+		return nil, errors.New(errors.ERR_NETWORK_INVALID_RESPONSE,
+			"svp2p: %s message from other network [%v]", hdr.command, hdr.magic)
+	}
+
+	if maxPayload := c.maxBufferedPayload(hdr.command); hdr.length > maxPayload {
+		return nil, errors.New(errors.ERR_NETWORK_INVALID_RESPONSE,
+			"svp2p: %s payload of %d bytes exceeds the %d byte maximum", hdr.command, hdr.length, maxPayload)
+	}
+
+	// SVNode cannot refuse a transaction on a policy size without banning an
+	// honest peer (protocol.cpp:72-73), and neither can this node: a
+	// transaction it would never ingest is read off the socket and dropped.
+	// An exttx payload also carries its parent outputs, so its length does not
+	// measure the transaction. Unsupported large exttx frames were rejected above.
+	if hdr.command == wire.CmdTx && hdr.length > c.MaxTxPayload() {
+		c.debugf("[svp2p] skipping a %d byte %s from %s: above the %d byte transaction limit", hdr.length, hdr.command, c.RemoteAddr(), c.MaxTxPayload())
+
+		return nil, c.copyPayload(io.Discard, hdr)
+	}
+
+	var body io.Reader = c.nc
+
+	if hdr.length > uint64(wire.DefaultMaxRecvPayloadLength) {
+		payload := &bytes.Buffer{}
+
+		if err := c.copyPayload(payload, hdr); err != nil {
+			return nil, err
+		}
+
+		body = payload
+	}
+
+	total, msg, _, err := wire.ReadMessageWithEncodingN(io.MultiReader(bytes.NewReader(hdr.raw[:]), body), c.pver.Load(), c.cfg.Net, wire.BaseEncoding)
+
+	if body == c.nc && total > wire.MessageHeaderSize {
+		c.received.Add(uint64(total - wire.MessageHeaderSize)) //nolint:gosec // header bytes are already counted
+	}
+
+	return msg, err
+}
+
+// copyPayload moves one declared payload off the socket into dst and counts the
+// bytes. dst grows only with what arrives, so a short payload costs no more
+// than the peer sent.
+func (c *Conn) copyPayload(dst io.Writer, hdr wireHeader) error {
+	n, err := io.CopyN(dst, c.nc, int64(hdr.length)) //nolint:gosec // bounded by maxBufferedPayload
+
+	c.received.Add(uint64(n)) //nolint:gosec // byte count is never negative
+
+	if err == io.EOF { //nolint:errorlint // io.CopyN never wraps io.EOF
+		return io.ErrUnexpectedEOF
+	}
+
+	return err
 }
 
 // isStreamedCommand reports whether a command takes the streaming path instead

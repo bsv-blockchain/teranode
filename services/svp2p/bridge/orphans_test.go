@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -407,12 +408,12 @@ func TestOrphanPool_ReleaseAfterBlockPromotesChildrenOfABlockTransaction(t *test
 
 	require.Equal(t, 2, sm.orphanPool.m.Len())
 
-	require.Empty(t, sm.orphanPool.releaseAfterBlock(t.Context()), "nothing is promotable while the parent is still missing")
+	require.Empty(t, sm.orphanPool.releaseAfterBlock(t.Context(), nil), "nothing is promotable while the parent is still missing")
 	require.Equal(t, 2, sm.orphanPool.m.Len())
 
 	parentInChain.Store(true)
 
-	released := sm.orphanPool.releaseAfterBlock(t.Context())
+	released := sm.orphanPool.releaseAfterBlock(t.Context(), nil)
 	require.Len(t, released, 2, "the child and the grandchild it unblocks must both be promoted")
 
 	hashes := map[chainhash.Hash]bool{}
@@ -465,11 +466,54 @@ func TestOrphanPool_ReleaseAfterBlockDoesNotAnnounceOrphansMinedInTheBlock(t *te
 
 	blockAccepted.Store(true)
 
-	released := sm.orphanPool.releaseAfterBlock(t.Context())
+	released := sm.orphanPool.releaseAfterBlock(t.Context(), nil)
 
 	require.Len(t, released, 1, "an orphan the block already mined is not announced as a new transaction")
 	require.Equal(t, grandchildHash, released[0].TxHash, "its unmined child is still promoted")
 	require.Equal(t, 0, sm.orphanPool.m.Len(), "the mined orphan leaves the pool too")
+}
+
+// At utxostore_laneMigration lanes a tx the block mined lists no block: its own lane position says it
+// is mined. A position the main chain did not take, or one the index cannot judge, is still announced.
+// At off and shadow the block list alone decides.
+func TestOrphanPool_ReleaseAfterBlockJudgesMinedOrphansByLanes(t *testing.T) {
+	lanetest.Install(t, lanetest.Options{})
+
+	tests := []struct {
+		name     string
+		step     settings.LaneMigration
+		position uint64
+		announce bool
+	}{
+		{"lanes, taken by a row", settings.LaneMigrationLanes, lanetest.RowPos, false},
+		{"lanes, taken by the floor", settings.LaneMigrationLanes, lanetest.FloorPos, false},
+		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, true},
+		{"lanes, taken by a fork block only", settings.LaneMigrationLanes, lanetest.ForkPos, true},
+		{"lanes, not judged", settings.LaneMigrationLanes, lanetest.UnloadedPos, true},
+		{"shadow", settings.LaneMigrationShadow, lanetest.RowPos, true},
+		{"off", settings.LaneMigrationOff, lanetest.RowPos, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tSettings := newOrphanTestSettings(time.Hour, 100)
+			tSettings.UtxoStore.LaneMigration = tt.step
+
+			validate, _ := newCountingValidateFunc(func(chainhash.Hash, int) (*meta.Data, error) {
+				return &meta.Data{Fee: 100, SizeInBytes: 200, LanePosition: tt.position}, nil
+			})
+
+			pool := newOrphanPool(tSettings, ulogger.TestLogger{}, validate)
+			t.Cleanup(pool.stop)
+
+			pool.add(makeIngestTestTx(t, "lane-orphan"))
+
+			released := pool.releaseAfterBlock(t.Context(), nil)
+
+			require.Equal(t, tt.announce, len(released) == 1)
+			require.Equal(t, 0, pool.m.Len(), "the accepted orphan leaves the pool")
+		})
+	}
 }
 
 // TestOrphanPool_ReleaseValidatesMultiParentOrphanExactlyOnce is fix round
