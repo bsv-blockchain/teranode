@@ -38,6 +38,9 @@ jobs:
       - name: Forbid %w in errors.New* format strings
         run: ./scripts/check_error_wrap_verbs.sh
 
+      - name: Check mutant patches still apply
+        run: ./scripts/check_mutant_patches.sh
+
       - name: Cap tracing.WithLogMessage sites
         run: make lint-tracing-info
 

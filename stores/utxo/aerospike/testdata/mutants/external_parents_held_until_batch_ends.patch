@@ -6,10 +6,10 @@ Mutant-Expect: held the parents it had answered
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
-index f9d7fa887d..73d0820d65 100644
+index cc2a11c937..c8c560ec75 100644
 --- a/stores/utxo/aerospike/get.go
 +++ b/stores/utxo/aerospike/get.go
-@@ -1979,6 +1979,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+@@ -1982,6 +1982,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
  	// External parents whose 2.0 files were read by position, answered after the loop.
  	var indexed []*indexedParent
 
@@ -18,20 +18,20 @@ index f9d7fa887d..73d0820d65 100644
  	// Process the batch records
  	for idx, batchRecordIfc := range batchRecords {
  		previousTxHash := batchRecordHashes[idx]
-@@ -2103,8 +2105,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+@@ -2115,8 +2117,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
  			// long as the input holding it). Held until the batch ended, every parent the cache had
  			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
  			// parents on mainnet-aero at block 823,236.
 -			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
--				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
+-				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash], txCreatedAt[previousTxHash])
 +			heldUntilEnd = append(heldUntilEnd, func() {
 +				completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
-+					blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
++					blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash], txCreatedAt[previousTxHash])
 +			})
 
  			continue
  		} else {
-@@ -2119,6 +2123,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+@@ -2131,6 +2135,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
  		txs[previousTxHash] = previousTx
  	}
 

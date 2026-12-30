@@ -6,11 +6,11 @@ Mutant-Expect: each hold a copy of its script
 Mutant-Tags: testtxmetacache
 
 diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
-index f9d7fa887d..808e4e9098 100644
+index cc2a11c937..7a72369396 100644
 --- a/stores/utxo/aerospike/get.go
 +++ b/stores/utxo/aerospike/get.go
-@@ -2192,10 +2192,6 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
- 	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool) {
+@@ -2205,10 +2205,6 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
+ 	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool, createdAt int64) {
  	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
  	// share one copy of its script (see oncePerIndex for which scripts).
 -	var outputAt func(vout uint32) *bt.Output
@@ -20,7 +20,7 @@ index f9d7fa887d..808e4e9098 100644
 
  	for _, item := range items {
  		if item.parent != nil {
-@@ -2221,7 +2217,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
+@@ -2235,7 +2231,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
  			// blob was re-hashed against its key; an outputs-only blob was checked only for the
  			// txid it declares, so a corrupt one that drops an output is still reported here as
  			// a missing index.
