@@ -453,6 +453,20 @@ func TestRunningCapReloadLock(t *testing.T) {
 		})
 	}
 
+	// At lanes the lock is not conditional on mined state, so a record it skipped is not read again and
+	// none is taken as mined.
+	t.Run("at lanes a record the lock skipped is not read again", func(t *testing.T) {
+		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+		utxoStore.decorateTarget, utxoStore.decorateFail = stuck, errors.NewStorageError("read refused")
+
+		mined, err := ba.reloadSkippedMined(t.Context(), []chainhash.Hash{stuck})
+		require.NoError(t, err)
+		require.Empty(t, mined)
+	})
+
 	// A skipped descendant the lock reports mined is not kept; it goes to the subtree processor as mined,
 	// so its own skipped child is judged at the next block rather than left until expiry.
 	for _, diskSort := range []bool{false, true} {

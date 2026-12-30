@@ -680,11 +680,12 @@ func TestRepairUnminedFlags(t *testing.T) {
 		require.ErrorContains(t, err, want, args)
 	}
 
-	// At lanes --apply, the mined write, is refused before anything is opened.
+	// At lanes --apply, the mined write, and --list, which lists by the unmined mark, are refused
+	// before anything is opened.
 	lanes := test.CreateBaseTestSettings(t)
 	lanes.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
-	for _, args := range []string{"-apply b", "-apply b -check-only"} {
+	for _, args := range []string{"-apply b", "-apply b -check-only", "-list a"} {
 		fs := flag.NewFlagSet(repairUnminedCommand, flag.ContinueOnError)
 		f := registerRepairUnminedFlags(fs)
 		require.NoError(t, fs.Parse(strings.Fields(args)))

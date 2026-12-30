@@ -994,11 +994,27 @@ func toUint64(val interface{}) (uint64, error) {
 	}
 }
 
+// refuseUnminedSinceQuery refuses, at lanes, a query that selects unmined transactions by
+// unminedSince: only a half-written record carries it there (getBinsToStore), so the query would
+// return a part of them and report no error.
+func (s *Store) refuseUnminedSinceQuery(query string) error {
+	if !s.stopsMinedWrites() {
+		return nil
+	}
+
+	return errors.NewConfigurationError("%s is not available with utxostore_laneMigration=lanes: unminedSince is only on half-written records, and the lane window is the source of unmined transactions", query)
+}
+
 // GetUnminedTxIterator implements utxo.Store for Aerospike.
 // Uses the unmined_since index to efficiently query only unmined transactions.
+// It returns a configuration error at lanes (refuseUnminedSinceQuery).
 func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 	if s.client == nil {
 		return nil, errors.NewProcessingError(errAerospikeClientNotInit)
+	}
+
+	if err := s.refuseUnminedSinceQuery("GetUnminedTxIterator"); err != nil {
+		return nil, err
 	}
 
 	return newUnminedTxIterator(s, false)
@@ -1022,9 +1038,14 @@ var _ utxo.MissingExternalSkipper = (*Store)(nil)
 // teranode_aerospike_unmined_missing_external_skipped. Callers outside block
 // assembly's load, such as the rewind tool and the input-validation dry run,
 // keep GetUnminedTxIterator, which still fails on the record.
+// It returns a configuration error at lanes (refuseUnminedSinceQuery).
 func (s *Store) GetUnminedTxIteratorSkippingMissingExternal() (utxo.UnminedTxIterator, error) {
 	if s.client == nil {
 		return nil, errors.NewProcessingError(errAerospikeClientNotInit)
+	}
+
+	if err := s.refuseUnminedSinceQuery("GetUnminedTxIteratorSkippingMissingExternal"); err != nil {
+		return nil, err
 	}
 
 	return newUnminedTxIterator(s, true)
@@ -1033,9 +1054,14 @@ func (s *Store) GetUnminedTxIteratorSkippingMissingExternal() (utxo.UnminedTxIte
 // GetPrunableUnminedTxIterator returns a lightweight iterator optimized for pruner use.
 // It filters server-side for unminedSince in [1, cutoffBlockHeight] and fetches only
 // the bins needed by the pruner (txID, unminedSince, external, inputs).
+// It returns a configuration error at lanes (refuseUnminedSinceQuery).
 func (s *Store) GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (utxo.UnminedTxIterator, error) {
 	if s.client == nil {
 		return nil, errors.NewProcessingError(errAerospikeClientNotInit)
+	}
+
+	if err := s.refuseUnminedSinceQuery("GetPrunableUnminedTxIterator"); err != nil {
+		return nil, err
 	}
 
 	return newPrunableUnminedTxIterator(s, cutoffBlockHeight)

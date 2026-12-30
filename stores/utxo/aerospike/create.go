@@ -60,6 +60,7 @@ import (
 	"crypto/rand"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1185,10 +1186,15 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 
 	isUnmined := len(blockIDs) == 0 && len(blockHeights) == 0 && len(subtreeIdxs) == 0
 
-	// Set UnminedSince for unmined transactions (when no blockIDs/blockHeights). A creating
-	// record gets it too, even with block IDs: it is the selector the stale-creating sweep
-	// queries by, and finalize removes it again for a record that has block IDs.
-	if isUnmined || isCreating {
+	// Below lanes an unmined transaction (no blockIDs/blockHeights) gets unminedSince. A creating
+	// record gets it too, even with block IDs: it is the selector the stale-creating sweep queries
+	// by, and finalize removes it again for a record that has block IDs.
+	//
+	// At lanes (stopsMinedWrites) only a creating record gets it. On every master, creating is then
+	// present exactly when unminedSince is: every write that clears creating removes unminedSince in
+	// the same operation list under the same filter (clearCreatingMasterOps), so a refused, filtered
+	// or interrupted finalize leaves both.
+	if isCreating || (isUnmined && !s.stopsMinedWrites()) {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.UnminedSince.String(), aerospike.NewIntegerValue(int(blockHeight))))
 	}
 
@@ -1480,8 +1486,8 @@ func (s *Store) stampChildren(txHash *chainhash.Hash, keys []*aerospike.Key, att
 // whether THIS writer created the transaction.
 //
 // masterCreated is true only when record 0 was written by us. Record 0 is the master:
-// GetBinsToStore puts BlockIDs/BlockHeights/SubtreeIdxs — or UnminedSince when there are
-// none — only on batches[0]. So if record 0 already existed, another writer owns that
+// GetBinsToStore puts BlockIDs/BlockHeights/SubtreeIdxs, and UnminedSince when it writes one,
+// only on batches[0]. So if record 0 already existed, another writer owns that
 // mined-state metadata and ours was never applied, however many child records we filled in.
 //
 // Answering "did I create this transaction" with "did I write any record" is what let a
@@ -1653,6 +1659,12 @@ func (s *Store) storeExternallyWithLock(
 		putOps := make([]*aerospike.Operation, len(binsWithCreating))
 		for i, bin := range binsWithCreating {
 			putOps[i] = aerospike.PutOp(bin)
+		}
+
+		// The master is written creating, so at lanes it needs unminedSince too (getBinsToStore),
+		// which the bins of a create that did not ask for creating do not have.
+		if idx == 0 && s.stopsMinedWrites() && !slices.ContainsFunc(bins, func(bin *aerospike.Bin) bool { return bin.Name == fields.UnminedSince.String() }) {
+			putOps = append(putOps, aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), aerospike.NewIntegerValue(int(bItem.blockHeight)))))
 		}
 
 		if idx == 0 && bItem.conflicting {
@@ -2105,7 +2117,7 @@ func (s *Store) clearCreatingFlag(ctx context.Context, txHash *chainhash.Hash, n
 		// This saves storage space and makes absence of bin = not creating
 		ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))}
 		if i == 0 {
-			ops = append(finalizeMasterOps(attempt, lease), aerospike.PutOp(aerospike.NewBin(fields.Finalizing.String(), nil)))
+			ops = append(s.finalizeMasterOps(attempt, lease), aerospike.PutOp(aerospike.NewBin(fields.Finalizing.String(), nil)))
 		}
 
 		if i > 0 && pageLanePosition != lane.None {

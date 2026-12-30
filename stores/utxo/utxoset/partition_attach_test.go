@@ -548,6 +548,16 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 	require.NoError(t, holder.Commit(ctx))
 	require.NoError(t, awaitEnsure(t, done))
 	require.False(t, tableExists(t, s, ctx, child), "the floor must be read after acquiring the floor lock")
+
+	// At lanes the range ahead has its body and journal partitions and no tx_mined one.
+	moveToLanes(s)
+	height += 10 * SpendJournalPartitionBlocks
+	_, err = svc.Prune(ctx, height, "test")
+	require.NoError(t, err)
+
+	require.True(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", leaf+11)))
+	require.True(t, tableExists(t, s, ctx, fmt.Sprintf("tx_body_w%d", height/TxBodyPartitionBlocks+1)))
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("tx_mined_w%d", leaf+11)))
 }
 
 // A range-ahead step that fails must not cost the pass its reclaim: the drops still run, the

@@ -1,11 +1,17 @@
 package subtreeprocessor
 
 import (
+	"context"
+	"math"
+	"slices"
+
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // txEra is the inclusive range of block heights whose transactions are checked under the
@@ -39,6 +45,128 @@ func (stp *SubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 	}
 
 	return era.lo, era.hi, true
+}
+
+// lastEraHi is the highest height txrules.EraBounds answers with: the rules past the last
+// activation.
+const lastEraHi = math.MaxInt32 - 1
+
+// LaneEraDates dates, at utxostore_laneMigration lanes, a record in no block for the transaction
+// era. unminedSince is not read to date a record there, so the date comes
+// from its lane position: the height of a block off the chain the caller dates against that took it,
+// else which side of the era's upper bound it was handed out on, from the blockchain database's cap
+// grants (lane.CapGrant). No grant dates a record above the lower bound: a grant records the tip the
+// blockchain service knew, not the rules the validator used, so while the tip is within the retention
+// of that bound only such a block admits one. The answer is a height inside the era for a record to
+// admit and one above it for a record to keep out. One value serves one reload or re-admission and
+// reads the grants at most once. It is not safe for concurrent use.
+type LaneEraDates struct {
+	lo, hi, tip, retention uint32
+	offChain               func(ctx context.Context, pos uint64) (height uint32, taken, judged bool)
+	read                   func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
+	// upper is the read at hi, nil until a record needs it
+	upper *laneEraBound
+}
+
+// laneEraBound is the cap read at the era's upper bound.
+type laneEraBound struct {
+	// grants is by lane; a lane with no hand-out, or whose grants could not be read, has none
+	grants map[uint8]lane.CapGrant
+	// unknown is the lanes whose grants could not be read (lane.Cap.Unknown)
+	unknown []uint8
+	// noBlocks is that no block at or above the bound was ever stored
+	noBlocks bool
+}
+
+// NewLaneEraDates dates records for the era from lo to hi, with the chain tip at tip, retention as
+// utxostore_unminedTxRetention, the blocks off the dating chain offChain answers for
+// (lane.ChainView.OffChainHeight, waiting or not as the caller can) and the cap grants read answers.
+func NewLaneEraDates(lo, hi, tip, retention uint32,
+	offChain func(ctx context.Context, pos uint64) (height uint32, taken, judged bool),
+	read func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)) *LaneEraDates {
+	return &LaneEraDates{lo: lo, hi: hi, tip: tip, retention: retention, offChain: offChain, read: read}
+}
+
+// ValidatedHeight answers for the record at lane position pos, which is in no block the record
+// names. judged is false, with no height, when offChain cannot judge the position yet. It fails
+// rather than guess: on a failed read of the cap grants, and on a lane whose grants could not be read
+// at the upper bound when it has to ask. The caller has refused a position that is not valid.
+func (d *LaneEraDates) ValidatedHeight(ctx context.Context, pos uint64) (height uint32, judged bool, err error) {
+	forkHeight, taken, judged := d.offChain(ctx, pos)
+	if !judged {
+		return 0, false, nil
+	}
+
+	if taken {
+		return forkHeight, true, nil
+	}
+
+	outside := d.hi + 1
+
+	// The lower bound. A record no block dates may have been validated under the older rules, so it is
+	// kept out. Once the tip is retention past the bound, a record from before it is as old as one due
+	// for pruning, and is admitted as below lanes.
+	if d.lo > 0 && uint64(d.tip) < uint64(d.lo)+uint64(d.retention) {
+		return outside, true, nil
+	}
+
+	if d.hi < lastEraHi {
+		laneNum, p := lane.Unpack(pos)
+
+		bound, err := d.bound(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+
+		// below First: taken before any block at hi was stored. With no such block, all were.
+		if !bound.noBlocks {
+			if slices.Contains(bound.unknown, laneNum) {
+				return 0, false, errors.NewProcessingError("the cap grants of lane %d at height %d could not be read", laneNum, d.hi)
+			}
+
+			if g, ok := bound.grants[laneNum]; !ok || p >= g.First {
+				return outside, true, nil
+			}
+		}
+	}
+
+	// 0 means unknown to the filter, which admits it too; 1 is inside every era that starts at 0
+	return max(d.lo, 1), true, nil
+}
+
+// bound returns the cap read at hi, reading it once. A failed read is not kept.
+func (d *LaneEraDates) bound(ctx context.Context) (*laneEraBound, error) {
+	if d.upper != nil {
+		return d.upper, nil
+	}
+
+	if d.read == nil {
+		return nil, errors.NewProcessingError("no lane cap reader to date transactions at height %d", d.hi)
+	}
+
+	bound := &laneEraBound{}
+
+	// no target: only the grants are needed, not where a restart window starts
+	c, err := d.read(ctx, nil, d.hi)
+
+	switch {
+	case errors.Is(err, errors.ErrNotFound):
+		bound.noBlocks = true
+	case err != nil:
+		return nil, errors.NewProcessingError("reading the lane cap grants at the transaction era bound %d", d.hi, err)
+	case c == nil:
+		return nil, errors.NewProcessingError("no lane cap returned for height %d", d.hi)
+	default:
+		bound.unknown = c.Unknown
+		bound.grants = make(map[uint8]lane.CapGrant, len(c.Grants))
+		for _, g := range c.Grants {
+			bound.grants[g.Lane] = g
+		}
+	}
+
+	d.upper = bound
+
+	return bound, nil
 }
 
 // admitTxLocked reports whether a transaction validated at height (0 when untagged) may

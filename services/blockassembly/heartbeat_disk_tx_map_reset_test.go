@@ -321,7 +321,7 @@ func TestBlockAssembler_OnResetDone(t *testing.T) {
 			b.diskTxMapResetPending = tc.retryBefore
 			prometheusBlockAssemblyDiskTxMapDegraded.Set(map[bool]float64{false: 0, true: 1}[tc.degradedBefore])
 
-			b.onResetDone(tc.storageTriggered, tc.resp, tc.resetErr)
+			b.onResetDone(t.Context(), tc.storageTriggered, tc.resp, tc.resetErr)
 
 			require.Equal(t, tc.degradedAfter, b.diskTxMapDegraded)
 			require.Equal(t, map[bool]float64{false: 0, true: 1}[tc.degradedAfter], degradedGauge())

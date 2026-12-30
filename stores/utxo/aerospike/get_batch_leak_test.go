@@ -202,11 +202,16 @@ func TestGet_BoundedWaitWhenBatcherWedged(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second, "get() should return at ~batcherWait, not block")
 }
 
-// The outpoint batch reads createdAt only when a parent-output item is in it.
+// The outpoint batch reads createdAt only when a parent-output item is in it, and unminedSince
+// only when asked for it.
 func TestOutpointReadBins(t *testing.T) {
+	require.Contains(t, outpointReadBins(true, true, false), fields.UnminedSince)
+	require.NotContains(t, outpointReadBins(true, false, false), fields.UnminedSince)
+	require.NotContains(t, outpointReadBins(true, false, true), fields.UnminedSince)
+
 	for _, laneShadow := range []bool{false, true} {
-		without := outpointReadBins(laneShadow, false)
-		with := outpointReadBins(laneShadow, true)
+		without := outpointReadBins(laneShadow, laneShadow, false)
+		with := outpointReadBins(laneShadow, laneShadow, true)
 
 		require.NotContains(t, without, fields.CreatedAt)
 		require.Contains(t, with, fields.CreatedAt)

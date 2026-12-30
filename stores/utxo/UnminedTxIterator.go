@@ -56,7 +56,7 @@ type InconsistentTxRecord struct {
 // assembly finds it with
 // As, and uses it only while its parent chain check drops a skipped record's
 // children. It falls back to GetUnminedTxIterator otherwise, and on a store
-// without it.
+// without it. Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 type MissingExternalSkipper interface {
 	GetUnminedTxIteratorSkippingMissingExternal() (UnminedTxIterator, error)
 }

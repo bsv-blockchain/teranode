@@ -282,6 +282,10 @@ type batchState struct {
 	laneHeights bool
 	laneChain   *lanereader.ParentJudge
 	settings    *settings.Settings
+
+	// rolledForward holds the half-created records the lists completed
+	// (utxo.SpendAndCreateMultiResult.RolledForward).
+	rolledForward []chainhash.Hash
 }
 
 // parentLanes is the lane position of each distinct parent of created transaction i, in
@@ -716,6 +720,12 @@ func (u *Server) writeBatch(ctx context.Context, checker validator.BlockBatchChe
 
 	list := make([]int, 0, min(maxTxs, len(b.missing)))
 
+	// At lanes no mined write runs to unlock a record the store completed for a list, and the
+	// per-transaction path finds it finished, so it is unlocked here, on every return.
+	if u.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		defer u.unlockRolledForward(ctx, b)
+	}
+
 	for _, i := range b.missing {
 		if b.fallback[i] {
 			continue
@@ -737,6 +747,28 @@ func (u *Server) writeBatch(ctx context.Context, checker validator.BlockBatchChe
 	}
 
 	return u.writeList(ctx, checker, b, list, blockHeight)
+}
+
+// unlockRolledForward clears, in one store call, the lock on the records the lists completed. A
+// failure is logged and does not fail the block: those records stay locked.
+func (u *Server) unlockRolledForward(ctx context.Context, batch *batchState) {
+	if len(batch.rolledForward) == 0 {
+		return
+	}
+
+	timeout := u.settings.Validator.TwoPhaseCommitTimeout
+	if timeout <= 0 {
+		timeout = defaultUnlockTimeout
+	}
+
+	// The records are final, so a retry of the block does not report them again: the unlock runs
+	// even when the block's context has ended.
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+
+	if err := u.utxoStore.SetLocked(unlockCtx, batch.rolledForward, false); err != nil {
+		u.logger.Warnf("[processTransactionsBatched] failed to unlock %d rolled-forward transactions, they stay locked: %v", len(batch.rolledForward), err)
+	}
 }
 
 // writeList writes one list. Every earlier list has finished, so their outcomes
@@ -775,6 +807,13 @@ func (u *Server) writeList(ctx context.Context, checker validator.BlockBatchChec
 
 	results, err := u.utxoStore.SpendAndCreateMulti(ctx, txs, blockHeight, utxo.WithTXIDs(txids), utxo.WithIgnoreLocked(true),
 		utxo.WithCaller(utxo.CallerSubtreeValidation))
+
+	// Before the error checks: a list that stopped part way can have completed records.
+	for idx, result := range results {
+		if result.RolledForward && idx < len(txids) {
+			b.rolledForward = append(b.rolledForward, txids[idx])
+		}
+	}
 
 	switch {
 	case utxo.IsSpendAndCreateMultiRefused(err):

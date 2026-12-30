@@ -1776,6 +1776,59 @@ func TestRewindBlockchain_RefusesToExposeAStampedHeight(t *testing.T) {
 	})
 }
 
+// TestRewindBlockchain_RefusesAtLanes: at lanes a mined transaction names no block, so a rewind of
+// any depth would delete ones that surviving blocks hold. It is refused before anything is changed,
+// on a store with no stamp boundary too, and no flag overrides it.
+func TestRewindBlockchain_RefusesAtLanes(t *testing.T) {
+	const chainHeight = 105
+
+	for _, tc := range []struct {
+		name      string
+		migration settings.LaneMigration
+		target    int64
+		dryRun    bool
+		refused   bool
+	}{
+		{name: "one block at lanes", migration: settings.LaneMigrationLanes, target: chainHeight - 1, refused: true},
+		{name: "deep at lanes", migration: settings.LaneMigrationLanes, target: 2, refused: true},
+		{name: "dry run at lanes", migration: settings.LaneMigrationLanes, target: 2, dryRun: true, refused: true},
+		{name: "deep at shadow", migration: settings.LaneMigrationShadow, target: 2, dryRun: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+			bits, err := model.NewNBitFromString("207fffff")
+			require.NoError(t, err)
+			buildLinearChain(t, ctx, bcStore, chainHeight, bits, tSettings.ChainCfgParams.GenesisHash)
+			require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+			require.NoError(t, utxoStore.SetBlockHeight(chainHeight))
+
+			tSettings.UtxoStore.LaneMigration = tc.migration
+
+			_, err = Rewind(ctx, logger(), tSettings, Options{
+				TargetHeight: tc.target,
+				DryRun:       tc.dryRun,
+				AssumeYes:    true,
+				ForceDeep:    true,
+				ForceNotIdle: true,
+				Stores:       &Stores{Blockchain: bcStore, UTXO: utxoStore, Subtree: subtreeStore},
+			})
+			if tc.refused {
+				require.ErrorContains(t, err, "utxostore_laneMigration=lanes")
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.Equal(t, uint32(chainHeight), utxoStore.GetBlockHeight())
+
+			_, tipMeta, err := bcStore.GetBestBlockHeader(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint32(chainHeight), tipMeta.Height)
+		})
+	}
+}
+
 // TestRewindBlockchain_RefusesToExposeAStampedHeightThroughTheLoggingWrapper: a store opened with
 // logging=true reaches the tool wrapped in stores/utxo/logger. The wrapper forwards Stamper like
 // any other method, so the preflight still reads the stamp boundary and refuses the target.

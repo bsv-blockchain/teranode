@@ -406,6 +406,16 @@ func TestNettedListWrite(t *testing.T) {
 				_, err := utxostore.DefaultSpendAndCreateMulti(ctx, stalled, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
 				require.NoError(t, err)
 
+				tentative := make([]bool, len(w.Txs))
+				for idx, tx := range w.Txs {
+					got := &meta.Data{}
+					require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), got))
+					tentative[idx] = got.Creating
+				}
+
+				require.Contains(t, tentative, true, "precondition: the stopped list left records tentative")
+				require.Contains(t, tentative, false, "precondition: and finished others")
+
 				rec := newNettedRecorder(store)
 
 				results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
@@ -418,9 +428,29 @@ func TestNettedListWrite(t *testing.T) {
 					got := &meta.Data{}
 					require.NoError(t, store.GetMeta(ctx, w.Txs[i].TxIDChainHash(), got))
 					require.False(t, got.Creating, "tx %d is final", i)
+					require.Equal(t, tentative[i], r.RolledForward, "tx %d: marked when this call completed it, not for an ordinary duplicate", i)
 				}
 			})
 		}
+	})
+
+	t.Run("a below-checkpoint list marks a half-created record its combined call completed", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1550
+
+		workload := deepWorkload(t, 0x67, 1, 1)
+		workload.StoreRoots(t, store, height-1)
+
+		_, err := store.Create(ctx, workload.Txs[0], height, utxostore.WithCreating(true))
+		require.NoError(t, err)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, store, utxostore.UniformSpendAndCreateMultiWidths(1), workload.Txs, height,
+			utxostore.WithBelowCheckpoint(), utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, utxostore.MultiTxExisted, results[0].Status, "%v", results[0].Err)
+		require.True(t, results[0].RolledForward)
 	})
 
 	t.Run("a spend whose outcome is unknown keeps its lease, and its descendants are left tentative", func(t *testing.T) {

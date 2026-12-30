@@ -754,7 +754,8 @@ type ParentOutput struct {
 	IsCoinbase bool
 	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
 	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
-	// on; it is false otherwise.
+	// on; it is false otherwise. At lanes it does not say that: the caller judges the parent by
+	// LanePosition in the lane index.
 	Unmined bool
 	// CreatedAt is the parent's createdAt in Unix milliseconds, read in the same call. Zero means the
 	// store did not read it.
@@ -1116,6 +1117,7 @@ type Store interface {
 	// Uses the unmined_since secondary index to query only transactions with unmined_since set,
 	// and does NOT scan all records. For full consistency checking that scans all records
 	// regardless of unmined_since, see ScanInconsistentUnminedTxs.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetUnminedTxIterator() (UnminedTxIterator, error)
 
 	// ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records
@@ -1128,10 +1130,12 @@ type Store interface {
 	// - Filters server-side for only unmined transactions with unminedSince <= cutoffBlockHeight
 	// - Fetches only the bins needed by the pruner (txID, unminedSince, external, inputs)
 	// This reduces bandwidth by 90-99%+ compared to the full iterator when the mempool is large.
+	// Aerospike and utxoset at utxostore_laneMigration=lanes return a configuration error.
 	GetPrunableUnminedTxIterator(cutoffBlockHeight uint32) (UnminedTxIterator, error)
 
 	// QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.
 	// This method is used by the store-agnostic cleanup implementation.
+	// Aerospike at utxostore_laneMigration=lanes returns a configuration error.
 	QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error)
 
 	// PreserveTransactions marks transactions to be preserved from deletion until a specific block height.
@@ -1252,10 +1256,15 @@ type Store interface {
 	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
 	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
 	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped, and on
-	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. A
+	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. At
+	// utxostore_laneMigration lanes utxoset locks every listed transaction with an identity row, so
+	// the caller must have judged them unmined by their lane positions. A
 	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
 	// those of locked that a block off the longest chain contains: that block's mine released any
-	// lock the transaction had, so a child may have spent it before this call.
+	// lock the transaction had, so a child may have spent it before this call. Aerospike at lanes
+	// holds no mined state on the record: it locks every transaction given that is stored and not
+	// conflicting, so the caller passes only those the lane index says are unmined, and it
+	// reports no forkMined.
 	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /

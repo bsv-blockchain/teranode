@@ -2141,8 +2141,9 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// Block assembly can hold billions of transactions, so they go to the store a
 	// bounded chunk at a time: one list of them all is 32 bytes a transaction.
 	//
-	// At utxostore_laneMigration lanes the sweep does not run: it exists so the reload, which reads by
-	// unmined_since, finds transactions a mined write cleared it on, and at lanes nothing clears it.
+	// At utxostore_laneMigration lanes the sweep does not run: it exists so a reload that reads by
+	// unmined_since finds transactions a mined write cleared it on, and at lanes no mined write runs
+	// and the reload reads the lane window.
 	// Its mark off, unjudged against the chain, would take markOwed from a creating record that may be mined.
 	if stp.settings == nil || stp.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
 		currentSubtree := stp.currentSubtree.Load()

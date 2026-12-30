@@ -2,15 +2,18 @@ package aerospike
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	as "github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -168,6 +171,66 @@ func Test_extractTransactionData(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "size not found")
 	})
+}
+
+// At lanes only a half-written record carries unminedSince, so the queries that select by it are
+// refused rather than returning part of the unmined transactions.
+func TestUnminedQueriesByLaneStep(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping Aerospike integration test in short mode")
+	}
+
+	ctx := context.Background()
+
+	// a store of its own for each step: a closed iterator's workers may still read its settings
+	storeAt := func(t *testing.T, step settings.LaneMigration) *Store {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.LaneMigration = step
+
+		store, _ := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://./data/external&block_retention=100")
+		require.NoError(t, store.WaitForIndexReady(ctx, "unminedSinceIndex"))
+
+		return store
+	}
+
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes} {
+		store := storeAt(t, step)
+
+		queries := map[string]func() (utxo.UnminedTxIterator, error){
+			"GetUnminedTxIterator":                        store.GetUnminedTxIterator,
+			"GetUnminedTxIteratorSkippingMissingExternal": store.GetUnminedTxIteratorSkippingMissingExternal,
+			"GetPrunableUnminedTxIterator": func() (utxo.UnminedTxIterator, error) {
+				return store.GetPrunableUnminedTxIterator(100)
+			},
+			"QueryOldUnminedTransactions": func() (utxo.UnminedTxIterator, error) {
+				_, err := store.QueryOldUnminedTransactions(ctx, 100)
+				return nil, err
+			},
+		}
+
+		for name, open := range queries {
+			t.Run(fmt.Sprintf("%s at %s", name, step), func(t *testing.T) {
+				it, err := open()
+				if step == settings.LaneMigrationLanes {
+					require.ErrorIs(t, err, errors.ErrConfiguration)
+					require.ErrorContains(t, err, "utxostore_laneMigration=lanes")
+
+					return
+				}
+
+				require.NoError(t, err)
+
+				if it != nil {
+					require.NoError(t, it.Close())
+				}
+			})
+		}
+	}
+
+	// the conflicting scan reads every record, not the index
+	it, err := storeAt(t, settings.LaneMigrationLanes).GetConflictingTxIterator()
+	require.NoError(t, err)
+	require.NoError(t, it.Close())
 }
 
 // Test_unminedTxIterator_Err tests the Err method

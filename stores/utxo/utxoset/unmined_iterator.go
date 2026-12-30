@@ -240,6 +240,17 @@ func (it *unminedIterator) Close() error {
 	return nil
 }
 
+// refuseUnminedListing refuses, at lanes, a listing that selects unmined transactions by
+// off_chain_since: the create writes it and no block clears it there, so the answer would hold mined
+// transactions and report no error.
+func (s *Store) refuseUnminedListing(query string) error {
+	if !s.stopsMinedWrites() {
+		return nil
+	}
+
+	return errors.NewConfigurationError("%s is not available with utxostore_laneMigration=lanes: the unmined marker is not kept at lanes, and the lane window is the source of unmined transactions", query)
+}
+
 // GetUnminedTxIterator lists every transaction waiting to be mined.
 //
 // This is what block assembly rebuilds its whole unmined set from, at startup and on every reset,
@@ -249,7 +260,12 @@ func (it *unminedIterator) Close() error {
 //
 // At utxostore_laneMigration shadow, on a database with lane_position, each transaction comes
 // with its own lane position for block assembly's pool; otherwise the query is the one without.
+// It returns a configuration error at lanes (refuseUnminedListing).
 func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	if err := s.refuseUnminedListing("GetUnminedTxIterator"); err != nil {
+		return nil, err
+	}
+
 	withLane := s.laneShadow && s.laneColumn
 
 	query := unminedSQL
@@ -270,8 +286,12 @@ func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 //
 // The pass never deletes anything. It extends the lifetime of these transactions' parents, so
 // that a transaction still waiting after a long time does not lose the UTXOs it intends to
-// spend.
+// spend. It returns a configuration error at lanes (refuseUnminedListing).
 func (s *Store) GetPrunableUnminedTxIterator(cutoffHeight uint32) (utxo.UnminedTxIterator, error) {
+	if err := s.refuseUnminedListing("GetPrunableUnminedTxIterator"); err != nil {
+		return nil, err
+	}
+
 	rows, err := s.pool.Query(context.Background(), unminedBelowSQL,
 		FlagConflicting, int32(cutoffHeight)) //nolint:gosec // a chain height fits int32
 	if err != nil {

@@ -5,18 +5,25 @@ import (
 	"fmt"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	testaerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -415,22 +422,33 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 		require.False(t, md.Locked)
 	})
 
-	t.Run("without block assembly there is no store and no unlock", func(t *testing.T) {
-		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_no_ba", true)
-		shim.locked = true
-		ba := withEventBlockAssembly(v, shim)
+	for _, tc := range []struct {
+		name       string
+		step       settings.LaneMigration
+		wantEvents []string
+		wantLocked bool
+	}{
+		{name: "without block assembly there is no store and no unlock", step: settings.LaneMigrationOff, wantEvents: []string{}, wantLocked: true},
+		{name: "without block assembly at lanes there is no store and the record is unlocked", step: settings.LaneMigrationLanes, wantEvents: []string{"setLocked(false)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_no_ba_"+string(tc.step), true)
+			shim.locked = true
+			v.settings.UtxoStore.LaneMigration = tc.step
+			ba := withEventBlockAssembly(v, shim)
 
-		opts := creatingExistsOpts()
-		opts.AddTXToBlockAssembly = false
+			opts := creatingExistsOpts()
+			opts.AddTXToBlockAssembly = false
 
-		md, err := v.ValidateWithOptions(ctx, childTx, 500, opts)
+			md, err := v.ValidateWithOptions(ctx, childTx, 500, opts)
 
-		require.NoError(t, err)
-		require.Empty(t, ba.stored)
-		require.Empty(t, *shim.events, "a caller that does not own the hand-off must leave the record locked")
-		require.False(t, md.Creating)
-		require.True(t, md.Locked)
-	})
+			require.NoError(t, err)
+			require.Empty(t, ba.stored)
+			require.Equal(t, tc.wantEvents, *shim.events)
+			require.False(t, md.Creating)
+			require.Equal(t, tc.wantLocked, md.Locked)
+		})
+	}
 
 	t.Run("failed roll-forward neither stores nor unlocks", func(t *testing.T) {
 		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_rf_fail", false)
@@ -484,4 +502,100 @@ func TestValidate_CreateFirst_RolledForwardShedIsNotUnwound(t *testing.T) {
 	require.Equal(t, 0, shim.setLockedCalls, "the record stays locked for the unmined reload")
 	require.Equal(t, keptBefore+1, testutil.ToFloat64(prometheusValidatorShedRolledForwardKept))
 	require.Equal(t, unwindsBefore, testutil.ToFloat64(prometheusValidatorShedUnwindTotal), "no unwind is attempted")
+}
+
+// At lanes no mined write runs to unlock a half-created record a block's transaction completes, so
+// the call unlocks it and a child can spend it; below lanes the lock stays for setMined.
+func TestValidate_RolledForwardInBlockLock(t *testing.T) {
+	initPrometheusMetrics()
+	tracing.SetupMockTracer()
+
+	aerospikeURL, cleanup, err := testaerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	aeroURL, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("ROLLED_FORWARD_IN_BLOCK_KEY!!!!!"))
+
+	for _, tc := range []struct {
+		name       string
+		step       settings.LaneMigration
+		wantLocked bool
+	}{
+		{name: "lanes: unlocked, the child is accepted", step: settings.LaneMigrationLanes},
+		{name: "shadow: left locked, the child is refused", step: settings.LaneMigrationShadow, wantLocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			logger := ulogger.NewErrorTestLogger(t)
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockAssembly.Disabled = true
+			tSettings.Validator.TxLockedMaxRetries = 1
+			tSettings.UtxoStore.UseCreateFirstOrder = false
+			tSettings.UtxoStore.LaneMigration = tc.step
+
+			// The parent of P is mined by a block row, and P and its child by none.
+			lanetest.Install(t, lanetest.Options{})
+
+			store, err := teranode_aerospike.New(ctx, logger, tSettings, aeroURL)
+			require.NoError(t, err)
+			require.NoError(t, store.SetBlockHeight(300))
+			require.NoError(t, store.SetMedianBlockTime(uint32(time.Now().Unix()))) //nolint:gosec
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(lanetest.UnminedPos+1, lanetest.UnminedPos+2, lanetest.UnminedPos+3, lanetest.UnminedPos+4))
+
+			grandparent := transactions.Create(t,
+				transactions.WithCoinbaseData(1, "/rolled forward in block "+string(tc.step)+"/"),
+				transactions.WithP2PKHOutputs(1, 100_000, publicKey),
+			)
+			_, err = store.Create(ctx, grandparent, 1, utxostore.WithLanePosition(lanetest.RowPos),
+				utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 1, BlockHeight: 1, OnLongestChain: true}))
+			require.NoError(t, err)
+
+			parent := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(grandparent, 0, privateKey),
+				transactions.WithP2PKHOutputs(1, 90_000, publicKey),
+			)
+			child := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0, privateKey),
+				transactions.WithP2PKHOutputs(1, 80_000, publicKey),
+			)
+
+			_, err = store.Create(ctx, parent, 300, utxostore.WithCreating(true), utxostore.WithLocked(true), utxostore.WithLanePosition(lanetest.UnminedPos))
+			require.NoError(t, err)
+
+			built, err := New(ctx, logger, tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			txValidator := built.(*Validator)
+			txValidator.stuckFlagJudge = minedJudge(false)
+
+			events := make([]string, 0, 1)
+			blockAssembler := &eventBlockAssembly{events: &events}
+			txValidator.blockAssembler = blockAssembler
+			txValidator.settings.BlockAssembly.Disabled = false
+
+			_, err = txValidator.ValidateWithOptions(ctx, parent, 301, ProcessOptions(WithInBlock(true), WithIgnoreLocked(true), WithAddTXToBlockAssembly(false)))
+			require.NoError(t, err)
+
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), got))
+			require.False(t, got.Creating, "the record is final")
+			require.Equal(t, tc.wantLocked, got.Locked, "the lock of the completed record")
+			require.Empty(t, blockAssembler.stored, "a block's transaction is not handed to block assembly")
+
+			_, err = txValidator.ValidateWithOptions(ctx, child, 301, ProcessOptions())
+			if tc.wantLocked {
+				require.ErrorIs(t, err, errors.ErrTxLocked)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

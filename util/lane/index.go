@@ -695,27 +695,44 @@ var lookupWaitBound = 30 * time.Second
 // whole queue, which other lookups can keep busy. A row that cannot be read back still answers
 // ViaUnread.
 func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
+	var a Answer
+
+	v.lookUntilRead(ctx, func() bool {
+		a = v.Lookup(pos)
+
+		return a.Via != ViaUnread
+	})
+
+	return a
+}
+
+// lookUntilRead calls look until it reports that no row it needed was unread, waiting between calls
+// as LookupWait does. When it gives up, what look last saw stands.
+func (v *ChainView) lookUntilRead(ctx context.Context, look func() (read bool)) {
 	over := v.snap.over
 	if over == nil {
-		return v.Lookup(pos)
+		look()
+
+		return
 	}
 
 	// Settled is taken before each look, so a read that lands between the look and the wait wakes it.
 	seen := over.Settled()
 
-	a := v.Lookup(pos)
-	if a.Via != ViaUnread {
-		return a
+	if look() {
+		return
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, lookupWaitBound)
 	defer cancel()
 
-	for idles := 0; a.Via == ViaUnread && idles < lookupWaitTries; {
+	for idles := 0; idles < lookupWaitTries; {
 		idle, err := over.WaitRead(waitCtx, seen)
 		if err != nil {
 			// The row may have been read as the wait ended.
-			return v.Lookup(pos)
+			look()
+
+			return
 		}
 
 		if idle {
@@ -723,10 +740,60 @@ func (v *ChainView) LookupWait(ctx context.Context, pos uint64) Answer {
 		}
 
 		seen = over.Settled()
-		a = v.Lookup(pos)
+
+		if look() {
+			return
+		}
+	}
+}
+
+// OffChainHeight is the height of the highest loaded block off the view's chain whose row takes the
+// packed lane position pos, with ok false when none was found. judged is false when a spilled row of
+// such a block was not in the overflow's cache (its read queued or failed), even when another block
+// was found, since the unread one may be higher.
+func (v *ChainView) OffChainHeight(pos uint64) (height uint32, ok, judged bool) {
+	if !Valid(pos) {
+		return 0, false, true
 	}
 
-	return a
+	laneNum, p := Unpack(pos)
+
+	ls := v.snap.lanes[laneNum]
+	if ls == nil {
+		return 0, false, true
+	}
+
+	unread, question := false, v.snap.over.question()
+
+	ls.covering(p, func(r *indexRow) bool {
+		// the chain test first: a row of the chain's own block is not read
+		if _, onChain := v.Height(r.blockID); onChain {
+			return true
+		}
+
+		b, loaded := v.snap.blocks[r.blockID]
+		if !loaded || !v.snap.rowTakes(r, p, question, &unread) {
+			return true
+		}
+
+		height, ok = max(height, b.height), true
+
+		return true
+	})
+
+	return height, ok, !unread
+}
+
+// OffChainHeightWait is OffChainHeight for a caller that may wait: while a row it needs is unread, it
+// waits for the overflow's reader and asks again, within LookupWait's bounds.
+func (v *ChainView) OffChainHeightWait(ctx context.Context, pos uint64) (height uint32, ok, judged bool) {
+	v.lookUntilRead(ctx, func() bool {
+		height, ok, judged = v.OffChainHeight(pos)
+
+		return judged
+	})
+
+	return height, ok, judged
 }
 
 // lookupSpilled answers p from the spilled rows of the chain that cover it, once no held row took p.

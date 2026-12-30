@@ -239,13 +239,15 @@ func TestCheckLaneLeaseBoundaries(t *testing.T) {
 
 // The reasons a function that touches the old mined state is allowed.
 const (
-	branched      = "reads the block list for off and shadow; at lanes a lane branch or the lane rows decide"
-	legacyRecords = "reads the block list of a record created before lanes, or a restored or seeded one, which lists its blocks"
-	shadowOnly    = "not run at lanes: a shadow comparison, or a repair of the old mined write"
-	existenceOnly = "reads the field only to learn whether the record exists"
-	verdictLabel  = "reads the block list only to word a refusal"
-	requestField  = "a field of a gRPC request, not of a record"
-	laterChange   = "block assembly, reorg repair or the creating sweep, whose uses of the old fields at lanes have their own change"
+	branched       = "reads the block list for off and shadow; at lanes a lane branch or the lane rows decide"
+	legacyRecords  = "reads the block list of a record created before lanes, or a restored or seeded one, which lists its blocks"
+	shadowOnly     = "not run at lanes: a shadow comparison, or a repair of the old mined write"
+	existenceOnly  = "reads the field only to learn whether the record exists"
+	verdictLabel   = "reads the block list only to word a refusal"
+	requestField   = "a field of a gRPC request, not of a record"
+	creatingRecord = "reads a record still being created, which carries unminedSince at lanes too"
+	savedOnly      = "copies the fields into a reorg's saved file; the restore at lanes does not read the unmined flag"
+	uncalled       = "nothing calls it yet"
 )
 
 // oldMinedStateFields are the selector names that read a record's old mined state, and
@@ -280,29 +282,28 @@ var oldMinedStateReaders = map[string]string{
 	"services/blockassembly/BlockAssembler.go: BlockAssembler.counterConflictConfirmed":       branched,
 	"services/blockassembly/BlockAssembler.go: BlockAssembler.dropPrunedTxs":                  existenceOnly,
 	"services/blockassembly/BlockAssembler.go: BlockAssembler.fixUnminedSinceInconsistencies": shadowOnly,
-	"services/blockassembly/BlockAssembler.go: BlockAssembler.highestBlockHeight":             laterChange,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.highestBlockHeight":             legacyRecords,
 	"services/blockassembly/BlockAssembler.go: BlockAssembler.loadUnminedSortedWithCap":       branched,
 	"services/blockassembly/BlockAssembler.go: BlockAssembler.loadUnminedTransactions":        branched,
-	"services/blockassembly/BlockAssembler.go: BlockAssembler.reloadValidatedHeight":          laterChange,
-	"services/blockassembly/BlockAssembler.go: BlockAssembler.validateParentChainOn":          laterChange,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.reloadValidatedHeight":          branched,
+	"services/blockassembly/BlockAssembler.go: BlockAssembler.validateParentChainOn":          branched,
 	"services/blockassembly/BlockAssembler.go: minedOnReloadTarget":                           branched,
-	"services/blockassembly/best_tip_replay.go: BlockAssembler.applyHeldRepair":               laterChange,
 	"services/blockassembly/best_tip_replay.go: BlockAssembler.branchOnlyMeta":                branched,
-	"services/blockassembly/best_tip_replay.go: BlockAssembler.heldTxsOfGoneBlocks":           laterChange,
-	"services/blockassembly/best_tip_replay.go: BlockAssembler.markSkippedForkTxs":            laterChange,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.heldTxsOfGoneBlocks":           legacyRecords,
+	"services/blockassembly/best_tip_replay.go: BlockAssembler.markOffExclusion":              branched,
 	"services/blockassembly/lane_window_load.go: laneWindowLoad.judgeBatch":                   branched,
-	"services/blockassembly/running_cap.go: BlockAssembler.UnminedAgeHeight":                  laterChange,
-	"services/blockassembly/running_cap.go: BlockAssembler.reloadSkippedMined":                laterChange,
+	"services/blockassembly/running_cap.go: BlockAssembler.UnminedAgeHeight":                  uncalled,
+	"services/blockassembly/running_cap.go: BlockAssembler.reloadSkippedMined":                branched,
 	"services/blockassembly/running_cap.go: BlockAssembler.unlockLoaded":                      existenceOnly,
 
 	"services/blockassembly/subtreeprocessor/SubtreeProcessor.go: SubtreeProcessor.checkMarkNotOnLongestChain": branched,
 	"services/blockassembly/subtreeprocessor/SubtreeProcessor.go: SubtreeProcessor.getBLockIDsMap":             branched,
-	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.reorgDeletedTxFields":      laterChange,
-	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.repairExistingTx":          laterChange,
-	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: newReorgDeletedTx":                          laterChange,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.reorgDeletedTxFields":      savedOnly,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: SubtreeProcessor.repairExistingTx":          branched,
+	"services/blockassembly/subtreeprocessor/reorg_deleted_txs.go: newReorgDeletedTx":                          savedOnly,
 	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capHeld":                         existenceOnly,
 	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capReadmittable":                 branched,
-	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capValidatedHeight":              laterChange,
+	"services/blockassembly/subtreeprocessor/running_cap.go: SubtreeProcessor.capValidatedHeight":              branched,
 
 	"services/blockchain/Server.go: Blockchain.CheckBlockIsAncestorOfBlock": requestField,
 	"services/blockchain/Server.go: Blockchain.CheckBlockIsInCurrentChain":  requestField,
@@ -315,11 +316,12 @@ var oldMinedStateReaders = map[string]string{
 
 	"services/legacy/rebroadcast.go: lookupRebroadcasts": branched,
 
-	"services/pruner/creating_sweep.go: Server.completeBlockOwned":         laterChange,
-	"services/pruner/creating_sweep.go: Server.resumeHandOff":              laterChange,
-	"services/pruner/creating_sweep.go: Server.sweepCreatingTxs":           laterChange,
-	"services/pruner/creating_sweep.go: Server.unminedParentLanePositions": laterChange,
-	"services/pruner/creating_window.go: Server.listCreating":              laterChange,
+	"services/pruner/creating_sweep.go: Server.completeBlockOwned":         verdictLabel,
+	"services/pruner/creating_sweep.go: Server.newHandOff":                 creatingRecord,
+	"services/pruner/creating_sweep.go: Server.resumeHandOff":              branched,
+	"services/pruner/creating_sweep.go: Server.sweepCreatingTxs":           creatingRecord,
+	"services/pruner/creating_sweep.go: Server.unminedParentLanePositions": branched,
+	"services/pruner/creating_window.go: Server.listCreating":              creatingRecord,
 
 	"services/subtreevalidation/SubtreeValidation.go: Server.blessMissing":                    legacyRecords,
 	"services/subtreevalidation/check_counter_conflicting_batch.go: Server.firstMinedOnChain": branched,
@@ -504,7 +506,7 @@ var listed = []string{fields.BlockHeights}
 		"sample/file.go: T.reads":   branched,
 		"sample/file.go: T.closure": branched,
 		"sample/file.go: compares":  shadowOnly,
-		"sample/file.go: gone":      laterChange,
+		"sample/file.go: gone":      branched,
 	}
 
 	require.Equal(t, []string{"sample/file.go: (package level)"}, unlistedMinedStateReaders(found, allowed))

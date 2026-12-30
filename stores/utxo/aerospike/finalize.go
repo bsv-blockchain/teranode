@@ -284,7 +284,7 @@ func (s *Store) sendFinalizeBatch(batch []*batchFinalize) {
 		writePolicy.FilterExpression = finalizeFilter(item.attempt) // only touch records that still carry the creating bin and the token and are not rolling back
 
 		singles = append(singles, item)
-		singleRecords = append(singleRecords, aerospike.NewBatchWrite(writePolicy, key, finalizeMasterOps(item.attempt, item.lease)...))
+		singleRecords = append(singleRecords, aerospike.NewBatchWrite(writePolicy, key, s.finalizeMasterOps(item.attempt, item.lease)...))
 	}
 
 	for _, group := range finalizeGroups(singles) {
@@ -413,16 +413,27 @@ func attemptFilter(attempt []byte) *aerospike.Expression {
 	)
 }
 
+// clearCreatingMasterOps returns the writes that clear creating on a master record. At lanes
+// unminedSince goes in the same operation list, so the two are present or absent together.
+func (s *Store) clearCreatingMasterOps() []*aerospike.Operation {
+	// Clear by writing nil (bin absence == not creating).
+	ops := []*aerospike.Operation{aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))}
+
+	if s.stopsMinedWrites() {
+		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), nil)))
+	}
+
+	return ops
+}
+
 // finalizeMasterOps returns the writes of a finalize on the master record: the creating bin goes,
-// unminedSince goes from a mined record, and the write records its caller. A caller that holds a
+// unminedSince goes from a mined record and, at lanes, from every record, and the write records its
+// caller. A caller that holds a
 // lease puts it in the attempt bin, which no write filters on once the record is final, and takes
 // only its own lease out of the spenders bin. A caller with no lease has none to take out, and
 // the leases of the spenders of the record stay until they are released or stale.
-func finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
-	ops := []*aerospike.Operation{
-		// Clear by writing nil (bin absence == not creating).
-		aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil)),
-	}
+func (s *Store) finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
+	ops := s.clearCreatingMasterOps()
 
 	if len(lease) > 0 {
 		if !bytes.Equal(lease, attempt) {
@@ -432,7 +443,11 @@ func finalizeMasterOps(attempt, lease []byte) []*aerospike.Operation {
 		ops = append(ops, removeSpendLeaseOps(lease)...)
 	}
 
-	return append(ops, removeUnminedSinceIfMinedOp())
+	if !s.stopsMinedWrites() {
+		ops = append(ops, removeUnminedSinceIfMinedOp())
+	}
+
+	return ops
 }
 
 // markFinalizing sets the finalizing bin on the master record of a paginated create-first attempt,

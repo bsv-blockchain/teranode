@@ -625,6 +625,22 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, answers[0].Unmined, "lane positions off: the unmined marker is not read")
 
+	// At lanes the read does not ask for the marker, even of a record that still has one: the caller
+	// judges the parent by the lane index.
+	lanesSettings := *tSettings
+	lanesSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	lanesStore, err := teranodeaerospike.New(ctx, logger, &lanesSettings, aeroURL)
+	require.NoError(t, err)
+	lanesStore.LeaveSharedClientOpenOnClose()
+	t.Cleanup(lanesStore.StopConflictingIndexSelfTest)
+
+	answers, err = lanesStore.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.NoError(t, answers[0].Err)
+	require.Equal(t, parentPosition, answers[0].LanePosition)
+	require.False(t, answers[0].Unmined)
+
 	child := laneChild(t, parent, 0)
 	md, err := store.Create(ctx, child, 101, utxo.WithLanePosition(childPosition), utxo.WithParentLanePositions([]uint64{parentPosition}))
 	require.NoError(t, err)

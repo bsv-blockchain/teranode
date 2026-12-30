@@ -406,10 +406,17 @@ type Placement struct {
 // PlaceOnMain answers where the main chain mined lane position pos, from the newest snapshot. It
 // never waits for a load: it is one lookup, for callers on a transaction's hot path.
 func (r *Reader) PlaceOnMain(pos uint64) Placement {
-	p := r.place(r.MainView(), pos)
+	// One snapshot for both answers: between two, a block's rows can arrive and leave a position it
+	// mined as neither mined nor rowless.
+	s := r.Snapshot()
+	if s == nil {
+		return r.place(nil, pos)
+	}
+
+	p := r.place(s.Main(), pos)
 
 	if !p.Mined && p.Unjudged == "" {
-		p.Rowless = r.Snapshot().MainBlocksWithoutRows() > 0
+		p.Rowless = s.MainBlocksWithoutRows() > 0
 	}
 
 	return p

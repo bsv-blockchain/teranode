@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -95,6 +96,18 @@ func hasCreating(t *testing.T, client *uaerospike.Client, store *Store, txHash *
 	require.NoError(t, err)
 
 	_, ok := rec.Bins[fields.Creating.String()]
+
+	return ok
+}
+
+// hasBinInRecord reports whether the master of txHash has the named bin.
+func hasBinInRecord(t *testing.T, client *uaerospike.Client, store *Store, txHash *chainhash.Hash, name fields.FieldName) bool {
+	t.Helper()
+
+	rec, err := client.Get(nil, recordKey(t, store, txHash, 0))
+	require.NoError(t, err)
+
+	_, ok := rec.Bins[name.String()]
 
 	return ok
 }
@@ -361,20 +374,27 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 		{name: "with the block filter, a master that is rolling back keeps creating", bins: []*aerospike.Bin{rollingBack}, also: blockIDNotListed(blockID)},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tx := txWithOutputs(t, 2)
-			txHash := tx.TxIDChainHash()
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("%s: %s", step, tc.name), func(t *testing.T) {
+				store.settings.UtxoStore.LaneMigration = step
 
-			_, err := store.Create(ctx, tx, 100)
-			require.NoError(t, err)
+				tx := txWithOutputs(t, 2)
+				txHash := tx.TxIDChainHash()
 
-			bins := append([]*aerospike.Bin{aerospike.NewBin(fields.Creating.String(), true)}, tc.bins...)
-			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), bins...))
+				_, err := store.Create(ctx, tx, 100, utxo.WithLanePosition(lane.Pack(6, 9_000)))
+				require.NoError(t, err)
 
-			require.NoError(t, store.clearCreatingWithoutAttempt([]*chainhash.Hash{txHash}, tc.also), "a master that the filter refuses is not an error")
-			require.Equal(t, !tc.wantCleared, hasCreating(t, client, store, txHash, 0))
-		})
+				bins := append([]*aerospike.Bin{aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.UnminedSince.String(), 100)}, tc.bins...)
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), bins...))
+
+				require.NoError(t, store.clearCreatingWithoutAttempt([]*chainhash.Hash{txHash}, tc.also), "a master that the filter refuses is not an error")
+				require.Equal(t, !tc.wantCleared, hasCreating(t, client, store, txHash, 0))
+
+				// below lanes the clear leaves unminedSince; at lanes it goes with creating
+				require.Equal(t, step != settings.LaneMigrationLanes || !tc.wantCleared, hasBinInRecord(t, client, store, txHash, fields.UnminedSince))
+			})
+		}
 	}
 
 	t.Run("a missing master stays missing", func(t *testing.T) {
@@ -438,6 +458,18 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		after, err := client.Get(nil, recordKey(t, store, txHash, 0))
 		require.NoError(t, err)
 		require.Equal(t, before.Generation, after.Generation, "a master without creating must not be written")
+	})
+
+	t.Run("at lanes a master loses unminedSince with creating", func(t *testing.T) {
+		store.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		t.Cleanup(func() { store.settings.UtxoStore.LaneMigration = settings.LaneMigrationOff })
+
+		txHash := create(t, 2, true)
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), aerospike.NewBin(fields.UnminedSince.String(), 100)))
+
+		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, master: true}}))
+		require.False(t, hasCreating(t, client, store, txHash, 0))
+		require.False(t, hasBinInRecord(t, client, store, txHash, fields.UnminedSince))
 	})
 
 	t.Run("master with creating loses only creating", func(t *testing.T) {

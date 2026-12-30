@@ -1344,7 +1344,12 @@ func (s *Store) indexExistsInSet(indexName, setName string) (bool, error) {
 
 // QueryOldUnminedTransactions returns transaction hashes for unmined transactions older than the cutoff height.
 // This method is used by the store-agnostic cleanup implementation.
+// It returns a configuration error at lanes (refuseUnminedSinceQuery).
 func (s *Store) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error) {
+	if err := s.refuseUnminedSinceQuery("QueryOldUnminedTransactions"); err != nil {
+		return nil, err
+	}
+
 	s.logger.Debugf("[QueryOldUnminedTransactions] Querying unmined transactions older than block height %d", cutoffBlockHeight)
 
 	// Create a query to find all unmined transactions using the unminedSinceIndex

@@ -256,6 +256,7 @@ type Store interface {
     // MarkTransactionsOnLongestChain marks transactions as being on the longest chain or not.
     // When onLongestChain is true, the unminedSince field is unset (transaction is mined).
     // When onLongestChain is false, the unminedSince field is set to the current block height.
+    // Aerospike at utxostore_laneMigration=lanes writes neither.
     MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error
 
     // SetBlockHeight updates the current block height in the store.
@@ -299,6 +300,8 @@ type Store interface {
 
     // GetUnminedTxIterator returns an iterator for unmined transactions in the store.
     // Uses the unmined_since index to efficiently query only unmined transactions.
+    // At utxostore_laneMigration=lanes unminedSince does not say what is mined, so this and
+    // GetPrunableUnminedTxIterator return a configuration error (on Aerospike QueryOldUnminedTransactions too).
     GetUnminedTxIterator() (UnminedTxIterator, error)
 
     // ScanInconsistentUnminedTxs returns a lightweight iterator that scans all records

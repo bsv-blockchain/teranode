@@ -79,7 +79,9 @@ import (
 // setMined pre-flight uses (rollForwardCreatingRecords). A record it cannot complete, one that is
 // rolling back included, is left out of the mark and keeps its unmined_since for the sweep, the rest
 // are marked, and the call returns an error that names the first of them. A hash whose creating
-// state could not be read is left out in the same way: it is not known to be complete.
+// state could not be read is left out in the same way: it is not known to be complete. At lanes a
+// record that was completed but whose unlock failed is named in that error too. A repeat of the call
+// does not unlock it, because the record is no longer creating.
 //
 // The read of the creating state is as wide as the mark, so it runs in the mark's batches and on
 // the mark's workers, and one batch that fails leaves only its own hashes unmarked.
@@ -143,7 +145,8 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 // At utxostore_laneMigration lanes it writes neither unminedSince nor the delete height: the lane
 // rows say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane
 // rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
-// stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
+// stamp. The settle in MarkTransactionsOnLongestChain runs at every step, and at lanes it unlocks a
+// locked record that it completes.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
 	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if len(txHashes) == 0 || (atLanes && onLongestChain) {

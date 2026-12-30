@@ -236,6 +236,18 @@ func TestLockUnmined(t *testing.T) {
 		require.False(t, locked(t, tx))
 	})
 
+	// The caller has judged it unmined by its lane position, which the marker does not say at lanes.
+	t.Run("at lanes a clear marker is locked", func(t *testing.T) {
+		tx := create(t)
+		mine(t, tx, true)
+		atLanes(t, s)
+
+		got, forkMined := lockUnminedBoth(t, tx)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, got)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, forkMined, "its containment row names a block the caller says is off the chain")
+		require.True(t, locked(t, tx))
+	})
+
 	t.Run("mined on a fork only is locked", func(t *testing.T) {
 		tx, sibling := create(t), create(t)
 		mine(t, tx, false)

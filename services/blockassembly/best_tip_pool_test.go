@@ -116,6 +116,7 @@ func testReplayResetPool(t *testing.T, lateFailure, giveUp bool, coinbaseMaturit
 		for i := 1; i < maxBestTipReplayFailures; i++ {
 			require.False(t, ba.followBestTipChanges(t.Context()))
 			require.Equal(t, pos.Bytes(), ba.bestTipPos.Load().Bytes(), "finalized target is not a successful reload")
+			requireBlockAssemblyTip(t, items, b[1])
 		}
 		if giveUp {
 			require.True(t, ba.followBestTipChanges(t.Context()), "the last failure gives the history up")

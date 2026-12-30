@@ -82,8 +82,10 @@ func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, 
 		done++
 	}
 
-	// A rewind can put this height behind the stamp-complete floor.
-	if window := height/s.widths.TxMined + 1; s.aheadMined.Load() != window+1 {
+	// At utxostore_laneMigration lanes nothing above the checkpoint writes tx_mined, and a create
+	// below it makes its partition on demand. Below lanes a rewind can put this height behind the
+	// stamp-complete floor.
+	if window := height/s.widths.TxMined + 1; !s.stopsMinedWrites() && s.aheadMined.Load() != window+1 {
 		if err := s.ensureTxMinedWindowAhead(ctx, window); err != nil {
 			return done, err
 		}

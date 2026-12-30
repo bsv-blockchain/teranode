@@ -6,12 +6,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -734,4 +741,57 @@ func TestAddTxBatchColumnar_ValidatesValidatedHeightsLength(t *testing.T) {
 	_, err = ba.AddTxBatchColumnar(context.Background(), req)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "validated_heights")
+}
+
+// At lanes a list may name mined parents, and block assembly judges each one over the cap on its own
+// chain: the child of one mined there is queued, the child of one mined only above its block is held.
+func TestAddTxAtLanesHoldsOnlyTheChildOfAnUnminedCappedParent(t *testing.T) {
+	ba, _ := setupServerWithSettings(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationLanes })
+	stp := ba.blockAssembler.subtreeProcessor
+
+	header := &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{0x1d}}
+	stp.InitCurrentBlockHeader(header)
+
+	// block assembly's block took positions 1 and 10 of lane 1, whose cap grant starts at 100
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1, 10))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lanetest.Depth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 0, Hash: *header.Hash()}, rows))
+
+	// the main chain has moved on to a block that took position 11, and block assembly has not
+	tipRows, err := lane.BuildMapRows(1, roaring64.BitmapOf(11))
+	require.NoError(t, err)
+
+	tip := chainhash.Hash{0x1e}
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 2, Height: 1, Hash: tip, Parent: *header.Hash()}, tipRows))
+	require.NoError(t, idx.SetTip(tip))
+
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, &settings.Settings{}, nil) })
+
+	stp.RecordReloadCap(100, &lane.Cap{Grants: []lane.CapGrant{{Lane: 1, First: 100}}}, nil)
+
+	for _, tc := range []struct {
+		name   string
+		parent uint64
+		child  uint64
+		queued int64
+	}{
+		{name: "a capped parent mined on block assembly's chain", parent: lane.Pack(1, 10), child: lane.Pack(1, 200), queued: 1},
+		{name: "a capped parent mined only above that block", parent: lane.Pack(1, 11), child: lane.Pack(1, 201)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			txid := chainhash.Hash{byte(tc.child)}
+			before := stp.QueueLength()
+
+			_, err := ba.AddTx(context.Background(), &blockassembly_api.AddTxRequest{
+				Txid: txid[:], Fee: 1, Size: 1, LanePosition: tc.child, UnminedParentLanePositions: []uint64{tc.parent},
+				TxInpoints: inpointsForParents(t, []chainhash.Hash{{0xa1}}, [][]uint32{{0}}),
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.queued, stp.QueueLength()-before)
+		})
+	}
 }
