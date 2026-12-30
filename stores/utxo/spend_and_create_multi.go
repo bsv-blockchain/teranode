@@ -1103,6 +1103,7 @@ func (l *listItems) option(i int) CreateOption {
 		o.SubtreeIdxs = nil
 		o.BelowCheckpoint = false
 		o.ParentLanePositions = nil
+		o.BlockAttempt = nil
 		o.TxID = &l.txids[i]
 		o.MinedBlockInfos = l.base.MinedBlockInfos[:l.k:l.k]
 

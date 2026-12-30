@@ -292,6 +292,15 @@ func releaseUTXOLocks(ctx context.Context, q querier, txids [][]byte, floor int3
 		return nil
 	}
 
+	if _, err := q.Exec(ctx, inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, false, FlagLocked); err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] release containment lock", err)
+	}
+
+	return releaseCoinLocks(ctx, q, txids)
+}
+
+// releaseCoinLocks clears the lock on every UTXO of the transactions.
+func releaseCoinLocks(ctx context.Context, q querier, txids [][]byte) error {
 	leaves := make([]int16, 0, len(txids))
 	los := make([][16]byte, 0, len(txids))
 	his := make([][16]byte, 0, len(txids))
@@ -300,10 +309,6 @@ func releaseUTXOLocks(ctx context.Context, q querier, txids [][]byte, floor int3
 		leaves = append(leaves, LeafFor(txid))
 		los = append(los, Pack(txid, 0))
 		his = append(his, Pack(txid, ^uint32(0)))
-	}
-
-	if _, err := q.Exec(ctx, inline(setLockedMinedSQL, lit{4, int64(floor)}), txids, false, FlagLocked); err != nil {
-		return errors.NewStorageError("[utxoset][SetMinedMulti] release containment lock", err)
 	}
 
 	if _, err := q.Exec(ctx, setLockedSQL, leaves, txids, los, his, false, FlagLocked); err != nil {

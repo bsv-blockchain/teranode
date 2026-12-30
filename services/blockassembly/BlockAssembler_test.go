@@ -4070,4 +4070,47 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 		require.True(t, load.judge.lookup(lane.Pack(3, 20)).Mined)
 		require.Less(t, ba.heartbeat.Age(), time.Minute, "the judge's wait beat")
 	})
+
+	// notYet makes the load find no view of the target on its first three looks.
+	notYet := func() *int {
+		view, looks := laneReloadIndexView, new(int)
+		laneReloadIndexView = func(height uint32, ids map[uint32]bool) *lane.ChainView {
+			if *looks++; *looks <= 3 {
+				return nil
+			}
+
+			return view(height, ids)
+		}
+		laneRestartViewWait = time.Minute
+
+		return looks
+	}
+
+	t.Run("the input check waits for the index and a spilled row without beating", func(t *testing.T) {
+		ba, store := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
+		store.add(t, chainhash.HashH([]byte("parent")), 1, lane.Pack(3, 20), false, nil)
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		looks := notYet()
+
+		ba.heartbeat.SetLastBeatForTest(old)
+		invalid, err := ba.CheckInputValidation(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, invalid, "block 1002 takes it, which only the spilled row says")
+		require.Greater(t, *looks, 3, "the check waited for the index")
+		require.Greater(t, ba.heartbeat.Age(), time.Minute, "the check's waits did not beat")
+	})
+
+	t.Run("the reload's wait for the index beats", func(t *testing.T) {
+		ba, _ := setupLaneWindowReload(t, false, cold(), 1005, laneWindowIDs(900, 1005))
+		looks := notYet()
+
+		ba.heartbeat.SetLastBeatForTest(old)
+		load, err := ba.openLaneWindowLoad(t.Context(), &reloadCap{height: 1005, laneCap: &lane.Cap{Height: 995, ScanHeight: 995}}, ids, false)
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = load.Close() })
+
+		require.Greater(t, *looks, 3)
+		require.Less(t, ba.heartbeat.Age(), time.Minute, "the reload's wait beat")
+	})
 }

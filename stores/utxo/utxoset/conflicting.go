@@ -250,6 +250,17 @@ UPDATE tx_mined m
  WHERE m.txid = ANY ($1::bytea[])
    AND ((m.flags & $3::smallint) <> 0) <> $2::boolean`
 
+// setConflictingBelowSQL is setConflictingMinedSQL at lanes, which marks the tx_below row in the
+// same statement.
+var setConflictingBelowSQL = `
+WITH below AS (
+    UPDATE tx_below d
+       SET flags = CASE WHEN $2::boolean THEN d.flags |  $3::smallint
+                                         ELSE d.flags & ~$3::smallint END
+     WHERE d.txid = ANY ($1::bytea[])
+       AND ((d.flags & $3::smallint) <> 0) <> $2::boolean
+)` + setConflictingMinedSQL
+
 // conflictingReadSQL reads back the spends to undo and the next level of the cascade, after
 // setConflictingSQL has run in the same transaction. See setConflictingSQL for why it is a
 // separate statement.
@@ -398,12 +409,14 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash,
 	// SetLocked on an overlapping set takes the same rows in another order (see
 	// setConflictingSQL). PostgreSQL stops one of the two as a deadlock, and this runs the whole
 	// transaction again from the start.
-	err = withDeadlockRetry(ctx, "set_conflicting", func() error {
-		var runErr error
+	err = withClosedPartitionRetry(ctx, func() error {
+		return withDeadlockRetry(ctx, "set_conflicting", func() error {
+			var runErr error
 
-		affected, children, runErr = s.setConflictingOnce(ctx, plan, notedHeight, value)
+			affected, children, runErr = s.setConflictingOnce(ctx, plan, notedHeight, value)
 
-		return runErr
+			return runErr
+		})
 	})
 	if err != nil {
 		return nil, nil, err
@@ -655,7 +668,12 @@ func (s *Store) runConflictingPlan(ctx context.Context, q querier, p *conflictin
 		}
 	}
 
-	if _, err := q.Exec(ctx, setConflictingMinedSQL, p.kTxid, value, FlagConflicting); err != nil {
+	stmt := setConflictingMinedSQL
+	if s.stopsMinedWrites() {
+		stmt = setConflictingBelowSQL
+	}
+
+	if _, err := q.Exec(ctx, stmt, p.kTxid, value, FlagConflicting); err != nil {
 		return nil, nil, errors.NewStorageError("[utxoset][SetConflicting] set containment", err)
 	}
 

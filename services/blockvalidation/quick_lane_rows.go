@@ -23,14 +23,17 @@ import (
 // them from the records it writes itself. A record utxoset or Aerospike creates for the block comes
 // back with the lane position it was written with; one that comes back without a valid position, as
 // a SQL-store create does, is left out and counted. A record the list found already written, by an
-// earlier attempt of the block or before it, is read back for its position, because the position
-// the store took for this attempt was burned, not written. A transaction skipped as unspendable is
-// looked up only in a batch that found records already written, as for the restamp with the
-// block's ID (readBatchLanePositions); otherwise it counts as stored without a record. The rows are
+// earlier attempt of the block or before it, holds another position than the one the store took for
+// this attempt, which was burned, not written. At lanes the store answers with the record's
+// position where an earlier netted write left the record; every other one is read back. A
+// transaction skipped as unspendable is looked up only in a batch that found records already
+// written, as for the restamp with the block's ID (readBatchLanePositions); otherwise it counts as
+// stored without a record. The rows are
 // the ones P2 builds: one Roaring bitmap per lane, turned into map rows by lane.BuildBlockRows, with
-// the coinbase left out, since block assembly creates it. A redone block reads back every record its
-// list finds already written, so no record takes a second position; a skipped transaction's record
-// is read back only when that list found one. Its rows can also hold a skipped transaction stored
+// the coinbase left out, since block assembly creates it. A redone block takes the position of every
+// record its list finds already written, from the store's answer or by reading it, so no record
+// takes a second position; a skipped transaction's record is read back only when that list found one
+// it had to read. Its rows can also hold a skipped transaction stored
 // before the block that the first attempt did not look for.
 
 // quickLanePendingMax is how many positions a block's collection holds unsorted, at 8 bytes each,
@@ -148,7 +151,8 @@ func (q *quickLanePositions) addLocked(subtreeIdx int, v uint64) {
 
 // addCreated records the position of every record a list's results say this call created, under
 // the subtree index of the transaction beside it. A transaction reported existing is not one of
-// them: the position taken for it was burned, so its record is read back instead (readExisting).
+// them: the position taken for it was burned, so applyList takes the record's own position from the
+// result or has it read back.
 func (q *quickLanePositions) addCreated(results []utxo.SpendAndCreateMultiResult, subtreeIdxs []int) {
 	if q == nil {
 		return

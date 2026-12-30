@@ -435,3 +435,140 @@ SELECT decode(md5('c' || i) || md5('d' || i), 'hex'), $1 + (i % $3), 7, 0, $1, 0
 	b.Logf("%d identity rows, partition %d blocks wide (%d rows): check %s, per block %s; identity scan %s, per block %s",
 		idents, width, perBlock*int(width), took, amortised, scanTook, scanAmortised)
 }
+
+// At lanes nothing stamps, so a partition with no completion record drops when an on-time stamp's
+// would have: partition 0 at 287 + 288 + 288 = 863 plus the 576 an undo copy can live, 1,439.
+func TestUnstampedPartitionsDropOnTimeAtLanes(t *testing.T) {
+	id := idBytes(0x33)
+
+	cases := []struct {
+		name    string
+		plant   func(t *testing.T, s *Store, ctx context.Context)
+		lanes   bool
+		height  uint32
+		dropped int
+	}{
+		{name: "one block early", lanes: true, height: 1_438},
+		{name: "at the due height", lanes: true, height: 1_439, dropped: 1},
+		{name: "below lanes it waits for its stamp", height: 5_000},
+		{name: "an undo partition starting before the due stamp holds it", lanes: true, height: 1_439,
+			plant: func(t *testing.T, s *Store, ctx context.Context) {
+				require.NoError(t, s.ensureSpendJournalPartition(ctx, 600))
+			}},
+		{name: "an undo partition starting after the due stamp does not", lanes: true, height: 1_439, dropped: 1,
+			plant: func(t *testing.T, s *Store, ctx context.Context) {
+				require.NoError(t, s.ensureSpendJournalPartition(ctx, 900))
+			}},
+		{name: "a joined identity row does not hold it", lanes: true, height: 1_439, dropped: 1,
+			plant: func(t *testing.T, s *Store, ctx context.Context) { plantIdent(t, s, ctx, id, nil) }},
+		{name: "a completed partition and the unstamped one above it", lanes: true, height: 1_727, dropped: 2,
+			plant: func(t *testing.T, s *Store, ctx context.Context) {
+				plantMined(t, s, ctx, id, 6, 400, 0)
+				_, err := s.pool.Exec(ctx, `INSERT INTO tx_mined_stamped (window_start, stamped_at) VALUES (0, 575);
+					UPDATE tx_mined_floor SET stamp_fence = 288, stamp_complete_floor = 288 WHERE id = 0`)
+				require.NoError(t, err)
+			}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+			plantMined(t, s, ctx, id, 5, 100, 0)
+
+			if tc.plant != nil {
+				tc.plant(t, s, ctx)
+			}
+
+			if tc.lanes {
+				moveToLanes(s)
+			}
+
+			require.NoError(t, s.SetBlockHeight(tc.height))
+
+			dropped, err := s.dropStampedTxMinedWindows(ctx, tc.height)
+			require.NoError(t, err)
+			require.Equal(t, tc.dropped, dropped)
+			require.Equal(t, tc.dropped == 0, tableExists(t, s, ctx, "tx_mined_w0"))
+
+			floors, err := s.Floors(ctx)
+			require.NoError(t, err)
+
+			want := uint32(tc.dropped) * TxMinedPartitionBlocks //nolint:gosec // at most two
+			require.Equal(t, want, floors.DroppedFloor)
+			require.Equal(t, want, floors.StampFence)
+			require.Equal(t, want, floors.StampCompleteFloor)
+		})
+	}
+
+	t.Run("a completion record's identity check is skipped at lanes only", func(t *testing.T) {
+		s, ctx := newTestStore(t)
+		plantMined(t, s, ctx, id, 5, 100, 0)
+		plantIdent(t, s, ctx, id, nil)
+		_, err := s.pool.Exec(ctx, `INSERT INTO tx_mined_stamped (window_start, stamped_at) VALUES (0, 575);
+			UPDATE tx_mined_floor SET stamp_fence = 288, stamp_complete_floor = 288 WHERE id = 0`)
+		require.NoError(t, err)
+		require.NoError(t, s.SetBlockHeight(1_151))
+
+		refused := testutil.ToFloat64(dropRefused)
+		dropped, err := s.dropStampedTxMinedWindows(ctx, 1_151)
+		require.NoError(t, err)
+		require.Zero(t, dropped)
+		require.Equal(t, refused+1, testutil.ToFloat64(dropRefused))
+
+		moveToLanes(s)
+
+		dropped, err = s.dropStampedTxMinedWindows(ctx, 1_151)
+		require.NoError(t, err)
+		require.Equal(t, 1, dropped)
+	})
+}
+
+// A drop killed between DETACH and DROP at lanes leaves a table with no completion record; the next
+// pass, at any lane setting, finishes it and raises all three floors.
+func TestUnstampedDropInterruptedAtLanesFinishesBelowLanes(t *testing.T) {
+	s, ctx := newTestStore(t)
+	plantMined(t, s, ctx, idBytes(0x33), 5, 100, 0)
+
+	below := s.settings
+	moveToLanes(s)
+	require.NoError(t, s.SetBlockHeight(1_439))
+
+	s.dropHook = func(string) { panic("killed after the detach") }
+	require.PanicsWithValue(t, "killed after the detach", func() { _, _ = s.dropStampedTxMinedWindows(ctx, 1_439) })
+	s.dropHook = nil
+
+	require.True(t, tableExists(t, s, ctx, "tx_mined_w0"))
+	require.False(t, windowAttached(t, s, ctx, 0))
+
+	s.settings = below
+
+	dropped, err := s.dropStampedTxMinedWindows(ctx, 1_439)
+	require.NoError(t, err)
+	require.Equal(t, 1, dropped)
+
+	floors, err := s.Floors(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(288), floors.DroppedFloor)
+	require.Equal(t, uint32(288), floors.StampFence)
+	require.Equal(t, uint32(288), floors.StampCompleteFloor)
+}
+
+// Containment written below the checkpoint before the switch to lanes drops at lanes too.
+func TestBelowCheckpointPartitionDropsAtLanes(t *testing.T) {
+	shadow, ctx := newCheckpointLaneStore(t)
+	require.NoError(t, shadow.PrepareLaneSchema(ctx))
+	s := reopenWithFlag(t, shadow, true)
+
+	tx := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, tx, 100, minedAt(100, 1), utxo.WithLanePosition(retireSettledPos))
+	require.NoError(t, err)
+	require.Equal(t, 1, rowCount(t, s, ctx, "tx_mined", tx))
+
+	moveToLanes(s)
+
+	require.NoError(t, s.SetBlockHeight(1_439))
+
+	dropped, err := s.dropStampedTxMinedWindows(ctx, 1_439)
+	require.NoError(t, err)
+	require.Equal(t, 1, dropped)
+}

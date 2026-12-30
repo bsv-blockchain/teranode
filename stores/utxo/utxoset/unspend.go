@@ -393,6 +393,22 @@ var unspendLaneSQL = laneStatement(unspendSQL,
 	"WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END\n      FROM won t", "WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END,\n           t.lane_position\n      FROM won t",
 )
 
+// The restore at utxostore_laneMigration lanes, where a tx_below row holds a transaction's flags
+// too: its lock and conflicting bits are read from it, share-locked like the other arms.
+var (
+	unspendBelowSQL     = withBelowFlags(unspendSQL)
+	unspendBelowLaneSQL = withBelowFlags(unspendLaneSQL)
+)
+
+func withBelowFlags(stmt string) string {
+	return laneStatement(stmt, "FOR SHARE OF m) AS b) AS x", `FOR SHARE OF m) AS b
+               UNION ALL
+               SELECT c.flags, 2147483647 FROM (
+                 SELECT d.flags FROM tx_below d
+                  WHERE d.txid = t.txid
+                    FOR SHARE OF d) AS c) AS x`)
+}
+
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
 type unspendRequest struct {
 	ukeys      [][16]byte
@@ -454,14 +470,23 @@ func (s *Store) restoreIn(ctx context.Context, dbTx pgx.Tx, req unspendRequest) 
 		offending           *string
 	)
 
-	stmt := unspendSQL
-	if s.laneCoinColumn {
+	stmt, repairBelow := unspendSQL, fence.fence
+
+	switch {
+	case s.stopsMinedWrites():
+		// At lanes no block is written onto a restored UTXO from containment: the repair reads
+		// below its own lower bound, which is no rows.
+		stmt, repairBelow = unspendBelowSQL, fence.droppedFloor
+		if s.laneCoinColumn {
+			stmt = unspendBelowLaneSQL
+		}
+	case s.laneCoinColumn:
 		stmt = unspendLaneSQL
 	}
 
 	// The dropped floor, the stamp fence and the lookup floor bound the tx_mined partitions the
 	// statement reads, so they are written into its text (inline).
-	stmt = inline(stmt, lit{5, int64(fence.droppedFloor)}, lit{6, int64(fence.fence)}, lit{8, int64(s.lookupFloor())})
+	stmt = inline(stmt, lit{5, int64(fence.droppedFloor)}, lit{6, int64(repairBelow)}, lit{8, int64(s.lookupFloor())})
 
 	if err := dbTx.QueryRow(ctx, stmt, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
 		FlagConflicting, FlagLocked). //nolint:gosec // heights fit int32

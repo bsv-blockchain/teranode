@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -587,6 +588,19 @@ var (
 	}
 )
 
+// createIdentPlanBelowForms are createIdentPlanLaneForms at lanes: the claim also refuses a
+// transaction tx_below holds, and a create with no body writes none.
+var createIdentPlanBelowForms = func() (forms [4]string) {
+	for i, stmt := range createIdentPlanLaneForms {
+		forms[i] = laneStatement(stmt,
+			"     WHERE NOT EXISTS (SELECT 1 FROM tx_mined m", "     WHERE NOT EXISTS (SELECT 1 FROM tx_below d WHERE d.txid = t.txid LIMIT 1 OFFSET 0)\n       AND NOT EXISTS (SELECT 1 FROM tx_mined m",
+			"SELECT t.created_height, t.txid, t.raw_tx\n      FROM t\n     WHERE ", "SELECT t.created_height, t.txid, t.raw_tx\n      FROM t\n     WHERE t.raw_tx IS NOT NULL AND ",
+		)
+	}
+
+	return forms
+}()
+
 var (
 	identParentLaneEdits = []string{
 		"$26::bigint[], $27::bigint[])", "$26::bigint[], $27::bigint[], $28::bytea[])",
@@ -781,6 +795,16 @@ func (p *createPlan) subset(idx []int) *createPlan {
 	return q
 }
 
+// withoutBlocks is the plan with no block on any row, so the identity claim writes no tx_mined row.
+func (p *createPlan) withoutBlocks() *createPlan {
+	q := *p
+	q.minedHeight = make([]int32, len(p.minedHeight))
+	q.blockID = make([]int32, len(p.blockID))
+	q.subtreeIdx = make([]int32, len(p.subtreeIdx))
+
+	return &q
+}
+
 // runCreatePlan issues the claim and tells each caller whether its own claim took.
 //
 // One batch can carry both kinds of create, because block application and mempool arrivals
@@ -811,8 +835,34 @@ func (s *Store) runCreatePlan(ctx context.Context, q querier, p *createPlan) err
 		}
 	}
 
+	floor := s.claimFloor()
+
+	// At lanes a create that carries a block takes the identity claim, after the checks its block
+	// meets on the block path. The claim floor reaches down to its block while tx_mined rows are
+	// left, so the claim still finds the row an earlier write of the block made.
+	if s.stopsMinedWrites() && len(minedIdx) > 0 {
+		blocks := p.subset(minedIdx)
+		if err := s.fenceBlockCreates(ctx, q, blocks); err != nil {
+			return err
+		}
+
+		if s.oldMined.Load() {
+			lowest := uint32(slices.Min(blocks.minedHeight))                    //nolint:gosec // a height is never negative
+			floor = min(floor, int32(lowest/s.widths.TxMined*s.widths.TxMined)) //nolint:gosec // a height fits int32
+		}
+
+		identIdx = append(identIdx, minedIdx...)
+		slices.Sort(identIdx)
+		minedIdx = nil
+	}
+
 	if len(identIdx) > 0 {
-		if err := s.runIdentPlan(ctx, q, p.subset(identIdx)); err != nil {
+		ident := p.subset(identIdx)
+		if s.stopsMinedWrites() {
+			ident = ident.withoutBlocks()
+		}
+
+		if err := s.runIdentPlan(ctx, q, ident, floor); err != nil {
 			return err
 		}
 	}
@@ -891,10 +941,13 @@ func (s *Store) runSeedPlan(ctx context.Context, q querier, p *createPlan) error
 	return p.settle(rows)
 }
 
-// runIdentPlan claims the identity half of a plan on the identity table.
-func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) error {
+// runIdentPlan claims the identity half of a plan on the identity table, probing tx_mined from
+// floor.
+func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan, floor int32) error {
 	stmt, argCount := createIdentPlanSQL, 26
-	if s.laneColumn {
+	if s.stopsMinedWrites() {
+		stmt, argCount = createIdentPlanBelowForms[s.createLaneForm()], 28
+	} else if s.laneColumn {
 		stmt, argCount = createIdentPlanLaneForms[s.createLaneForm()], 28
 	}
 
@@ -919,7 +972,7 @@ func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) erro
 
 	// The claim floor ($25) is written into the text, so the membership guard's plan leaves out
 	// every tx_mined partition below it (inline).
-	rows, err := q.Query(ctx, inline(stmt, lit{25, int64(s.claimFloor())}), args...)
+	rows, err := q.Query(ctx, inline(stmt, lit{25, int64(floor)}), args...)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Create] store", err)
 	}
@@ -937,21 +990,9 @@ func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) erro
 // any row absent is the boundary error, because a create there would add a row where every
 // row is a winner. A dropped partition is refused as it always was.
 func (s *Store) runMinedPlan(ctx context.Context, q querier, p *createPlan) error {
-	dbTx, ok := q.(pgx.Tx)
-	if !ok {
-		return errors.NewProcessingError("[utxoset][Create] the block-path claim needs a transaction for the fence lock")
-	}
-
-	fence, err := s.takeFenceShared(ctx, dbTx)
-	if err != nil {
+	if err := s.fenceBlockCreates(ctx, q, p); err != nil {
 		return err
 	}
-
-	if err := s.judgeFencedCreates(ctx, dbTx, p, fence); err != nil {
-		return err
-	}
-
-	s.countCreatesAheadOfTip(p)
 
 	stmt, argCount := createMinedPlanSQL, 25
 	if s.laneColumn {
@@ -977,6 +1018,27 @@ func (s *Store) runMinedPlan(ctx context.Context, q querier, p *createPlan) erro
 	}
 
 	return p.settle(rows)
+}
+
+// fenceBlockCreates takes the fence lock shared and judges the plan's blocks against the fence.
+func (s *Store) fenceBlockCreates(ctx context.Context, q querier, p *createPlan) error {
+	dbTx, ok := q.(pgx.Tx)
+	if !ok {
+		return errors.NewProcessingError("[utxoset][Create] the block-path claim needs a transaction for the fence lock")
+	}
+
+	fence, err := s.takeFenceShared(ctx, dbTx)
+	if err != nil {
+		return err
+	}
+
+	if err := s.judgeFencedCreates(ctx, dbTx, p, fence); err != nil {
+		return err
+	}
+
+	s.countCreatesAheadOfTip(p)
+
+	return nil
 }
 
 // lookaheadBlocks is how far above the store's own height a block may be applied under the drop

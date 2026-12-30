@@ -862,6 +862,14 @@ SELECT t.k
                                    WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
                                    ORDER BY u.ukey LIMIT 1 FOR SHARE OF u) AS c)`
 
+// recreateProbeBelowSQL is recreateProbeSQL at lanes, where tx_below holds records too.
+var recreateProbeBelowSQL = laneStatement(recreateProbeSQL,
+	"\n   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM utxo u", `
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM tx_below d
+                                   WHERE d.txid = t.txid
+                                   LIMIT 1 FOR SHARE OF d) AS d2)
+   AND NOT EXISTS (SELECT 1 FROM (SELECT 1 FROM utxo u`)
+
 // refuseRecreatedReplays refuses the create of an item that replayed a historical spend of its own
 // while the store holds no identity row or output of it, and no containment row at or above the
 // claim floor (claimFloor). A replayed spend is historical when the newest height the journal
@@ -938,7 +946,12 @@ func (s *Store) refuseRecreatedReplays(ctx context.Context, q pgx.Tx, p *spendPl
 		his = append(his, Pack(id[:], ^uint32(0)))
 	}
 
-	rows, err := q.Query(ctx, inline(recreateProbeSQL, lit{6, int64(s.claimFloor())}), ks, leaves, txids, los, his)
+	stmt := recreateProbeSQL
+	if s.stopsMinedWrites() {
+		stmt = recreateProbeBelowSQL
+	}
+
+	rows, err := q.Query(ctx, inline(stmt, lit{6, int64(s.claimFloor())}), ks, leaves, txids, los, his)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] probe replayed transactions", err)
 	}
@@ -1034,6 +1047,14 @@ SELECT k.vin
      LIMIT 1 OFFSET 0) d ON TRUE
  WHERE a.hit IS NOT NULL OR b.hit IS NOT NULL OR c.hit IS NOT NULL OR d.hit IS NOT NULL`
 
+// parentKnownBelowSQL is parentKnownSQL at lanes, where tx_below holds records too.
+var parentKnownBelowSQL = laneStatement(parentKnownSQL,
+	"\n WHERE a.hit IS NOT NULL", `
+  LEFT JOIN LATERAL (
+    SELECT 1 AS hit FROM tx_below db
+     WHERE db.txid = k.txid LIMIT 1 OFFSET 0) e ON TRUE
+ WHERE e.hit IS NOT NULL OR a.hit IS NOT NULL`)
+
 // nameUnknownParents downgrades ErrSpent to ErrTxNotFound for the inputs whose parent this
 // store has never held.
 //
@@ -1082,7 +1103,12 @@ func (s *Store) nameUnknownParents(ctx context.Context, q pgx.Tx, p *spendPlan) 
 		return nil
 	}
 
-	rows, err := q.Query(ctx, parentKnownSQL, leaves, txids, los, his, vins)
+	stmt := parentKnownSQL
+	if s.stopsMinedWrites() {
+		stmt = parentKnownBelowSQL
+	}
+
+	rows, err := q.Query(ctx, stmt, leaves, txids, los, his, vins)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] parent known", err)
 	}

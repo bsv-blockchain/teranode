@@ -16,6 +16,7 @@ import (
 // never in front of it. It exists only for a UTXO store whose Stamper has a non-zero partition
 // width, which today is the utxoset store: its UTXOs get their block written once, by a pass
 // that runs when a 288-block partition is 288 blocks deep, and this worker is what drives that pass.
+// It does not run at utxostore_laneMigration=lanes: findStamper returns nil there.
 //
 // The store cannot see the chain. This worker holds the blockchain client, reads the best tip
 // past the response cache, builds one proven chain answer per drain by walking parent links,
@@ -74,7 +75,9 @@ func (r stampDrainReport) rearm() bool {
 // findStamper asks the UTXO store for its stamp, the same call on every store, and returns nil
 // when the store has nothing to stamp. That answer is a partition width of zero, which pruner.NoStamp
 // gives: the worker then never starts and no wake is ever forwarded, so a store without a stamp
-// costs no chain read, no database call and no stamp metric. Asked once, at Init.
+// costs no chain read, no database call and no stamp metric. It also returns nil at
+// utxostore_laneMigration=lanes, and logs that. The store still hands out its stamp there, for
+// callers that read its floors. Asked once, at Init.
 func (s *Server) findStamper() pruner.Stamper {
 	if s.utxoStore == nil {
 		return nil
@@ -82,6 +85,12 @@ func (s *Server) findStamper() pruner.Stamper {
 
 	st := s.utxoStore.Stamper()
 	if st == nil || st.WindowBlocks() == 0 {
+		return nil
+	}
+
+	if s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		s.logger.Infof("[pruner][stamp] the stamp worker does not run at utxostore_laneMigration=lanes")
+
 		return nil
 	}
 

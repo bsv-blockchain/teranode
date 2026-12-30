@@ -307,7 +307,8 @@ func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, w utx
 
 // laneWindowBlockIDs sets the block IDs of the page's wanted records, those whose parents were read.
 func (s *Store) laneWindowBlockIDs(ctx context.Context, wanted [][]byte, batch []utxo.LaneWindowRecord, st *utxo.LaneWindowStats) error {
-	if len(wanted) == 0 {
+	// At lanes with no tx_mined partition no record names a block.
+	if len(wanted) == 0 || (s.stopsMinedWrites() && !s.oldMined.Load()) {
 		return nil
 	}
 

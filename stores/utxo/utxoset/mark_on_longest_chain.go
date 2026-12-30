@@ -5,6 +5,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/jackc/pgx/v5"
 )
 
 // markOnLongestChainSQL moves transactions into or out of the unmined set, and reports which
@@ -300,13 +301,7 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte, clearMa
 	}
 
 	if len(released) > 0 {
-		floor := s.lookupFloor()
-
-		if _, err := queryTxids(ctx, dbTx, inline(releaseMinedLockSQL, lit{3, int64(floor)}), released, FlagLocked); err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release containment lock", err)
-		}
-
-		if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {
+		if err := s.releaseLocksOfMarked(ctx, dbTx, released); err != nil {
 			return nil, err
 		}
 	}
@@ -316,6 +311,28 @@ func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte, clearMa
 	}
 
 	return reached, nil
+}
+
+// releaseLocksOfMarked releases the locks of the transactions' containment and UTXO rows: tx_below
+// rows at lanes, and tx_mined ones while a partition of it is attached.
+func (s *Store) releaseLocksOfMarked(ctx context.Context, dbTx pgx.Tx, released [][]byte) error {
+	floor := s.lookupFloor()
+
+	if s.stopsMinedWrites() {
+		if _, err := dbTx.Exec(ctx, setLockedBelowSQL, released, false, FlagLocked); err != nil {
+			return errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release tx_below lock", err)
+		}
+
+		if !s.oldMined.Load() {
+			return releaseCoinLocks(ctx, dbTx, released)
+		}
+	}
+
+	if _, err := queryTxids(ctx, dbTx, inline(releaseMinedLockSQL, lit{3, int64(floor)}), released, FlagLocked); err != nil {
+		return errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release containment lock", err)
+	}
+
+	return releaseUTXOLocks(ctx, dbTx, released, floor)
 }
 
 // markOff sets the unmined marker of every listed identity row to the current tip.

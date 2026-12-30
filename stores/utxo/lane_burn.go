@@ -47,6 +47,10 @@ const (
 	// opens, in partition setup or at BEGIN, counts as an ordinary error.
 	LaneBurnRolledBack = "rolled_back"
 
+	// LaneBurnRefused: a tx_below partition of utxoset, closed or dropped, refused a chunk of a
+	// below-checkpoint list, so the positions are not offered again.
+	LaneBurnRefused = "refused"
+
 	// LaneBurnParentFailed: a parent of the transaction earlier in its list failed, so the
 	// transaction was not written.
 	LaneBurnParentFailed = "parent_failed"

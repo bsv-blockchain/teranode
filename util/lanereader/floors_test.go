@@ -22,6 +22,48 @@ var (
 	_ FloorSource = blockchainstore.Store(nil)
 )
 
+// An empty floor is no floor: a normal run walks down to none, hides no floor on the anchor's chain
+// behind a fork's empty one, and does not go to genesis.
+func TestComputeFloorsPassesOverEmptyFloors(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		blocks := []*stored{nil}
+
+		var tip *stored
+
+		for h := uint64(1); h <= 20; h++ {
+			tip = c.mined(tip, takes(t, 7, h))
+			blocks = append(blocks, tip)
+		}
+
+		writeEraSet(t, store, blocks[3])
+		writeFloors(t, store, blocks[15], computeFloors(t, store, blocks[15]))
+
+		// A fork block above that floor has an empty one for lane 7.
+		require.NoError(t, store.InsertLaneFloors(context.Background(), c.mined(blocks[16]).id, 0, []lane.Floor{lane.EmptyFloor(7)}))
+
+		// Lane 9 is used on a fork alone, which has its floor.
+		fork := blocks[10]
+		for p := uint64(1); p <= 3; p++ {
+			fork = c.mined(fork, takes(t, 9, p))
+		}
+
+		require.NoError(t, store.InsertLaneFloors(context.Background(), fork.id, 0, []lane.Floor{computeFloors(t, store, fork)[9].Floor}))
+
+		source := &countingRowReads{FloorSource: store, read: map[uint32]bool{}}
+		got, err := ComputeFloors(context.Background(), source, tip.hash, false)
+		require.NoError(t, err)
+
+		require.Len(t, got, 1)
+		require.Equal(t, uint8(7), got[0].Lane)
+		require.NotNil(t, got[0].Prev)
+		require.Equal(t, blocks[15].id, got[0].Prev.AnchorBlockID)
+		require.True(t, source.read[blocks[18].id])
+		require.False(t, source.read[blocks[5].id], "no walk down to the empty floors")
+	})
+}
+
 // computeFloors computes the floors at anchor from the store and returns them by lane.
 func computeFloors(t *testing.T, src FloorSource, anchor *stored) map[uint8]ComputedFloor {
 	t.Helper()

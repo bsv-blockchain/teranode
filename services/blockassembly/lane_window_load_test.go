@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -21,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -251,14 +253,23 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	ba.setBestBlockHeader(header, height)
 
 	view := laneReloadIndexView
-	wait, poll := laneRestartViewWait, laneReloadPoll
-
 	laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
-	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
 
-	t.Cleanup(func() { laneReloadIndexView, laneRestartViewWait, laneReloadPoll = view, wait, poll })
+	t.Cleanup(func() { laneReloadIndexView = view })
+
+	shortLaneWindowWait(t)
 
 	return ba, store
+}
+
+// shortLaneWindowWait makes the window load's wait for the lane index short.
+func shortLaneWindowWait(t *testing.T) {
+	t.Helper()
+
+	wait, poll := laneRestartViewWait, laneReloadPoll
+	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
+
+	t.Cleanup(func() { laneRestartViewWait, laneReloadPoll = wait, poll })
 }
 
 func laneWindowLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
@@ -1047,6 +1058,111 @@ func TestLaneWindowReloadNeedsAWindowStore(t *testing.T) {
 	ba.utxoStore = sqlStore
 
 	require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read")
+}
+
+// At lanes the input check lists from the lane window, so it checks a transaction whose marker was
+// cleared at shadow and that no row takes. It locks and unlocks nothing.
+func TestLaneWindowInputCheckFromTheStores(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Postgres and Aerospike containers")
+	}
+
+	initPrometheusMetrics()
+
+	for _, tc := range []struct {
+		name  string
+		store func(t *testing.T) laneTestStore
+	}{
+		{"utxoset", newLaneUtxosetCopyStore},
+		{"aerospike", newLaneAerospikeStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.store(t)
+			capTime := time.Now().Add(-time.Hour)
+
+			// Every record spends a parent the store has no record of, so its inputs are invalid.
+			var records []chainhash.Hash
+
+			create := func(seed uint32, pos uint64, opts ...utxo.CreateOption) chainhash.Hash {
+				tx := laneTestTx(t, seed)
+				opts = append(opts, utxo.WithCreateOnly(), utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{laneWindowParentPos}))
+
+				_, _, err := store.SpendAndCreate(t.Context(), tx, 1000, opts...)
+				require.NoError(t, err)
+
+				records = append(records, *tx.TxIDChainHash())
+
+				return *tx.TxIDChainHash()
+			}
+
+			// Its marker is cleared as a block at shadow clears it, and no row takes it.
+			cleared := create(1, lane.Pack(1, 50))
+			require.NoError(t, store.MarkTransactionsOnLongestChain(t.Context(), []chainhash.Hash{cleared}, true))
+			require.Zero(t, laneWindowUnminedSince(t, store, cleared))
+
+			mined := create(2, lane.Pack(1, 61), utxo.WithLocked(true)) // block 1004 took it
+			create(3, lane.Pack(1, 2))                                  // block 902 took it, folded into the floor
+			loser := create(4, lane.Pack(1, 40))                        // a double-spend's loser
+			_, _, err := store.SetConflicting(t.Context(), []chainhash.Hash{loser}, true)
+			require.NoError(t, err)
+
+			ba, _, cleanup := setupDiskSortTest(t)
+			t.Cleanup(cleanup)
+
+			ba.utxoStore = store
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+			ba.settings.UtxoStore.UnminedTxRetention = 10
+			ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), cap: &lane.Cap{
+				Time: capTime, ScanHeight: 995, Grants: []lane.CapGrant{{Lane: 1, First: 15, HandedAt: capTime.Add(-time.Hour)}, {Lane: 2, First: 1_000, HandedAt: capTime.Add(-time.Hour)}},
+			}}
+
+			header, _ := ba.CurrentBlock()
+			ba.setBestBlockHeader(header, 1005)
+
+			// The check judges by the chain ending at the best block's hash, so the index holds that hash.
+			takes := map[uint32]map[uint8][]uint64{902: {1: {2}, 2: {1}}, 1004: {1: {61}}}
+			idx := lane.NewIndex(lanetest.Depth)
+
+			for h := uint32(900); h <= 1005; h++ {
+				hash := laneTestHash(h)
+				if h == 1005 {
+					hash = *header.Hash()
+				}
+
+				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: hash, Parent: laneTestHash(h - 1)}, laneWindowRows(t, h, takes)))
+			}
+
+			require.NoError(t, idx.SetTip(*header.Hash()))
+			installLaneWindowIndex(t, idx, laneReloadIndexView)
+			shortLaneWindowWait(t)
+
+			server := &BlockAssembly{blockAssembler: ba, logger: ba.logger, stats: gocore.NewStat("test")}
+
+			check := func(invalid int) {
+				t.Helper()
+
+				locked := make([]bool, len(records))
+				for i, hash := range records {
+					locked[i] = laneWindowLocked(t, store, hash)
+				}
+
+				_, err := server.CheckBlockAssemblyValidateInputs(t.Context(), &blockassembly_api.EmptyMessage{})
+				require.ErrorContains(t, err, fmt.Sprintf("found %d unmined transactions with invalid inputs", invalid))
+
+				for i, hash := range records {
+					require.Equal(t, locked[i], laneWindowLocked(t, store, hash), "the check changed the lock of %s", hash)
+				}
+			}
+
+			check(1)
+
+			// Below its lane's cap grant and waiting: the check still checks it.
+			create(5, lane.Pack(2, 500))
+			check(2)
+
+			require.True(t, laneWindowLocked(t, store, mined), "a mined record read locked stays locked")
+		})
+	}
 }
 
 // The reload at rows from each store's own window read: what the window holds is judged as above,

@@ -25,11 +25,12 @@ import (
 // The rows' versions are read before Get and again under the locks; a difference means the record
 // Get read may not be the one locked, and the clear reads and judges again.
 
-// Row locks, in SetLocked's order: identity, then containment, then UTXO. Each returns the row's flags
+// Row locks, in SetLocked's order: identity, then containment (tx_below at lanes, then tx_mined), then UTXO. Each returns the row's flags
 // and its version, the xmin of the transaction that wrote it, which a row lock does not change.
 const (
 	stuckFlagLockIdentSQL = `SELECT flags, xmin::text FROM tx_ident WHERE leaf = $1::smallint AND txid = $2::bytea FOR NO KEY UPDATE`
 	stuckFlagLockMinedSQL = `SELECT flags, xmin::text FROM tx_mined WHERE txid = $1::bytea AND mined_height >= $2::int FOR NO KEY UPDATE`
+	stuckFlagLockBelowSQL = `SELECT flags, xmin::text FROM tx_below WHERE txid = $1::bytea FOR NO KEY UPDATE`
 	stuckFlagLockUtxoSQL  = `SELECT flags, xmin::text FROM utxo WHERE leaf = $1::smallint AND ukey >= $2::uuid AND ukey <= $3::uuid AND txid = $4::bytea FOR NO KEY UPDATE`
 )
 
@@ -49,6 +50,14 @@ SELECT ARRAY(
     UNION ALL
     SELECT 1 FROM utxo WHERE leaf = $1::smallint AND ukey >= $4::uuid AND ukey <= $5::uuid AND txid = $2::bytea AND flags & $6::smallint <> 0
 )`
+
+// stuckFlagVersionsBelowSQL is stuckFlagVersionsSQL at lanes, where tx_below holds rows too.
+var stuckFlagVersionsBelowSQL = laneStatement(stuckFlagVersionsSQL,
+	"    SELECT xmin::text FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int\n",
+	"    SELECT xmin::text FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int\n    UNION ALL\n    SELECT xmin::text FROM tx_below WHERE txid = $2::bytea\n",
+	"    SELECT 1 FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int AND flags & $6::smallint <> 0\n",
+	"    SELECT 1 FROM tx_mined WHERE txid = $2::bytea AND mined_height >= $3::int AND flags & $6::smallint <> 0\n    UNION ALL\n    SELECT 1 FROM tx_below WHERE txid = $2::bytea AND flags & $6::smallint <> 0\n",
+)
 
 // ReadStuckFlags implements utxo.StuckFlagClearer. The lock is read from every row SetLocked writes,
 // as the clear reads it, so a lock left on the UTXO rows alone is reported.
@@ -78,7 +87,12 @@ func (s *Store) readStuckFlagVersions(ctx context.Context, hash chainhash.Hash, 
 		anyLocked bool
 	)
 
-	if err := s.pool.QueryRow(ctx, inline(stuckFlagVersionsSQL, lit{1, int64(leaf)}, lit{3, int64(floor)}), hash[:], lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
+	stmt := stuckFlagVersionsSQL
+	if s.stopsMinedWrites() {
+		stmt = stuckFlagVersionsBelowSQL
+	}
+
+	if err := s.pool.QueryRow(ctx, inline(stmt, lit{1, int64(leaf)}, lit{3, int64(floor)}), hash[:], lo, hi, FlagLocked).Scan(&versions, &anyLocked); err != nil {
 		return nil, false, errors.NewStorageError("[utxoset][StuckFlags][%s] reading the row versions", hash.String(), err)
 	}
 
@@ -92,12 +106,14 @@ func (s *Store) ClearStuckFlags(ctx context.Context, hash chainhash.Hash, decide
 		cleared []utxo.StuckFlagRecord
 	)
 
-	err := withDeadlockRetry(ctx, "clear_stuck_flags", func() error {
-		var err error
+	err := withClosedPartitionRetry(ctx, func() error {
+		return withDeadlockRetry(ctx, "clear_stuck_flags", func() error {
+			var err error
 
-		state, cleared, err = s.clearStuckFlagsOnce(ctx, hash, decide)
+			state, cleared, err = s.clearStuckFlagsOnce(ctx, hash, decide)
 
-		return err
+			return err
+		})
 	})
 
 	return state, cleared, err
@@ -141,7 +157,7 @@ func (s *Store) clearStuckFlagsOnce(ctx context.Context, hash chainhash.Hash, de
 
 	// The lock as the rows hold it now: a SetLocked that committed before the locks is seen, and one
 	// that has not started waits for this transaction.
-	rows, err := lockStuckFlagRows(ctx, dbTx, hash, floor)
+	rows, err := lockStuckFlagRows(ctx, dbTx, hash, floor, s.stopsMinedWrites())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -190,13 +206,18 @@ func sortedVersions(versions []string) []string {
 	return sorted
 }
 
-// lockStuckFlagRows takes the write locks of every row of hash that SetLocked changes.
-func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, floor int32) (stuckFlagRows, error) {
+// lockStuckFlagRows takes the write locks of every row of hash that SetLocked changes, the
+// tx_below ones too when below is set.
+func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, floor int32, below bool) (stuckFlagRows, error) {
 	leaf := LeafFor(hash[:])
 	lo, hi := Pack(hash[:], 0), Pack(hash[:], ^uint32(0))
 
 	batch := &pgx.Batch{}
 	batch.Queue(inline(stuckFlagLockIdentSQL, lit{1, int64(leaf)}), hash[:])
+	if below {
+		batch.Queue(stuckFlagLockBelowSQL, hash[:])
+	}
+
 	batch.Queue(inline(stuckFlagLockMinedSQL, lit{2, int64(floor)}), hash[:])
 	batch.Queue(inline(stuckFlagLockUtxoSQL, lit{1, int64(leaf)}), lo, hi, hash[:])
 
@@ -204,7 +225,7 @@ func lockStuckFlagRows(ctx context.Context, dbTx pgx.Tx, hash chainhash.Hash, fl
 
 	var got stuckFlagRows
 
-	for range 3 {
+	for range batch.Len() {
 		rows, err := results.Query()
 		if err == nil {
 			for rows.Next() {

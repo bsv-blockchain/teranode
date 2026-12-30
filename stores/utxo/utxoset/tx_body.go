@@ -84,8 +84,8 @@ func (s *Store) ensureTxBodyWindowPartition(ctx context.Context, window uint32) 
 		parent: "tx_body",
 		child:  child,
 		key:    "created_height",
-		lo:     lo,
-		hi:     hi,
+		lo:     int64(lo),
+		hi:     int64(hi),
 		after:  []string{fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN raw_tx SET STORAGE EXTERNAL`, child)},
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_body partition %d", window, err)
@@ -136,8 +136,9 @@ SELECT c.relname,
 // fallback. If pruner_force_ignore_block_persister_height is ever set, that protection is
 // gone and this becomes unsafe.
 //
-// Before any partition goes, the bodies of transactions still waiting to be mined are carried into
-// tx_body_carry (carryBodiesAhead), and so are the bodies of transactions mined in a block still
+// Before any partition goes, the bodies of transactions still waiting to be mined, or at
+// utxostore_laneMigration lanes of those with an identity row, are carried into tx_body_carry
+// (carryBodiesAhead), and so are the bodies of transactions mined in a block still
 // inside the body horizon of the pruner's height (carryRecentlyMinedBodies). After the drops the
 // carried bodies that are no longer needed are deleted (reclaimCarriedBodies). A carry that fails stops the pass before anything
 // is dropped: a dropped body cannot be brought back.
@@ -267,14 +268,15 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 // carryBodiesAhead runs carryUnminedBodies for every partition that drops within one partition of
 // the tip, once per new partition, or now when force is set. It reports whether it ran.
 //
-// The bound is measured from the TIP, one partition ahead of the drop. It is not what keeps the
-// body of a transaction mined in a block the persister has not archived: that transaction has
+// The bound is measured from the TIP, one partition ahead of the drop. Below
+// utxostore_laneMigration lanes it is not what keeps the body of a transaction mined in a block
+// the persister has not archived: that transaction has
 // lost its unmined marker, and this pass sees it while it waits only if the pruner happened to
 // run then. The drop pass carries those by their block instead (carryRecentlyMinedBodySQL).
 //
 // The band is entered once per body partition (every 48 blocks at retention 288, every 2 at
-// retention 8), and that is the only time the unmined set is read for it; the drop pass reads it
-// a second time (see dropTxBodyWindowsBelow).
+// retention 8), and that is the only time carryUnminedBodies runs for it; the drop pass runs it a
+// second time (see dropTxBodyWindowsBelow).
 func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool) (bool, error) {
 	tip := max(s.GetBlockHeight(), height)
 
@@ -302,9 +304,9 @@ func (s *Store) carryBodiesAhead(ctx context.Context, height uint32, force bool)
 // to be mined whose body lives below $1, a height.
 //
 // "Waiting" is the identity row's unmined marker, the predicate the copy-forward's
-// collectCopyForward uses (unminedInpointsSQL), and the scan is driven by the marker's partial
-// index for the same reason: it reads the waiting population and nothing else, whatever the size
-// of the partitions.
+// collectCopyForward uses below utxostore_laneMigration lanes (unminedInpointsSQL), and the scan is
+// driven by the marker's partial index for the same reason: it reads the waiting population and
+// nothing else, whatever the size of the partitions. At lanes carryUnminedBodiesLanesSQL runs instead.
 //
 // Crash safety. The copy commits on its own and the drop comes later, so a crash between them
 // carries the same partition again on the next pass. The NOT EXISTS skips a transaction already
@@ -332,15 +334,25 @@ SELECT i.txid, b.raw_tx
    AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
+// carryUnminedBodiesLanesSQL is carryUnminedBodySQL at utxostore_laneMigration lanes, for a pass
+// that cannot run the lane rule: it carries the body of every identity row created below $1, marked
+// or not. It reads every identity row below the bound, so it runs inside scanByDesign.
+var carryUnminedBodiesLanesSQL = laneStatement(carryUnminedBodySQL,
+	`WHERE i.off_chain_since IS NOT NULL
+   AND i.created_height < $1::int`, `WHERE i.created_height < $1::int`)
+
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
 // tx_body_carry, and returns how many it copied. See carryUnminedBodySQL. At
 // utxostore_laneMigration lanes the same read first retires the identity rows the lane index says
-// are settled at or below height, the pruner's height, and carries only the rest (retireAndCarry).
+// are settled at or below height, the pruner's height, and carries the rows left (retireAndCarry);
+// when the lane rule cannot run it carries every identity row below bound.
 func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (int64, error) {
 	if s.laneRuleDecides() {
 		if n, ok, err := s.retireAndCarry(ctx, bound, height); ok || err != nil {
 			return n, err
 		}
+
+		return s.carryIdentityBodies(ctx, bound)
 	}
 
 	tag, err := s.pool.Exec(ctx, carryUnminedBodySQL, int32(bound)) //nolint:gosec // a height fits int32
@@ -352,6 +364,35 @@ func (s *Store) carryUnminedBodies(ctx context.Context, bound, height uint32) (i
 
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d unmined transactions created below height %d past their partition", n, bound)
+	}
+
+	return tag.RowsAffected(), nil
+}
+
+// carryIdentityBodies runs carryUnminedBodiesLanesSQL, and returns how many bodies it copied.
+func (s *Store) carryIdentityBodies(ctx context.Context, bound uint32) (int64, error) {
+	const carryErr = "[utxoset] carry bodies of the identity rows created below height %d"
+
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return 0, errors.NewStorageError(carryErr, bound, err)
+	}
+
+	defer rollbackScanTx(dbTx)
+
+	tag, err := dbTx.Exec(ctx, carryUnminedBodiesLanesSQL, int32(bound)) //nolint:gosec // a height fits int32
+	if err != nil {
+		return 0, errors.NewStorageError(carryErr, bound, err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return 0, errors.NewStorageError(carryErr, bound, err)
+	}
+
+	bodiesCarried.WithLabelValues("unmined").Add(float64(tag.RowsAffected()))
+
+	if n := tag.RowsAffected(); n > 0 {
+		s.logger.Infof("[utxoset] carried the bodies of %d identity rows created below height %d past their partition", n, bound)
 	}
 
 	return tag.RowsAffected(), nil
@@ -435,7 +476,8 @@ func (s *Store) carryRecentlyMinedBodies(ctx context.Context, bound, floor uint3
 // reclaimCarriedBodySQL deletes the carried bodies nothing needs any more: the transaction is
 // not waiting, and no block that contains it is above $1, the pruner's height less the body
 // horizon. A carried transaction therefore keeps its body while it waits and for 288 blocks
-// after it is mined, and a transaction deleted outright loses it here too.
+// after it is mined, and a transaction deleted outright loses it here too. At
+// utxostore_laneMigration lanes reclaimCarriedBodyLanesSQL runs instead.
 //
 // Both tests read one snapshot, and SetMined records the block and clears the marker in one
 // transaction, so a transaction being mined as this runs matches one of them either way.
@@ -464,10 +506,16 @@ floor AS (
 )
 SELECT count(*) FROM reclaimed`
 
+// reclaimCarriedBodyLanesSQL is reclaimCarriedBodySQL at utxostore_laneMigration lanes: a carried
+// body stays while its transaction has an identity row, marked or not.
+var reclaimCarriedBodyLanesSQL = laneStatement(reclaimCarriedBodySQL, `
+              AND i.off_chain_since IS NOT NULL)`, `)`)
+
 // carryFloorSQL reads the floor reclaimCarriedBodySQL last recorded.
 const carryFloorSQL = `SELECT reclaimed_below FROM tx_body_carry_floor WHERE id = 0`
 
-// reclaimCarriedBodies applies reclaimCarriedBodySQL at the pruner height.
+// reclaimCarriedBodies applies reclaimCarriedBodySQL, or at lanes reclaimCarriedBodyLanesSQL, at
+// the pruner height.
 func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 	const reclaimBodiesErr = "[utxoset] reclaim carried bodies at height %d"
 	if height <= s.bodyRetention {
@@ -484,7 +532,12 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 
 	defer rollbackScanTx(dbTx)
 
-	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
+	stmt := reclaimCarriedBodySQL
+	if s.laneRuleDecides() {
+		stmt = reclaimCarriedBodyLanesSQL
+	}
+
+	if err := dbTx.QueryRow(ctx, stmt, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
 		return errors.NewStorageError(reclaimBodiesErr, height, err)
 	}
 

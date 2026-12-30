@@ -23,6 +23,13 @@ const deadlockRetryBase = 5 * time.Millisecond
 // deadlockRetryMax caps one back-off.
 const deadlockRetryMax = 200 * time.Millisecond
 
+// closedPartitionRetries is how many times a transaction a closed tx_below partition refused is run
+// again. The waits before them double from deadlockRetryBase, about 0.3 s in all.
+const closedPartitionRetries = 6
+
+// closedPartitionHook is a test hook called before each of those runs. nil in production.
+var closedPartitionHook func()
+
 var deadlockRetried = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "utxoset_deadlock_retries_total",
 	Help: "Transactions PostgreSQL stopped as a deadlock (40P01) and the store ran again, by site",
@@ -87,6 +94,30 @@ func withDeadlockRetry(ctx context.Context, site string, fn func() error) error 
 		case <-ctx.Done():
 			return err
 		case <-time.After(wait):
+		}
+
+		err = fn()
+	}
+
+	return err
+}
+
+// withClosedPartitionRetry runs fn, and runs it again when a closed tx_below partition refused its
+// update, up to closedPartitionRetries times with a doubling back-off. The pruner closes a partition
+// while it judges it, then drops or reopens it. fn must be one whole database transaction. The last
+// refusal is returned as fn gave it.
+func withClosedPartitionRetry(ctx context.Context, fn func() error) error {
+	err := fn()
+
+	for attempt := 0; attempt < closedPartitionRetries && isCheckViolation(err); attempt++ {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(deadlockRetryBase << attempt):
+		}
+
+		if closedPartitionHook != nil {
+			closedPartitionHook()
 		}
 
 		err = fn()
