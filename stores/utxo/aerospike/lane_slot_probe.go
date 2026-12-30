@@ -41,8 +41,10 @@ const laneProbeMaxTries = 32 * laneProbePartitions
 // with a record on every node that is partition master of one, and fails unless each of those
 // passed all three checks of probeLaneSlotWrites, a probe that could not finish included. A node is
 // skipped only when every partition's master was seen and it was none of them; a node no probe
-// record was found for before that fails the call, and so does a ctx that ends. The verdicts the store keeps (laneSlotWrites, laneParentReplies, laneSlotReplies,
-// lanesDAHProven) are true only when every probed node proved them; lanesDAHProven is only logged.
+// record was found for before that fails the call, and so does a ctx that ends. It also fails when
+// the partition of a probe record changed master during its probe. The verdicts the store keeps
+// (laneSlotWrites, laneParentReplies, laneSlotReplies, lanesDAHProven) are true only when every
+// probed node proved them; lanesDAHProven is only logged.
 func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 	nodes := s.client.GetNodes()
 
@@ -91,6 +93,19 @@ func (s *Store) requireLaneSlotsOnEveryNode(ctx context.Context) error {
 		// A probe cut short by ctx answers false, which says nothing about the node's server.
 		if ctx.Err() != nil {
 			return errors.NewContextCanceledError("[lane] slot position probe: stopped while node %s was probed", name, ctx.Err())
+		}
+
+		// The probe's writes go to whichever node is master when they are sent. If that changed, the
+		// answers may be another node's.
+		master, _, err := s.laneProbeMaster(base + uint64(try)) //nolint:gosec // try is bounded by the tries above
+		if err != nil || master != name {
+			const moved = "[lane] slot position probe: the partition of node %s's probe record moved while it was probed, so the node is not checked. Start again once the cluster has finished moving partitions"
+
+			if err != nil {
+				return errors.NewStorageError(moved, name, err)
+			}
+
+			return errors.NewStorageError(moved, name)
 		}
 
 		writes, parentReplies, slotReplies = writes && nodeWrites, parentReplies && nodeParent, slotReplies && nodeSlot
@@ -204,8 +219,12 @@ func (s *Store) laneProbeKey(txHash *chainhash.Hash) (*aerospike.Key, error) {
 }
 
 // laneProbeMaster is the name of the node that is partition master of the probe record with that
-// amount, and the partition of the record's key.
+// amount, and the partition of the record's key. A test can override it (laneProbeMasterFn).
 func (s *Store) laneProbeMaster(satoshis uint64) (string, int, error) {
+	if s.laneProbeMasterFn != nil {
+		return s.laneProbeMasterFn(satoshis)
+	}
+
 	tx, err := laneProbeTx(satoshis)
 	if err != nil {
 		return "", 0, err

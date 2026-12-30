@@ -221,6 +221,64 @@ func TestNewRequiresTheLaneSlotChecksAtLanes(t *testing.T) {
 
 			requireStopped(t, ctx)
 		})
+
+		// A partition that moves takes the probe's writes to another server, so the node is unchecked.
+		t.Run("the probe record's partition moved during its probe", func(t *testing.T) {
+			nodes := store.client.GetNodes()
+			require.Len(t, nodes, 1)
+			node := nodes[0].GetName()
+
+			var (
+				probed    bool
+				lookupErr error
+				moved     func(satoshis uint64) (string, int, error)
+			)
+
+			// The real lookup until a probe has run, and afterwards another node or lookupErr.
+			moved = func(satoshis uint64) (string, int, error) {
+				if probed && lookupErr != nil {
+					return "", 0, lookupErr
+				}
+
+				store.laneProbeMasterFn = nil
+				defer func() { store.laneProbeMasterFn = moved }()
+
+				name, partition, err := store.laneProbeMaster(satoshis)
+				if probed {
+					name = "another node"
+				}
+
+				return name, partition, err
+			}
+			store.laneProbeMasterFn = moved
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				probed = true
+				return store.client.BatchOperate(policy, records)
+			}
+			t.Cleanup(func() { store.laneProbeMasterFn, store.batchOperateFn = nil, nil })
+
+			requireUnchecked := func(t *testing.T, cause string) {
+				t.Helper()
+
+				probed = false
+				err := store.requireLaneSlotsOnEveryNode(t.Context())
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.ErrorContains(t, err, "node "+node)
+				require.ErrorContains(t, err, "moved while it was probed")
+				require.ErrorContains(t, err, cause)
+				require.NotContains(t, err.Error(), "did not pass")
+			}
+
+			// Twice, so a later open with the move still in place refuses too.
+			requireUnchecked(t, "Start again once the cluster has finished moving partitions")
+			requireUnchecked(t, "Start again once the cluster has finished moving partitions")
+
+			lookupErr = errors.NewStorageError("no partition map")
+			requireUnchecked(t, "no partition map")
+
+			store.laneProbeMasterFn = nil
+			require.NoError(t, store.requireLaneSlotsOnEveryNode(t.Context()))
+		})
 	})
 }
 

@@ -373,6 +373,10 @@ type Store struct {
 	// position for the pages (finalize and duplicate-create recovery); nil means use the real client.
 	masterReadFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
 
+	// laneProbeMasterFn is a test-only override for laneProbeMaster, the start-up probe's partition
+	// master lookup; nil means the real lookup.
+	laneProbeMasterFn func(satoshis uint64) (string, int, error)
+
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
 	// for the life of the process. Computed once from the batch policy.
