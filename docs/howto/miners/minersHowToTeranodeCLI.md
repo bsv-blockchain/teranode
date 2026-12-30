@@ -388,7 +388,7 @@ Preconditions:
 1. The blockchain service must be running. The tool reads the FSM state and resolves block hashes through it.
 2. Put the FSM in IDLE with `teranode-cli setfsmstate --fsmstate idle`. The tool refuses to run in any other state. The command moves a node from RUNNING or CATCHINGBLOCKS to IDLE. Check that the FSM reads IDLE before you pass `--dry-run=false`.
 3. Stop the other services that write to the UTXO store (propagation, validator, block validation, subtree validation, block assembly). The validator does not pause in IDLE.
-4. Use a peer that holds this node's best block on its main chain. Before it plans anything, the tool reads the peer's block at our tip height and refuses the run when the peer has no block there (it is behind this node) or holds another block (it follows another chain). A peer in that state can report as unspent an output that a block on our chain has already spent.
+4. Use a peer that holds this node's best block on its main chain. Before it plans anything, the tool reads the peer's block at our tip height and refuses the run when the peer has no block there (it is behind this node) or holds another block (it follows another chain). A peer in that state can report as unspent an output that a block on our chain has already spent. The tool repeats the check after planning and before the first write, and refuses the run if the peer moved to another chain in the meantime.
 5. Set `utxostore_laneMigration` to `off`. The tool takes no lane lease, so at `shadow` or later the store cannot give a rebuilt record a lane position, and the tool refuses to start.
 
 Options:

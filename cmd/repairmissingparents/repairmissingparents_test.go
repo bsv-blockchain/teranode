@@ -1360,6 +1360,45 @@ func TestPeerNotOnOurChainIsRefused(t *testing.T) {
 	}
 }
 
+// movingPeer follows our chain when the run starts and another fork afterwards.
+type movingPeer struct {
+	Peer
+	calls int
+}
+
+func (p *movingPeer) GetBlockHashAtHeight(ctx context.Context, height uint32) (*chainhash.Hash, error) {
+	p.calls++
+	if p.calls > 1 {
+		forked := chainhash.HashH([]byte("fork-tip"))
+		return &forked, nil
+	}
+
+	return p.Peer.GetBlockHashAtHeight(ctx, height)
+}
+
+// A peer that reorgs while the parents are planned can report a competing spender of an
+// output that our chain spends, and the plan would then leave that output unspent.
+func TestPeerLeavingOurChainDuringPlanningIsRefused(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dry run %t", dryRun), func(t *testing.T) {
+			f := newFixture(t)
+
+			p := f.peer(f.spentItems())
+			p.metas[f.unminedChild.TxID()] = unminedMeta()
+
+			store := unheldUnminedChildStore(f)
+
+			r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}, DryRun: dryRun})
+			r.peer = &movingPeer{Peer: r.peer}
+
+			_, err := r.Run(context.Background())
+			require.ErrorContains(t, err, "the peer left our chain while the parents were planned")
+			require.ErrorContains(t, err, "the peer follows another chain")
+			assertNoWrites(t, store)
+		})
+	}
+}
+
 // The tip check also guards a dry run, whose plan would otherwise show a peer that
 // disagrees with this node as a rebuild.
 func TestPeerNotOnOurChainIsRefusedInDryRun(t *testing.T) {

@@ -8,8 +8,9 @@
 // recorded spend with the real spending transaction so the store's UTXO-hash check runs
 // against the actual locking script and value.
 //
-// The run is refused unless our tip is on the peer's main chain, so the peer is never
-// behind this node or on another fork.
+// The run is refused unless our tip is on the peer's main chain both before and after
+// the parents are planned, so a peer that is behind this node or on another fork is not
+// used.
 //
 // A record is written only when every stored output has an unambiguous peer state (OK,
 // IMMATURE, or SPENT with spending data), the plan agrees with every local unmined child
@@ -319,6 +320,12 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 
 	report.Scanned = scanned
 
+	// The plans rest on what the peer reported while it was read. A peer that moved to
+	// another fork in the meantime can have replaced our spender of an output with its own.
+	if err := r.requirePeerOnOurChain(ctx); err != nil {
+		return nil, errors.NewProcessingError("the peer left our chain while the parents were planned; nothing was written, run the tool again", err)
+	}
+
 	sort.Slice(plans, func(i, j int) bool {
 		return plans[i].res.Parent.String() < plans[j].res.Parent.String()
 	})
@@ -458,8 +465,9 @@ func (r *Repairer) gate(ctx context.Context) error {
 // pruned parent has every output spent, so an output the peer reports as unspent is one
 // where the peer and this node disagree. When the peer is behind our tip, or follows
 // another fork, it can report unspent an output that a block on our chain spends, and
-// the rebuilt record would let that output be spent again. With the FSM IDLE our tip
-// does not move during the run, so one check before planning covers every parent.
+// the rebuilt record would let that output be spent again. It runs before planning and
+// again after it, because the peer can reorganise while it is read. The writes make no
+// peer calls, and with the FSM IDLE our tip does not move during the run.
 func (r *Repairer) requirePeerOnOurChain(ctx context.Context) error {
 	header, tipMeta, err := r.chain.GetBestBlockHeader(ctx)
 	if err != nil {
