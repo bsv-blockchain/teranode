@@ -1607,22 +1607,63 @@ func TestCreateOutcomeUnknownNeverLandsDeletesNothing(t *testing.T) {
 // have landed. Deleting the master while the flag is set would let a queued child land
 // afterwards with its flag cleared and every output unspent.
 func TestCreateStillCreatingIsNotDeleted(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"context error", context.DeadlineExceeded},
+		{"batcher wait ran out", utxo.MarkCreateOutcomeUnknown(errors.NewServiceUnavailableError("aerospike store batch did not complete within 1s"))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			parentHash := *f.parent.TxIDChainHash()
+
+			store := missingParentStore(f)
+			store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
+				Return(nil, nil, tt.err).Once()
+			store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).Return(&meta.Data{Creating: true}, nil)
+
+			r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
+			r.settlePoll = time.Millisecond
+			r.settleGrace = time.Millisecond
+			r.settleWait = 20 * time.Millisecond
+
+			res := runOne(t, r)
+			require.Equal(t, OutcomeFailed, res.Outcome)
+			require.Contains(t, res.Detail, "CREATE STILL IN FLIGHT, nothing deleted")
+			store.AssertNotCalled(t, "DeleteComplete", mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// The store can finish a create and still leave the creating flag set. Nothing clears it
+// later, so the record is rolled back after a short grace instead of being left behind.
+func TestCreateFinishedWithTheFlagSetIsRolledBack(t *testing.T) {
 	f := newFixture(t)
 	parentHash := *f.parent.TxIDChainHash()
 
+	deleted := false
+
 	store := missingParentStore(f)
 	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).
-		Return(nil, nil, context.DeadlineExceeded).Once()
+		Return(nil, nil, utxo.MarkCreateOutcomeUnknown(errors.NewStorageError("tx is stored but its creating flag was not cleared"))).Once()
 	store.On("Get", mock.Anything, hashPtr(parentHash), readsCreating()).Return(&meta.Data{Creating: true}, nil)
+	store.On("DeleteComplete", mock.Anything, hashPtr(parentHash)).Run(func(mock.Arguments) { deleted = true }).Return(nil).Once()
+	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found")).Once()
 
 	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
 	r.settlePoll = time.Millisecond
-	r.settleWait = 20 * time.Millisecond
+	r.settleGrace = 5 * time.Millisecond
 
 	res := runOne(t, r)
 	require.Equal(t, OutcomeFailed, res.Outcome)
-	require.Contains(t, res.Detail, "CREATE STILL IN FLIGHT, nothing deleted")
-	store.AssertNotCalled(t, "DeleteComplete", mock.Anything, mock.Anything)
+	require.True(t, deleted)
+	require.Contains(t, res.Detail, "creating flag was not cleared")
+	require.Contains(t, res.Detail, "record rolled back")
+	require.NotContains(t, res.Detail, "IN FLIGHT")
+	store.AssertExpectations(t)
 }
 
 // The delete waits for the creating flag to clear, then rolls back and confirms.
@@ -3188,6 +3229,86 @@ func TestIntegration_CreateFailureSweepsOrphanedChildren(t *testing.T) {
 	require.Error(t, err, "no master may remain")
 	require.False(t, childRecordExists(t, client, store, parentHash, 1), "orphaned pagination record 1 must be swept")
 	require.False(t, childRecordExists(t, client, store, parentHash, 2), "orphaned pagination record 2 must be swept")
+}
+
+// flagLeftStore finishes the create, then leaves the master as a failed clear does: with
+// the creating flag set. With locked, another attempt still holds the creation lock.
+type flagLeftStore struct {
+	*teranode_aerospike.Store
+	locked bool
+}
+
+func (s flagLeftStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if _, _, err := s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...); err != nil {
+		return nil, nil, err
+	}
+
+	put := func(source []byte, bin string) error {
+		key, err := aerospike.NewKey(s.GetNamespace(), s.GetName(), source)
+		if err != nil {
+			return err
+		}
+
+		if err := s.GetClient().Put(nil, key, aerospike.BinMap{bin: true}); err != nil {
+			return err
+		}
+
+		return nil
+	}
+
+	if err := put(tx.TxIDChainHash()[:], fields.Creating.String()); err != nil {
+		return nil, nil, err
+	}
+
+	if s.locked {
+		if err := put(uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), teranode_aerospike.LockRecordIndex), "lock"); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return nil, nil, utxo.MarkCreateOutcomeUnknown(errors.NewStorageError("creating flag was not cleared"))
+}
+
+// A create that ended with the flag set is swept, pages included, unless a creation lock
+// shows that another attempt may still be writing.
+func TestIntegration_CreateThatLeftTheFlagSet(t *testing.T) {
+	client, store := startAerospike(t, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = 2 })
+	ctx := context.Background()
+
+	const height = uint32(655000)
+	const blockID = uint32(94)
+	blockHash := chainhash.HashH([]byte("block-655000"))
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	for _, locked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("locked %t", locked), func(t *testing.T) {
+			parent, spenders, items := paginatedParent(t, store, fmt.Sprintf("gp-flag-%t", locked), height, blockID)
+			parentHash := parent.TxIDChainHash()
+
+			peer := servePeer(t, append([]*bt.Tx{parent}, spenders...), parent, blockHash, height, items)
+
+			r, out := newIntegrationRepairer(t, flagLeftStore{store, locked}, idleChainFor(blockHash, blockID, height), peer.URL, Options{TxIDs: []chainhash.Hash{*parentHash}})
+			r.settlePoll = 10 * time.Millisecond
+			r.settleGrace = 50 * time.Millisecond
+			r.settleWait = 500 * time.Millisecond
+
+			report, err := r.Run(ctx)
+			require.NoError(t, err, out.String())
+			require.Equal(t, OutcomeFailed, report.Results[0].Outcome)
+
+			if locked {
+				require.Contains(t, report.Results[0].Detail, "CREATE STILL IN FLIGHT")
+			} else {
+				require.Contains(t, report.Results[0].Detail, "record rolled back")
+			}
+
+			_, err = store.Get(ctx, parentHash, fields.BlockIDs)
+			require.Equal(t, locked, err == nil, "master present")
+			require.Equal(t, locked, childRecordExists(t, client, store, parentHash, 1), "pagination record 1 present")
+			require.Equal(t, locked, childRecordExists(t, client, store, parentHash, 2), "pagination record 2 present")
+		})
+	}
 }
 
 // ?logging=true wraps the store in the storelogger. The stale-record check must see

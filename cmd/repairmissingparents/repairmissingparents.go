@@ -190,11 +190,17 @@ type Repairer struct {
 	// before the tool gives up and deletes nothing. It matches the store's own batcher
 	// wait, the longest the store can hold a queued write before committing it.
 	settleWait time.Duration
+	// settleGrace is how long a create that the store reported as ended is given before it
+	// is rolled back, so a write that was in doubt at the server has landed.
+	settleGrace time.Duration
 	// settlePoll is the interval between existence checks while a create settles.
 	settlePoll time.Duration
 }
 
-const defaultSettlePoll = 500 * time.Millisecond
+const (
+	defaultSettlePoll  = 500 * time.Millisecond
+	defaultSettleGrace = 10 * time.Second
+)
 
 // settleWaitFor mirrors the store's batcher wait: the batch policy's total timeout,
 // the overload retry budget and a grace period.
@@ -228,6 +234,7 @@ func NewRepairer(logger ulogger.Logger, tSettings *settings.Settings, store utxo
 
 		preserveBlocks: tSettings.UtxoStore.ParentPreservationBlocks,
 		settleWait:     settleWaitFor(tSettings),
+		settleGrace:    defaultSettleGrace,
 		settlePoll:     defaultSettlePoll,
 	}
 }
@@ -804,7 +811,7 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 
 		if utxo.IsCreateOutcomeUnknown(err) {
 			res.Outcome, res.Detail = OutcomeFailed, fmt.Sprintf("create: %v", err)
-			return r.rollbackUnknownCreate(ctx, res, len(p.tx.Outputs))
+			return r.rollbackUnknownCreate(ctx, res, len(p.tx.Outputs), createStillQueued(err))
 		}
 
 		return fail(OutcomeFailed, "create: %v", err)
@@ -951,25 +958,44 @@ func (r *Repairer) rollback(ctx context.Context, res Result, outputs int) Result
 	return res
 }
 
-// settleCreate waits until the create for parent has finished or settleWait has
-// passed. A create that returns an unknown outcome (a cancelled context, a
-// batcher-wait timeout) leaves its write queued in the store, which commits it later.
-// A paginated create writes its child records first and clears the master's creating
-// flag last, so the create is finished only when the master exists and the flag is
-// clear. A master that exists with the flag set is a create still in flight. It
-// returns whether the create finished and the last lookup error, if the last lookup
-// failed.
-func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (bool, error) {
+// createStillQueued reports whether a create that returned an unknown outcome may still be
+// waiting in the store's batcher. Only a caller that stopped waiting leaves one there: a
+// context error or the batcher-wait timeout. Any other unknown outcome is the result of a
+// create the store has ended, so nothing more is written for it.
+func createStillQueued(err error) bool {
+	return errors.IsContextError(err) || errors.Is(err, errors.ErrServiceUnavailable)
+}
+
+// settleCreate waits until the create for parent has finished or settleWait has passed.
+// A paginated create writes its child records first and clears the master's creating flag
+// last, so a create is finished when the master exists and the flag is clear.
+//
+// A queued create that has not reached that state may still write. One that the store has
+// ended can leave the flag set for good, or no master at all, so after settleGrace it
+// counts as finished as well, unless a creation lock shows that another attempt may be
+// writing the records. It returns whether the create finished and the last lookup error,
+// if the last lookup failed.
+func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash, queued bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.settleWait)
 	defer cancel()
 
 	ticker := time.NewTicker(r.settlePoll)
 	defer ticker.Stop()
 
+	start := time.Now()
+
 	for {
 		md, err := r.lookup(ctx, parent, fields.BlockIDs, fields.Creating)
 		if err == nil && md != nil && !md.Creating {
 			return true, nil
+		}
+
+		if err == nil && !queued && time.Since(start) >= r.settleGrace {
+			var locked bool
+
+			if locked, err = r.creationLocked(parent); err == nil && !locked {
+				return true, nil
+			}
 		}
 
 		select {
@@ -980,18 +1006,39 @@ func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (boo
 	}
 }
 
+// creationLocked reports whether the store's creation lock for parent is held. Only the
+// Aerospike store has one.
+func (r *Repairer) creationLocked(parent chainhash.Hash) (bool, error) {
+	ps, ok := r.paginated()
+	if !ok {
+		return false, nil
+	}
+
+	key, aErr := aerospike.NewKey(ps.GetNamespace(), ps.GetName(), uaerospike.CalculateKeySourceInternal(&parent, teranode_aerospike.LockRecordIndex))
+	if aErr != nil {
+		return false, errors.NewProcessingError("creation lock key for %s", parent.String(), aErr)
+	}
+
+	locked, aErr := ps.GetClient().Exists(util.GetAerospikeReadPolicy(r.settings), key)
+	if aErr != nil {
+		return false, errors.NewStorageError("check the creation lock of %s", parent.String(), aErr)
+	}
+
+	return locked, nil
+}
+
 // rollbackUnknownCreate rolls back a parent whose create returned with an unknown
-// outcome. It deletes nothing until the queued create has finished. A delete that runs
-// before the write lands finds nothing, and the record then appears afterwards with
-// every output unspent. A delete that runs while a paginated create is still writing
+// outcome. It deletes nothing until the create has finished (settleCreate). A delete that
+// runs before a queued write lands finds nothing, and the record then appears afterwards
+// with every output unspent. A delete that runs while a paginated create is still writing
 // its child records leaves child records that land after it, with their creating flag
 // cleared and every output unspent. When the create is not seen to finish inside
 // settleWait, the tool does not guess: it reports the create as in flight and leaves
 // the store alone. It confirms the record is gone before it reports a rollback.
-func (r *Repairer) rollbackUnknownCreate(ctx context.Context, res Result, outputs int) Result {
+func (r *Repairer) rollbackUnknownCreate(ctx context.Context, res Result, outputs int, queued bool) Result {
 	fmt.Fprintf(r.opts.Stdout, "create of %s has an unknown outcome; waiting up to %s for the write to finish\n", res.Parent.String(), r.settleWait)
 
-	finished, lookupErr := r.settleCreate(ctx, res.Parent)
+	finished, lookupErr := r.settleCreate(ctx, res.Parent, queued)
 	if !finished {
 		detail := "CREATE STILL IN FLIGHT, nothing deleted: the store may still write this record, with every output unspent; do not start the node, wait for the store to go quiet and rerun with --txids to check"
 		if lookupErr != nil {
