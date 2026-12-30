@@ -2,6 +2,7 @@ package servicemanager
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -731,6 +732,45 @@ func TestServiceManagerHealthHandler(t *testing.T) {
 		assert.Equal(t, http.StatusOK, status)
 		assert.Contains(t, response, `"status": "200"`)
 		assert.Contains(t, response, `"services": []`)
+	})
+
+	t.Run("quotes and newlines stay valid JSON", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			service string
+			details string
+		}{
+			{name: "plain-text details", service: "service1", details: "cannot reach \"kafka\"\nretrying"},
+			{name: "service name", service: `the "main" service`, details: "ok"},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				sm := NewServiceManager(ctx, ulogger.New("test", ulogger.WithWriter(io.Discard)))
+
+				service := NewMockService(tc.service)
+				service.SetHealthDetails(tc.details)
+				require.NoError(t, sm.AddService(tc.service, service))
+
+				_, response, err := sm.HealthHandler(ctx, false)
+				require.NoError(t, err)
+
+				var report struct {
+					Services []struct {
+						Service      string `json:"service"`
+						Dependencies []struct {
+							Message string `json:"message"`
+						} `json:"dependencies"`
+					} `json:"services"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(response), &report), response)
+				require.Len(t, report.Services, 1)
+				require.Equal(t, tc.service, report.Services[0].Service)
+				require.Len(t, report.Services[0].Dependencies, 1)
+				require.Equal(t, tc.details, report.Services[0].Dependencies[0].Message)
+			})
+		}
 	})
 
 	t.Run("json formatting", func(t *testing.T) {

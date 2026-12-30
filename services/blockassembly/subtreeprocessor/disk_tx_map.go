@@ -1298,8 +1298,6 @@ func (l *payloadLog) close() error {
 
 // closeGeneration closes a generation's log segments and removes its dirs.
 func closeGeneration(g *generation) error {
-	// Collect only non-nil errors: teranode errors.Join panics on a nil
-	// argument after a non-nil first one.
 	var errs []error
 
 	for i := range g.logs {

@@ -8677,10 +8677,6 @@ func (stp *SubtreeProcessor) closeRetiredDiskTxMaps() {
 		closeErr := retired.Close()
 		takeErr := retired.TakeErr()
 
-		// errors.Join here (not a []error slice) so build the argument list
-		// ourselves, skipping nils: teranode/errors.Join calls Error() on
-		// every argument after the first once the first is a non-nil *Error,
-		// without a nil check, and panics if one of them is a nil error.
 		var errs []error
 		if takeErr != nil {
 			errs = append(errs, takeErr)

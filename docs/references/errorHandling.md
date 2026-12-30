@@ -624,7 +624,7 @@ When a Teranode service receives a gRPC error, it needs to convert it back into 
 **Key Implementation Details**:
 
 ```go
-func UnwrapGRPC(err error) *Error {
+func UnwrapGRPC(err error) error {
     if err == nil {
         return nil
     }
@@ -657,7 +657,7 @@ func UnwrapGRPC(err error) *Error {
         }
 
         var customDetails TError
-        if err = anypb.UnmarshalTo(detailAny, &customDetails, proto.UnmarshalOptions{}); err == nil {
+        if unmarshalErr := anypb.UnmarshalTo(detailAny, &customDetails, proto.UnmarshalOptions{}); unmarshalErr == nil {
             // Create error with code and message
             currErr = New(customDetails.Code, customDetails.Message)
 
@@ -682,6 +682,14 @@ func UnwrapGRPC(err error) *Error {
             }
 
             prevErr = currErr
+        }
+    }
+
+    // No detail held a TError: the call still failed, so never return nil
+    if currErr == nil {
+        return &Error{
+            code:    ERR_ERROR,
+            message: err.Error(),
         }
     }
 
@@ -1146,7 +1154,7 @@ Error categories are determined by error code ranges:
 
 ##### Join(errs ...error) error
 
-Combines multiple errors into a single error. If the first error is a Teranode `*Error`, subsequent errors are chained as wrapped errors:
+Combines multiple errors into a single error. Nil arguments are ignored. If the first non-nil error is a Teranode `*Error`, subsequent errors are chained as wrapped errors:
 
 ```go
 err1 := doOperation1()

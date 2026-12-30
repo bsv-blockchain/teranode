@@ -905,7 +905,6 @@ func (s *Store) SetMinedMultiWithExpressions(ctx context.Context, hashes []*chai
 	// otherwise skips the Locked=false op. Done here, outside the result processor,
 	// so the processor performs no follow-up I/O and stays unit-testable.
 	if clearErr := s.applyLockClearWork(ctx, work); clearErr != nil {
-		// errors.Join(nil, clearErr) would flatten clearErr into a plain error and drop its code.
 		if err == nil {
 			err = clearErr
 		} else {
@@ -1221,8 +1220,7 @@ func expressionsLockClearItem(hash *chainhash.Hash, state SetMinedState, master 
 	return item
 }
 
-// joinRecordErr adds err to errs. The first error is kept as it is, because errors.Join(nil, err)
-// would flatten it to its text and drop its code, which callers match with errors.Is.
+// joinRecordErr adds err to errs. The first error is returned as it is.
 func joinRecordErr(errs, err error) error {
 	if errs == nil {
 		return err

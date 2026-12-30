@@ -17,6 +17,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/jsontext"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -379,10 +380,10 @@ func (sm *ServiceManager) HealthHandler(ctx context.Context, checkLiveness bool)
 		}
 
 		if !json.Valid([]byte(details)) {
-			details = fmt.Sprintf(`{"message": "%s"}`, details)
+			details = fmt.Sprintf(`{"message": %s}`, jsontext.Quote(details))
 		}
 
-		jsonStr := fmt.Sprintf(`{"service": "%s","status": "%d","dependencies": [%s]}`, service.name, status, details)
+		jsonStr := fmt.Sprintf(`{"service": %s,"status": "%d","dependencies": [%s]}`, jsontext.Quote(service.name), status, details)
 
 		msgs = append(msgs, jsonStr)
 	}

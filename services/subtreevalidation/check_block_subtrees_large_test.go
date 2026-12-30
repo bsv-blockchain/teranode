@@ -249,7 +249,7 @@ func runLargeBlockTest(t *testing.T) {
 	elapsed := runWithProfiling(t, profileDir, profileName, func() {
 		server.logger = ulogger.New("CheckBlockSubtreesLargeBlockTest", ulogger.WithLevel("info"))
 		_, err := server.CheckBlockSubtrees(t.Context(), request)
-		require.NoError(t, err, errors.UnwrapGRPC(err).Error())
+		require.NoError(t, errors.UnwrapGRPC(err))
 		server.logger = ulogger.TestLogger{}
 	})
 

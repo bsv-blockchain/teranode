@@ -17,14 +17,15 @@ type MockService struct {
 	mu   sync.Mutex
 
 	// Configuration for different phases
-	initDelay    time.Duration
-	initError    error
-	startDelay   time.Duration
-	startError   error
-	stopDelay    time.Duration
-	stopError    error
-	healthStatus int
-	healthError  error
+	initDelay     time.Duration
+	initError     error
+	startDelay    time.Duration
+	startError    error
+	stopDelay     time.Duration
+	stopError     error
+	healthStatus  int
+	healthError   error
+	healthDetails string
 
 	// State tracking
 	initCalled  bool
@@ -41,11 +42,12 @@ type MockService struct {
 // NewMockService creates a new mock service with the given name.
 func NewMockService(name string) *MockService {
 	return &MockService{
-		name:         name,
-		healthStatus: http.StatusOK,
-		blockInit:    make(chan struct{}),
-		blockStart:   make(chan struct{}),
-		blockStop:    make(chan struct{}),
+		name:          name,
+		healthStatus:  http.StatusOK,
+		healthDetails: `"healthy"`,
+		blockInit:     make(chan struct{}),
+		blockStart:    make(chan struct{}),
+		blockStop:     make(chan struct{}),
 	}
 }
 
@@ -79,6 +81,13 @@ func (m *MockService) SetHealthBehavior(status int, err error) {
 	defer m.mu.Unlock()
 	m.healthStatus = status
 	m.healthError = err
+}
+
+// SetHealthDetails configures the details the Health method returns.
+func (m *MockService) SetHealthDetails(details string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.healthDetails = details
 }
 
 // BlockInit blocks the Init method until UnblockInit is called.
@@ -213,7 +222,7 @@ func (m *MockService) Health(context.Context, bool) (int, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.healthStatus, `"healthy"`, m.healthError
+	return m.healthStatus, m.healthDetails, m.healthError
 }
 
 // WasCalled returns whether each method was called.

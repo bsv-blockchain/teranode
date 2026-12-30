@@ -1241,7 +1241,8 @@ func TestProcessTransaction_NonFinalGRPCStatus(t *testing.T) {
 
 	// The reconstructed public error carries only the allowlisted code+message,
 	// with no wrapped chain and no data.
-	unwrapped := errors.UnwrapGRPC(err)
+	var unwrapped *errors.Error
+	require.True(t, errors.As(errors.UnwrapGRPC(err), &unwrapped))
 	require.NotNil(t, unwrapped)
 	require.Equal(t, errors.ERR_TX_LOCK_TIME, unwrapped.Code())
 	require.Equal(t, nonFinalMsg, unwrapped.Message())

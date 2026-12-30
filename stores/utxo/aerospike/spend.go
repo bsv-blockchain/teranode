@@ -208,8 +208,7 @@ func (s *Store) IncrementSpentRecordsMulti(ctx context.Context, txids []*chainha
 		return errors.NewStorageError("[IncrementSpentRecordsMulti] error in aerospike batch", err)
 	}
 
-	// Inspect per-record errors. The first error is assigned, not joined: errors.Join(nil, err)
-	// would drop the error's code.
+	// Inspect per-record errors.
 	var aggErr error
 
 	addErr := func(err error) {

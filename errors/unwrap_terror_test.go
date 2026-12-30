@@ -34,7 +34,7 @@ func TestUnwrapTError_RebuildsTheChainInOrder(t *testing.T) {
 		NewTxInvalidError("GoBDK fail to ValidateTransaction",
 			New(ERR_TX_INVALID, "bad-txns-inputs-duplicate")))
 
-	got := UnwrapTError(Wrap(original))
+	got := asConcreteError(t, UnwrapTError(Wrap(original)))
 	require.NotNil(t, got)
 
 	codes, messages := links(t, got)
@@ -56,8 +56,8 @@ func TestUnwrapTError_AgreesWithTheGRPCRoute(t *testing.T) {
 	original := NewServiceError("[RevalidateBlock][%s] failed block re-validation", "0abc",
 		NewBlockInvalidError("[ValidateBlock][0abc] bad-blk-length"))
 
-	viaTError := UnwrapTError(Wrap(original))
-	viaGRPC := UnwrapGRPC(WrapGRPC(original))
+	viaTError := asConcreteError(t, UnwrapTError(Wrap(original)))
+	viaGRPC := asConcreteError(t, UnwrapGRPC(WrapGRPC(original)))
 
 	tCodes, tMessages := links(t, viaTError)
 	gCodes, gMessages := links(t, viaGRPC)
@@ -69,12 +69,12 @@ func TestUnwrapTError_AgreesWithTheGRPCRoute(t *testing.T) {
 func TestUnwrapTError_KeepsAPercentInAMessage(t *testing.T) {
 	// The message is data, not a format string. A producer's text containing a
 	// verb must come back as written.
-	got := UnwrapTError(&TError{Code: ERR_TX_POLICY, Message: "fee rate 50% below minimum %s"})
+	got := asConcreteError(t, UnwrapTError(&TError{Code: ERR_TX_POLICY, Message: "fee rate 50% below minimum %s"}))
 	require.NotNil(t, got)
 	require.Equal(t, "fee rate 50% below minimum %s", got.Message())
 }
 
 func TestUnwrapTError_NilAndEmptyAreNil(t *testing.T) {
-	require.Nil(t, UnwrapTError(nil))
-	require.Nil(t, UnwrapTError(&TError{}), "an empty TError is how the batch response says 'no error'")
+	require.NoError(t, UnwrapTError(nil))
+	require.NoError(t, UnwrapTError(&TError{}), "an empty TError is how the batch response says 'no error'")
 }
