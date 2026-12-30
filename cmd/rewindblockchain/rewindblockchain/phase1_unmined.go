@@ -82,17 +82,16 @@ func (e *env) processCleanupBatch(ctx context.Context, pf *preflightResult, batc
 			continue
 		}
 
-		acted, err := e.deleteTxWithParents(ctx, &rec.Hash, pf, collector)
+		count, err := e.deleteTxWithParents(ctx, &rec.Hash, pf, collector, mode == iteratorModeConflicting)
+		switch mode {
+		case iteratorModeUnmined:
+			e.stats.UnminedPurged += count
+		case iteratorModeConflicting:
+			e.stats.ConflictingPurged += count
+		}
+
 		if err != nil {
 			return err
-		}
-		if acted {
-			switch mode {
-			case iteratorModeUnmined:
-				e.stats.UnminedPurged++
-			case iteratorModeConflicting:
-				e.stats.ConflictingPurged++
-			}
 		}
 	}
 

@@ -393,6 +393,12 @@ var unspendLaneSQL = laneStatement(unspendSQL,
 	"WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END\n      FROM won t", "WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END,\n           t.lane_position\n      FROM won t",
 )
 
+var _ utxo.OutpointUnspender = (*Store)(nil)
+
+// UnspendsByOutpoint implements utxo.OutpointUnspender: a restore is located by outpoint and spender
+// (newUnspendRequest), and the UTXO hash is not read.
+func (s *Store) UnspendsByOutpoint() bool { return true }
+
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
 type unspendRequest struct {
 	ukeys      [][16]byte

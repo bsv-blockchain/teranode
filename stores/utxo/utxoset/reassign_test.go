@@ -272,6 +272,24 @@ func TestReAssignedUTXOIsNotDecoratedFromItsOldOutput(t *testing.T) {
 	require.NoError(t, s.PreviousOutputsDecorate(ctx, plain))
 	require.Equal(t, uint64(7_000), plain.Inputs[0].PreviousTxSatoshis)
 	require.NotNil(t, plain.Inputs[0].PreviousTxScript)
+
+	// Once the new owner has spent it, its undo copy still holds the confiscated output.
+	spendHeight := 100 + uint32(tSettings.UtxoStore.ReAssignedUtxoSpendableAfterBlocks)
+	require.NoError(t, s.SetBlockHeight(spendHeight))
+
+	child.Inputs[0].PreviousTxScript = newOwnerScript(t)
+	child.Inputs[0].PreviousTxSatoshis = 5_000
+	_, err = spendOnly(ctx, s, child, spendHeight)
+	require.NoError(t, err)
+
+	child.Inputs[0].PreviousTxScript = nil
+	child.Inputs[0].PreviousTxSatoshis = 0
+
+	err = s.PreviousOutputsDecorate(ctx, child)
+	require.ErrorContains(t, err, "reassigned")
+	require.False(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.Nil(t, child.Inputs[0].PreviousTxScript, "the confiscated output must not be written onto the input")
+	require.Zero(t, child.Inputs[0].PreviousTxSatoshis)
 }
 
 // TestReAssignedUTXOCannotBeSpentOutpointOnly pins the interaction between two exemptions that
