@@ -54,6 +54,19 @@ type Data struct {
 	// IsCoinbase indicates if this is a coinbase transaction
 	IsCoinbase bool `json:"isCoinbase"`
 
+	// Finalizing marks a creating record whose finalize has begun to clear its pagination children.
+	// Every input of its attempt was spent before the mark was written, and no rollback may claim the
+	// record from then on, so recovery only completes the finalize. Not part of the serialized form.
+	// It is declared here, beside IsCoinbase, because it fits in the padding before LockTime: with
+	// the other flags below it would add eight bytes to this struct. TestDataSize holds the size.
+	Finalizing bool `json:"finalizing,omitempty"`
+
+	// MarkOwed marks a creating record whose transaction is in a block of the longest chain. The mark
+	// that clears unminedSince was asked for it while it was creating, and waits until the record is
+	// complete. No rollback may claim the record, and it is not announced to block assembly. Not part
+	// of the serialized form. It sits in the same padding as Finalizing.
+	MarkOwed bool `json:"markOwed,omitempty"`
+
 	// LockTime is the block height or timestamp until which this transaction is locked.
 	// This can differ from the transaction's own locktime, especially for coinbase transactions.
 	LockTime uint32 `json:"lockTime"`
@@ -63,9 +76,13 @@ type Data struct {
 	// When 0, it indicates the transaction has been mined on the longest chain.
 	UnminedSince uint32 `json:"unminedSince"`
 
-	// CreatedAt is the wall-clock time (Unix milliseconds) when the tx record was
-	// first inserted into the UTXO store. Set once at Create and never updated.
-	// Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
+	// CreatedAt is when the tx record was first inserted into the UTXO store, in Unix
+	// milliseconds on the clock of the pod that wrote it. Set once at Create and never
+	// updated. A record the validator created singly on a store that honours
+	// utxo.WithCreatedAfter (Aerospike, utxoset) is stamped after every parent the validator
+	// read, so it can run ahead of the wall clock by that parent's lead. Other writers
+	// (SpendAndCreateMulti on the block path, quick validate, reorg restores) stamp with the
+	// local clock only, so readers must not assume a child is later than its parents. Used by ReverseProcessConflicting as the "first-seen mempool spender" hint
 	// — the lowest-CreatedAt entry in parent.ConflictingChildren is the original
 	// canonical spender that an earlier ProcessConflicting demoted.
 	CreatedAt int64 `json:"createdAt,omitempty"`
@@ -125,6 +142,23 @@ type Data struct {
 	// When true, the transaction is incomplete and should trigger re-processing for auto-recovery
 	Creating bool `json:"creating"`
 
+	// RollingBack marks a creating record whose create-first transition is being undone: its
+	// spends are being reversed and the record deleted. Only the rollback owner may complete
+	// it, so finalize and roll-forward refuse a record in this state. Always accompanies Creating.
+	RollingBack bool `json:"rollingBack"`
+
+	// Hold marks the placeholder a rolled-back create-first attempt leaves for its txid. It carries no
+	// transaction data. Always accompanies Creating and RollingBack. Not part of the serialized form.
+	Hold bool `json:"hold,omitempty"`
+
+	// Reversed marks a rolling back record whose spends have all been reversed, so the rollback can
+	// be finished without the transaction data. Not part of the serialized form.
+	Reversed bool `json:"reversed,omitempty"`
+
+	// Attempt is the token of the create-first attempt that wrote a creating record. It is nil for a
+	// record that is not creating or that no create-first attempt wrote. Not part of the serialized form.
+	Attempt []byte `json:"attempt,omitempty"`
+
 	// ConflictingChildren contains the transaction IDs of all transactions that tried to spend this conflicting transaction
 	ConflictingChildren []chainhash.Hash `json:"conflictingChildren"`
 
@@ -139,7 +173,7 @@ type Data struct {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -163,6 +197,8 @@ func NewMetaDataFromBytes(dataBytes []byte, d *Data) (err error) {
 	d.Conflicting = (dataBytes[16] & 0b100) == 0b100
 	d.Locked = (dataBytes[16] & 0b1000) == 0b1000
 	d.InBlock = (dataBytes[16] & 0b10000) == 0b10000
+	d.Creating = (dataBytes[16] & 0b100000) == 0b100000
+	d.RollingBack = (dataBytes[16] & 0b1000000) == 0b1000000
 
 	d.TxInpoints, err = subtree.NewTxInpointsFromBytes(dataBytes[17:])
 
@@ -176,7 +212,7 @@ func NewMetaDataFromBytes(dataBytes []byte, d *Data) (err error) {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -211,6 +247,8 @@ func NewDataFromBytes(dataBytes []byte) (d *Data, err error) {
 	d.Conflicting = dataBytes[16]&0b100 == 0b100
 	d.Locked = dataBytes[16]&0b1000 == 0b1000
 	d.InBlock = dataBytes[16]&0b10000 == 0b10000
+	d.Creating = dataBytes[16]&0b100000 == 0b100000
+	d.RollingBack = dataBytes[16]&0b1000000 == 0b1000000
 
 	buf := bytes.NewReader(dataBytes[17:])
 
@@ -298,7 +336,7 @@ func (d *Data) TxIsSerializable() bool {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -336,6 +374,14 @@ func (d *Data) Bytes() ([]byte, error) {
 		buf[16] |= 0b10000
 	}
 
+	if d.Creating {
+		buf[16] |= 0b100000
+	}
+
+	if d.RollingBack {
+		buf[16] |= 0b1000000
+	}
+
 	txInpointsBytes, err := d.TxInpoints.Serialize()
 	if err != nil {
 		return nil, err
@@ -365,7 +411,7 @@ func (d *Data) Bytes() ([]byte, error) {
 // The binary format is as follows:
 //   - [0:8]   - 8 bytes for Fee (uint64, little-endian)
 //   - [8:16]  - 8 bytes for SizeInBytes (uint64, little-endian)
-//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock)
+//   - [16]    - 1 byte for flags (bit 0: IsCoinbase, bit 1: Frozen, bit 2: Conflicting, bit 3: Locked, bit 4: InBlock, bit 5: Creating, bit 6: RollingBack)
 //   - [17:21] - 4 bytes for number of ParentTxHashes (uint32, little-endian)
 //   - [21+]   - 32 bytes for each ParentTxHash, then per parent a 4-byte
 //     vout-count followed by 4 bytes per vout (uint32, little-endian)
@@ -435,6 +481,14 @@ func (d *Data) MetaBytesInto(dst []byte) ([]byte, error) {
 
 	if d.InBlock {
 		buf[16] |= 0b10000
+	}
+
+	if d.Creating {
+		buf[16] |= 0b100000
+	}
+
+	if d.RollingBack {
+		buf[16] |= 0b1000000
 	}
 
 	buf = append(buf, txInpointsBytes...)

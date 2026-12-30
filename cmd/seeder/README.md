@@ -33,9 +33,11 @@ to 29 stay within. A frame with a larger window is refused when the decoder
 reaches it; past the first piece, that stops the import part-way.
 
 The checksum sidecar stays `<hash>.utxo-set.sha256` and covers the uncompressed
-bytes. For a compressed set it is read before the import and checked in the
-import pass itself, not by a separate read first: a mismatch fails the seed
-after the last record and before `lastProcessed.dat` is written. A run that does
+bytes. For a compressed set it is read before the import and checked in each
+import pass: a mismatch there fails the seed after the last record and before
+`lastProcessed.dat` is written. At `utxostore_laneMigration` `shadow` and
+`lanes`, the read that counts the records before the import checks it first, and
+a mismatch there stops the seed before it stores a record. A run that does
 not import (the import is already complete, or `-recover-checkpoint`) reads the
 set through the hash instead, when the sidecar is present and `-skipChecksum` is
 not set.

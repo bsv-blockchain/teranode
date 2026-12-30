@@ -407,7 +407,7 @@ func (s *Store) netBelow(ctx context.Context, txs []*bt.Tx, list *utxo.SpendAndC
 // the store unmined.
 const identityHeldSQL = `
 SELECT t.txid FROM unnest($1::smallint[], $2::bytea[]) AS t(leaf, txid)
- WHERE EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid)`
+ WHERE EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid OFFSET 0)`
 
 // identityHeld reads the identity rows of txids through q: the pool for the first probe, and a
 // chunk's database transaction for the read under the chunk's locks.
@@ -452,7 +452,7 @@ func (s *Store) identityHeld(ctx context.Context, q querier, txids []chainhash.H
 const nettedOwnSpentSQL = `
 DELETE FROM utxo u USING unnest($1::smallint[], $2::uuid[], $3::bytea[]) AS k(leaf, ukey, txid)
  WHERE u.leaf = k.leaf
-   AND u.ukey = k.ukey
+   AND u.ukey >= k.ukey AND u.ukey <= k.ukey
    AND u.txid = k.txid`
 
 // nettedOwnSpentLaneSQL is nettedOwnSpentSQL returning the txid and packed key of each deleted coin
@@ -496,7 +496,7 @@ WITH k AS (
 )
 DELETE FROM utxo u USING k
  WHERE u.leaf           = k.leaf
-   AND u.ukey           = k.ukey
+   AND u.ukey           >= k.ukey AND u.ukey <= k.ukey
    AND u.txid           = k.txid
    AND (u.flags & k.mask) < 1
    AND u.spendable_from <= k.spent_height

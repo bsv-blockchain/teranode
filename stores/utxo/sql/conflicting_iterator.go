@@ -11,7 +11,9 @@ import (
 // GetConflictingTxIterator returns an iterator over transactions currently
 // marked conflicting=true. The iterator reuses the unminedTxIterator machinery
 // (same row-to-UnminedTransaction mapping) but flips the filter.
-func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
+func (s *Store) GetConflictingTxIterator() (_ utxo.UnminedTxIterator, err error) {
+	defer wrapDriverFault(&err)
+
 	return newConflictingTxIterator(s)
 }
 
@@ -50,7 +52,9 @@ func newConflictingTxIterator(store *Store) (*unminedTxIterator, error) {
 // with no error, until that index is known to be valid (on PostgreSQL it is
 // built in the background), so block validation falls back instead of scanning
 // the table on every block.
-func (s *Store) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+func (s *Store) ConflictingTxHashes(ctx context.Context) (_ []chainhash.Hash, _ bool, err error) {
+	defer wrapDriverFault(&err)
+
 	if !s.conflictingIndexReady.Load() {
 		return nil, false, nil
 	}

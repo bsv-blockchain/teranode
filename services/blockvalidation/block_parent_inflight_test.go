@@ -414,6 +414,8 @@ func TestProcessBlockFoundChannel_DuplicateOfInFlightBlockNotMarked(t *testing.T
 // the queue and then releases its slot; a reader checking the queue and then the slot without
 // holding the slot state could miss it in between and release the child to catchup.
 func TestIsWaiting_ParentVisibleAcrossRequeueHandoff(t *testing.T) {
+	t.Parallel()
+
 	initPrometheusMetrics()
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.BlockValidation.MaxParallelForks = 4
@@ -981,6 +983,8 @@ func TestRunOncePerBlock_HoldsChildrenThroughTakeover(t *testing.T) {
 // TestIsValidating_ContinuousThroughCountedWaiter checks that a parent stays in flight while an
 // active attempt gives way to a counted waiter, including the interval with no map entry.
 func TestIsValidating_ContinuousThroughCountedWaiter(t *testing.T) {
+	t.Parallel()
+
 	parent := &chainhash.Hash{7}
 	bv := &BlockValidation{blocksCurrentlyValidating: txmap.NewSyncedMap[chainhash.Hash, *validationResult]()}
 	current := &validationResult{done: make(chan struct{})}

@@ -92,10 +92,11 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
-	// A copy of the chain parameters with the usual 100-block settle depth, so b1 stays a row.
+	// A lane depth of 100, the coinbase maturity above the test retention of 10, so b1 stays a row.
 	params := *tSettings.ChainCfgParams
 	params.CoinbaseMaturity = 100
 	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.AllowRetentionBelowReorgDepth = false
 
 	chain, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
 	require.NoError(t, err)
@@ -176,7 +177,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	// No block IDs from the caller: judged on the main chain, which holds b1, so the row agrees.
 	before := subtreeAlreadyMined(t, lanereader.KindAgree, "row")
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.NoError(t, err)
 	require.Equal(t, before+1, subtreeAlreadyMined(t, lanereader.KindAgree, "row"))
 	require.Equal(t, 1, records.laneReads, "the position is read from the store once, before the check")
@@ -184,7 +185,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	// The caller's chain is only b2: b1 is off it for both answers, so they agree with no row.
 	before = subtreeAlreadyMined(t, lanereader.KindAgree, "none")
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{b2: true}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{b2: true}, nil, validator.ProcessOptions())
 	require.NoError(t, err, "b1 is not on the caller's chain, so the transaction is not already mined there")
 	require.Equal(t, before+1, subtreeAlreadyMined(t, lanereader.KindAgree, "none"))
 
@@ -192,7 +193,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	// shadow has compared it first.
 	before = subtreeAlreadyMined(t, lanereader.KindAgree, "row")
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{b1: true, b2: true}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{b1: true, b2: true}, nil, validator.ProcessOptions())
 	require.ErrorIs(t, err, errors.ErrTxInvalid)
 	require.Equal(t, before+1, subtreeAlreadyMined(t, lanereader.KindAgree, "row"), "compared before the rejection")
 
@@ -201,7 +202,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	reads := records.laneReads
 	server.validatorClient = &metaValidator{md: &meta.Data{}}
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.NoError(t, err)
 	require.Equal(t, reads, records.laneReads)
 
@@ -213,7 +214,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	unstored := tx.Clone()
 	unstored.Outputs[0].Satoshis = 999
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, unstored, 3, map[uint32]bool{}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, unstored, 3, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.ErrorIs(t, err, errors.ErrProcessing)
 	require.ErrorContains(t, err, "lane position not read")
 
@@ -231,7 +232,7 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 
 	refusals := lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
 
-	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, noPosition, 3, map[uint32]bool{}, validator.ProcessOptions())
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, noPosition, 3, map[uint32]bool{}, nil, validator.ProcessOptions())
 	require.ErrorIs(t, err, errors.ErrProcessing)
 	require.InDelta(t, refusals+1, lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0)
 }

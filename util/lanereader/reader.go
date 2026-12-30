@@ -10,7 +10,7 @@
 // The Reader builds its index at start from the floors the blockchain database holds (build): per
 // lane the newest stored floor whose anchor is an ancestor of the tip, then it walks the chain down
 // from the tip to the lowest of those anchors, at least two days, holding the rows of the blocks
-// above the settle depth and folding every deeper block's rows straight into the floors, so the
+// above the fold depth (settings.LaneDepth) and folding every deeper block's rows straight into the floors, so the
 // floors it holds rest on stored floors and rows alone. A lane with no valid floor, or a start with
 // no stored floor at all, sends the walk to genesis, folding every row of the chain. The older rows
 // of the chain ending above a stored floor send the walk down to their blocks. Then it follows the
@@ -22,7 +22,7 @@
 // between the header read and the row read, or after it was loaded, keeps its rows in use until the
 // next tip move, and is then off the main chain (counted off_chain where a height names it) until
 // the floors pass it; a rewind runs with the node stopped. A reorg moves the tip to the new chain;
-// one deeper than the settle depth, past rows already folded into the floors, builds the index
+// one deeper than the fold depth, past rows already folded into the floors, builds the index
 // again from the stored floors, and a new tip beyond the walk's reach builds it again from the
 // index's own floors when the new chain holds its anchor. The follower reads the best block one second after each step finishes, so
 // while it is idle it is about a second behind; during a load of many blocks or a rebuild, readers
@@ -47,8 +47,8 @@ import (
 
 const (
 	// startBlocks is how many main-chain blocks a build walks at least: two days, so the index
-	// knows as many folded blocks as a reader always has. The rows of those 100 or more deep fold
-	// straight into the floors.
+	// knows as many folded blocks as a reader always has. The rows of those at least the fold depth
+	// deep fold straight into the floors.
 	startBlocks = 288
 
 	// buildBatch is how many headers one step of a build's walk reads, and buildChunk how many
@@ -98,9 +98,11 @@ type Source interface {
 
 // Reader is one process's index of the lane map and the counts of its answers.
 type Reader struct {
-	logger      ulogger.Logger
-	source      Source
-	settleDepth uint32
+	logger ulogger.Logger
+	source Source
+	// foldDepth is the lane depth (settings.LaneDepth): how deep the index folds a block, how long a
+	// side index lives, and the depth at which PruneJudge calls a row's block settled.
+	foldDepth uint32
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -117,7 +119,7 @@ type Reader struct {
 
 	// side is the index of a chain the main index's floors do not hold, a fork that joins the main
 	// chain below its anchor, built for block validation from the stored floors valid on that chain
-	// (fallbackView). One is kept, under the load token, until the main tip is the settle depth past
+	// (fallbackView). One is kept, under the load token, until the main tip is the fold depth past
 	// the tip it was built at.
 	side *sideIndex
 	// loading holds one token while a load runs, so the follower and block validation do not
@@ -138,10 +140,14 @@ type Reader struct {
 
 	// minedPending is the best block while today's mined write of it (setMined) has not finished,
 	// nil otherwise (KindMinedPending). It counts only until its deadline, so a write that failed
-	// stops counting even if the follower cannot read again. now is the clock, a field so a test
-	// can move it.
+	// stops counting even if the follower cannot read again. At lanes (minedWriteStopped) it is
+	// always nil. now is the clock, a field so a test can move it.
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
+	// minedWriteStopped is set once, before the Reader is published, when the node runs at
+	// utxostore_laneMigration lanes: the mined write has stopped, so no block's write is pending and
+	// nothing compares an answer with today's. A Reader built without it behaves as at shadow.
+	minedWriteStopped bool
 
 	// rowsDue are loaded blocks with no rows that may still get some (waitsForRows), by ID with their
 	// hash: ones whose mined_set was false when loaded, since the mined step inserts a block's rows
@@ -184,12 +190,13 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 		return nil
 	}
 
-	settleDepth := uint32(lane.DefaultSettleDepth)
-	if tSettings.ChainCfgParams != nil && tSettings.ChainCfgParams.CoinbaseMaturity > 0 {
-		settleDepth = uint32(tSettings.ChainCfgParams.CoinbaseMaturity)
+	r := newReader(logger, nil, tSettings.LaneDepth())
+	r.minedWriteStopped = tSettings.UtxoStore.LaneMigration.StopsMinedWrites()
+
+	if warning := tSettings.LaneDepthLowered(); warning != "" && logger != nil {
+		logger.Warnf("[lanereader] %s", warning)
 	}
 
-	r := newReader(logger, nil, settleDepth)
 	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
 	context.AfterFunc(ctx, r.over.Close)
 	current.Store(r)
@@ -219,23 +226,33 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 }
 
 // InstallIndex makes a Reader over idx, which the caller keeps current, the process's Reader, and
-// returns it. It follows no chain. Tests of the readers in other packages use it to judge against an
-// index they built; Start at off removes it.
-func InstallIndex(logger ulogger.Logger, idx *lane.Index, settleDepth uint32) *Reader {
-	r := newReader(logger, nil, settleDepth)
+// returns it, at idx's fold depth. It follows no chain. Tests of the readers in other packages use it
+// to judge against an index they built; Start at off removes it.
+func InstallIndex(logger ulogger.Logger, idx *lane.Index) *Reader {
+	r := newReader(logger, nil, idx.FoldDepth())
 	r.idx.Store(idx)
 	current.Store(r)
 
 	return r
 }
 
-func newReader(logger ulogger.Logger, source Source, settleDepth uint32) *Reader {
+func newReader(logger ulogger.Logger, source Source, foldDepth uint32) *Reader {
 	initMetrics()
 
-	r := &Reader{logger: logger, source: source, settleDepth: settleDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
-	r.idx.Store(lane.NewIndex(settleDepth))
+	r := &Reader{logger: logger, source: source, foldDepth: foldDepth, startBlocks: startBlocks, maxWalk: maxWalk, walkBatch: walkBatch, buildBatch: buildBatch, buildChunk: buildChunk, loading: make(chan struct{}, 1), now: time.Now}
+	r.idx.Store(lane.NewIndex(foldDepth))
 
 	return r
+}
+
+// FoldDepth is the lane depth the Reader runs at (settings.LaneDepth): the depth its index folds
+// at and PruneJudge's depth. 0 on a nil Reader.
+func (r *Reader) FoldDepth() uint32 {
+	if r == nil {
+		return 0
+	}
+
+	return r.foldDepth
 }
 
 // Snapshot is the index's newest snapshot, nil until it has loaded its first tip.
@@ -292,6 +309,60 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	return true, ""
 }
 
+// JudgeTaken answers whether lane position pos is taken on view, a chain of snap, for a caller
+// that must not act on a guess. judged is false when the index cannot tell: no snapshot or view, an
+// invalid position, an unread spilled row, a view whose floors or older blocks are not known, a
+// view given as a set of block IDs, which its caller may have cut to a window, a position below
+// what the index holds, or a block of the view whose rows have not come.
+func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	if snap == nil || view == nil || !lane.Valid(pos) {
+		return false, false
+	}
+
+	a := view.Lookup(pos)
+
+	switch {
+	case a.Mined:
+		return true, true
+	case a.Via == lane.ViaUnread,
+		view.Disconnected(),
+		view.IDSet(),
+		view.HasBlocksWithoutRows(),
+		!view.FloorValid() && snap.AnchorHeight() > 0,
+		snap.BeforeStart(pos):
+		return false, false
+	}
+
+	return false, true
+}
+
+// judgeTakenFirst is JudgeTakenWait's first answer; a test replaces it to land a row between that
+// answer and the check of whether to wait.
+var judgeTakenFirst = JudgeTaken
+
+// JudgeTakenWait is JudgeTaken for a caller that may wait, such as a one-shot command: while pos
+// needs a spilled row the lookup queued (ViaUnread), it waits for the queued reads and asks again,
+// at most three times, and stops early when ctx ends. A row that landed since the first answer is
+// asked about once more, without a wait.
+func (r *Reader) JudgeTakenWait(ctx context.Context, snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
+	taken, judged = judgeTakenFirst(snap, view, pos)
+
+	for i := 0; i < 3 && !judged && r != nil && r.over != nil && view != nil; i++ {
+		unread := view.Lookup(pos).Via == lane.ViaUnread
+		if unread && r.over.Wait(ctx) != nil {
+			break
+		}
+
+		taken, judged = JudgeTaken(snap, view, pos)
+
+		if !unread {
+			break
+		}
+	}
+
+	return taken, judged
+}
+
 // MinedOnMainChainWait is MinedOnMainChain for a caller that may wait, such as a one-shot command
 // whose index starts with nothing cached: while pos answers "not_loaded", it waits for the reads the
 // lookup queued and asks again, at most three times, and stops early when ctx ends.
@@ -307,6 +378,116 @@ func (r *Reader) MinedOnMainChainWait(ctx context.Context, pos uint64) (mined bo
 	}
 
 	return mined, reason
+}
+
+// Placement is where a lane position was mined on one chain, as a reader at utxostore_laneMigration
+// lanes needs it: the mined write has stopped there, so a record mined since the switch lists no
+// block, and the lane rows are the only record of where it was mined.
+type Placement struct {
+	// Mined is set when a block of the chain took the position, by a row or below its lane's floor.
+	Mined bool
+	// BlockID and Height name the block whose row took the position. Both are zero for a floor
+	// answer, which names no block.
+	BlockID uint32
+	Height  uint32
+	// Settled is set for a floor answer: a main-chain block at or below AnchorHeight, at least the
+	// fold depth deep, took the position.
+	Settled      bool
+	AnchorHeight uint32
+	// Rowless is set, on the main chain with Mined false, while a main-chain block is held without
+	// rows: its mined step has not inserted them yet, and it may have taken the position.
+	Rowless bool
+	// Unjudged names why the index cannot say, as a reader kind (not_ready, no_position,
+	// not_loaded); empty when it can. Mined is then false. A caller deciding a verdict treats it as an
+	// error; the validator's locked-and-unmined test reads it as unmined.
+	Unjudged string
+}
+
+// PlaceOnMain answers where the main chain mined lane position pos, from the newest snapshot. It
+// never waits for a load: it is one lookup, for callers on a transaction's hot path.
+func (r *Reader) PlaceOnMain(pos uint64) Placement {
+	p := r.place(r.MainView(), pos)
+
+	if !p.Mined && p.Unjudged == "" {
+		p.Rowless = r.Snapshot().MainBlocksWithoutRows() > 0
+	}
+
+	return p
+}
+
+// PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,
+// loading that chain first as block validation's checks do (lanesView). It waits for the load, up
+// to prepareTimeout; Rowless is set when a block of that chain is held without rows.
+func (r *Reader) PlaceOnChain(ctx context.Context, hash chainhash.Hash, pos uint64) Placement {
+	return r.PlaceAllOnChain(ctx, hash, []uint64{pos})[0]
+}
+
+// BlocksTaking returns every block in the index, on the main chain or off it, whose row takes the
+// packed lane position pos. unjudged names why the index cannot list them all: not ready, no
+// position, or a spilled row not read. A settled block below a floor keeps no row, and a block whose
+// mined step has not inserted its rows yet has none, so neither is listed, as a record's block list
+// does not list a block before its mined write lands.
+func (r *Reader) BlocksTaking(pos uint64) (ids []uint32, unjudged string) {
+	if r == nil {
+		return nil, KindNotReady
+	}
+
+	s := r.Snapshot()
+
+	switch {
+	case s == nil:
+		return nil, KindNotReady
+	case !lane.Valid(pos):
+		return nil, KindNoPosition
+	}
+
+	ids, judged := s.Takers(pos)
+	if !judged {
+		return nil, KindNotLoaded
+	}
+
+	return ids, ""
+}
+
+// PlaceAllOnChain is PlaceOnChain for each position of positions, on one load of the chain ending at
+// the stored block hash.
+func (r *Reader) PlaceAllOnChain(ctx context.Context, hash chainhash.Hash, positions []uint64) []Placement {
+	judge := r.ParentJudge(ctx, hash)
+	places := make([]Placement, len(positions))
+
+	for i, pos := range positions {
+		places[i] = judge.Place(pos)
+	}
+
+	return places
+}
+
+// place answers pos on v. "Not mined" is given only where nothing the index holds could hide the
+// position: not on a chain the floors do not hold on, nor below everything the index saw of the
+// position's lane. Those, an invalid position and a spilled row not in memory leave it unjudged.
+func (r *Reader) place(v *lane.ChainView, pos uint64) Placement {
+	if r == nil || v == nil {
+		return Placement{Unjudged: KindNotReady}
+	}
+
+	if !lane.Valid(pos) {
+		return Placement{Unjudged: KindNoPosition}
+	}
+
+	a := r.lookup(v, pos)
+
+	switch {
+	case a.Via == lane.ViaUnread:
+		return Placement{Unjudged: KindNotLoaded}
+	case a.Via == lane.ViaRow:
+		return Placement{Mined: true, BlockID: a.BlockID, Height: a.Height}
+	case a.Mined:
+		return Placement{Mined: true, Settled: true, AnchorHeight: v.Snapshot().AnchorHeight()}
+	case !v.FloorValid() || v.Snapshot().BeforeStart(pos):
+		return Placement{Unjudged: KindNotLoaded}
+	}
+
+	return Placement{}
 }
 
 // follow builds the index, then keeps its tip on the main chain's until ctx ends.
@@ -412,11 +593,13 @@ func (r *Reader) step(ctx context.Context, tip chainhash.Hash) (chainhash.Hash, 
 	return best, nil
 }
 
-// noteMinedWrite records whether today's mined write of the best block has finished, reading its
-// mined_set flag every poll: the flag lands after the block is stored, once the mined step has
-// inserted its rows, and a reorg or an invalidation can clear it. A failed read, or a write still
-// unfinished minedWriteLimit after the block was stored, leaves no block pending, so its answers
-// count as they did.
+// noteMinedWrite reads the best block's mined_set flag every poll: the flag lands after the block
+// is stored, once the mined step has inserted its rows, and a reorg or an invalidation can clear
+// it. The flag decides whether the follower reads late rows (rereadRows). It also records whether
+// today's mined write of the best block has finished: a failed read, or a write still unfinished
+// minedWriteLimit after the block was stored, leaves no block pending, so its answers count as they
+// did. At lanes (minedWriteStopped) no block is ever pending and no write is waited for; a failed
+// read is still counted and warned about once a minute.
 func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	_, meta, err := r.source.GetBlockHeader(readCtx, &best)
@@ -436,9 +619,13 @@ func (r *Reader) noteMinedWrite(ctx context.Context, best chainhash.Hash) {
 		prometheusLaneReaderFollowErrors.Inc()
 
 		if r.warnAMinute("mined_set") {
-			r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			if r.minedWriteStopped {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so late rows are not read until a read succeeds: %v", best.String(), err)
+			} else {
+				r.logger.Warnf("[lanereader] reading best block %s's mined_set flag failed, so answers from its rows count lanes_only until a read succeeds: %v", best.String(), err)
+			}
 		}
-	case meta.MinedSet:
+	case meta.MinedSet || r.minedWriteStopped:
 		r.minedPending.Store(nil)
 	default:
 		until := time.Unix(int64(meta.Timestamp), 0).Add(minedWriteLimit)
@@ -511,16 +698,18 @@ var errAnchorOffChain = errors.NewProcessingError("a lane floor's anchor is not 
 
 // build makes an index of the chain ending at tip, which must be stored, with the blocks whose
 // mined step may still insert rows. Each lane starts from a floor: base's, when base is given and its
-// anchor is on tip's chain at or below tip's settled height, else the lane's newest stored floor
-// whose anchor is an ancestor of tip and settled (newestFloors). The walk goes down from tip to the
+// anchor is on tip's chain at least the fold depth below tip, else the lane's newest stored floor
+// whose anchor is an ancestor of tip at least the fold depth below it (newestFloors). The walk goes down from tip to the
 // lowest of those anchors, past each to prove it is on the chain, at least startBlocks blocks, and
 // down to the block of any older row of the chain that ends above a stored floor. The blocks above
-// the settle depth are held; every deeper block's rows fold straight into the floors, which take a
+// the fold depth are held; every deeper block's rows fold straight into the floors, which take a
 // row twice or in any order with the same result, so a block below a lane's anchor changes nothing
 // in that lane's floor. With no stored floor, a stored floor gone before it was read, or a row of a
 // lane with no floor, the walk goes to genesis and every floor then holds its lane from position 1.
-// A lane met with no floor while building from base starts at its first row, as it would have had
-// the index followed the chain there.
+// A start from stored floors with no base holds every lane from position 1 too, since it proved that
+// every lane with no floor has no row at or below the anchor. An index built from base keeps base's
+// claim: a lane met with no floor later starts at position 1 when base holds every lane from
+// position 1, and at its first row otherwise (lane.Index.floorToFold).
 func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index) (*lane.Index, map[uint32]chainhash.Hash, buildStats, error) {
 	st := buildStats{from: "stored floors"}
 
@@ -531,11 +720,11 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 
 	tipHeight := tipMeta.Height
 	idx := r.newIndex()
-	hasAnchor := tipHeight >= r.settleDepth
+	hasAnchor := tipHeight >= r.foldDepth
 
 	var anchorHeight uint32
 	if hasAnchor {
-		anchorHeight = tipHeight - r.settleDepth
+		anchorHeight = tipHeight - r.foldDepth
 	}
 
 	// The walk reads every block above stop, -1 for genesis. prove holds, by height, each anchor the
@@ -625,9 +814,10 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 		stop, st.from = -1, "genesis"
 	}
 
+	// The anchor is the fold depth below the tip, so a fold depth past KeepFoldedBlocks keeps more.
 	var keepFrom uint32
-	if tipHeight > lane.KeepFoldedBlocks {
-		keepFrom = tipHeight - lane.KeepFoldedBlocks
+	if keep := max(uint32(lane.KeepFoldedBlocks), r.foldDepth); tipHeight > keep {
+		keepFrom = tipHeight - keep
 	}
 
 	due := map[uint32]chainhash.Hash{}
@@ -707,8 +897,9 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 					return nil, nil, st, err
 				}
 
-				// A folded block is remembered from keepFrom up, so its late rows can be given to it.
-				if waitsForRows(m, rows[k-done], pending[k-done]) && (m.Height > anchorHeight || m.Height >= keepFrom) {
+				// A folded block is remembered from keepFrom up, or at any depth while its mined step
+				// is unfinished, so its late rows can be given to it.
+				if waitsForRows(m, rows[k-done], pending[k-done]) && (pending[k-done] || m.Height > anchorHeight || m.Height >= keepFrom) {
 					due[m.ID] = *hs[k].Hash()
 				}
 
@@ -740,7 +931,16 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 		return nil, nil, st, errors.NewProcessingError("the walk down from %s did not pass %d floor anchors", tip.String(), len(prove), errAnchorOffChain)
 	}
 
-	if next < 0 {
+	// A start from stored floors that did not walk to genesis holds every lane from position 1 too:
+	// each stored floor settles its lane below it, and the start proved that every lane with no floor
+	// has no row at or below the anchor (unflooredLaneHasRows; a walked row of one sends the walk to
+	// genesis), while the walk loaded every block above. Every block below the walk had finished its
+	// mined step when the floor was written (floorCalc.walk refuses one that had not). A block whose
+	// finished mined step wrote no rows and that gets its first rows later is not seen until the next
+	// build, as on a genesis-built index (bsv-blockchain/teranode#2518). A position no row of such a
+	// lane took is then not mined, not unjudged (BeforeStart). An index started from base keeps
+	// base's claim.
+	if next < 0 || (hasAnchor && base == nil) {
 		idx.FromGenesis()
 	}
 
@@ -1081,15 +1281,15 @@ func (r *Reader) rereadRows(ctx context.Context) {
 // finds none after the block's mined step finished: mined_set set, by the same write, both before and
 // after the read, as for a block quick validation took at shadow. A block idx no longer holds is
 // dropped too. A read that fails, or finds no rows while the mined step may still insert some, keeps
-// the block for the next poll, however long that takes. It reports whether idx took any rows, and
-// publishes them. The caller holds the load token.
+// the block for the next poll, however long that takes. It publishes and reports whether idx took any
+// rows or a block stopped waiting for them. The caller holds the load token.
 func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32]chainhash.Hash) bool {
 	if len(due) == 0 {
 		return false
 	}
 
 	s := idx.Snapshot()
-	filled := false
+	changed := false
 
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -1137,6 +1337,12 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 				continue
 			}
 
+			// A block already finished is read again by each view that meets it (rereadDue), and changes
+			// nothing.
+			if idx.FinishRowsWithoutRows(id) {
+				changed = true
+			}
+
 			delete(due, id)
 			prometheusLaneReaderLoads.WithLabelValues("mined_without_rows").Inc()
 
@@ -1153,17 +1359,17 @@ func (r *Reader) rereadInto(ctx context.Context, idx *lane.Index, due map[uint32
 		}
 
 		if got {
-			filled = true
+			changed = true
 
 			prometheusLaneReaderLateRows.Inc()
 		}
 	}
 
-	if filled {
+	if changed {
 		idx.Publish()
 	}
 
-	return filled
+	return changed
 }
 
 // sideIndex is an index built for a chain the main index's floors do not hold, the main tip's height
@@ -1174,14 +1380,15 @@ type sideIndex struct {
 	due     map[uint32]chainhash.Hash
 }
 
-// dropOldSide drops the side index once the main tip is the settle depth past the tip it was built
-// at: a fork that old is past the fork-depth check. The caller holds the load token.
+// dropOldSide drops the side index once the main tip is the fold depth past the tip it was built
+// at, to bound its memory; a later validation of that fork builds it again. The caller holds the
+// load token.
 func (r *Reader) dropOldSide() {
 	if r.side == nil {
 		return
 	}
 
-	if s := r.Snapshot(); s != nil && s.TipHeight() >= r.side.builtAt+r.settleDepth {
+	if s := r.Snapshot(); s != nil && s.TipHeight() >= r.side.builtAt+r.foldDepth {
 		r.side = nil
 	}
 }
@@ -1303,6 +1510,11 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 		return nil, KindNotLoaded
 	}
 
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
+		return nil, KindNotLoaded
+	}
+
 	idx := r.idx.Load()
 
 	found, err := r.loadAncestry(ctx, idx, hash, s.StartHeight())
@@ -1335,6 +1547,70 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 	}
 
 	return nil, KindNotReady
+}
+
+// lanesView is prepare for a check that acts on its answer, at lanes: it waits for the load up to
+// prepareTimeout, and when blocks of the chain are held without rows it tries once to read their
+// rows and those of every other block waiting for them (rereadDue), and loads the chain again.
+// rowless is how many blocks of the chain still hold no rows.
+func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.ChainView, noView string, rowless int) {
+	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
+	defer cancel()
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	without := v.WithoutRows()
+	if len(without) == 0 {
+		return v, "", 0
+	}
+
+	r.rereadDue(ctx, without)
+
+	if v, noView = r.prepare(ctx, hash); v == nil {
+		return nil, noView, 0
+	}
+
+	return v, "", v.BlocksWithoutRows()
+}
+
+// rereadDue reads the rows of every block of the main and side indexes still waiting for them
+// (rereadInto), whether or not the best block is mined, as a check at lanes needs them now. It waits
+// again for the blocks of without too, even those a read found mined with no rows: a block's mined
+// step can run again and insert rows after such a read. rereadInto drops from each index's map the
+// blocks that index does not hold.
+func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Hash) {
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
+		return
+	}
+
+	if !r.lockLoad(ctx) {
+		return
+	}
+	defer r.unlockLoad()
+
+	main := r.dueFor(r.idx.Load())
+	for id, h := range without {
+		main[id] = h
+	}
+
+	if r.rereadInto(ctx, r.idx.Load(), main) {
+		r.publishMetrics()
+	}
+
+	if r.side != nil {
+		if r.side.due == nil {
+			r.side.due = map[uint32]chainhash.Hash{}
+		}
+
+		for id, h := range without {
+			r.side.due[id] = h
+		}
+
+		r.rereadInto(ctx, r.side.idx, r.side.due)
+	}
 }
 
 // isUnreachable reports whether hash's walk back found no held block at this tip.
@@ -1417,10 +1693,10 @@ func overflowStats() lane.OverflowStats {
 // newIndex is an empty index under the Reader's budget.
 func (r *Reader) newIndex() *lane.Index {
 	if r.over == nil {
-		return lane.NewIndex(r.settleDepth)
+		return lane.NewIndex(r.foldDepth)
 	}
 
-	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
+	return lane.NewIndexWithOverflow(r.foldDepth, r.over)
 }
 
 // newOverflow is the Reader's overflow under budget, reading spilled rows with readSpilled (watch).

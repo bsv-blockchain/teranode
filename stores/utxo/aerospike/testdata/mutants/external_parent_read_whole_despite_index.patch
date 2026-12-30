@@ -1,0 +1,20 @@
+Undoes bsv-blockchain/teranode#2491 (a feature in the same class, not one of the targeted fixes) at
+get.go sendOutpointBatch: a 2.0 file is read whole instead of by position.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_by_position$
+Mutant-Expect: allocated by the parent's size
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..e656e08034 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -2067,7 +2067,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+
+ 				var opened *openedExternal
+
+-				indexedOutputs, handled, opened, indexedErr = s.indexedParentOutputs(readCtx, previousTxHash, creationHeight, itemsByParent[previousTxHash])
++				// mutant: never read by position
+ 				if handled && indexedErr != nil && readCtx.Err() == nil {
+ 					// A fault in the 2.0 file's index or in reading by position: the whole read does
+ 					// not use the index.

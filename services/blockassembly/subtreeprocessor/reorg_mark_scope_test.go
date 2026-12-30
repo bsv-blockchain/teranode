@@ -307,7 +307,11 @@ func TestReorgBlocks_MarkFalseScope(t *testing.T) {
 	// only the flag decides.
 	require.False(t, finalTxMap.Exists(shared), "a tx the moveForward block mined is not in block assembly")
 
-	// The mark-false set is exactly what the reorg moved off the chain.
+	// The mark-false set is exactly what the reorg moved off the chain. A keeps mined_set, as when
+	// catch-up kept it for a lighter checkpoint window, so its txs are marked here or nowhere.
+	_, blockAMeta, err := chain.GetBlockHeader(ctx, blockA.Hash())
+	require.NoError(t, err)
+	require.True(t, blockAMeta.MinedSet, "the reorg does not clear mined_set on the moved-back block")
 	require.True(t, store.markedFalse(a1), "a moved-back tx not in the new chain must be marked not on the longest chain")
 	require.False(t, store.markedFalse(shared), "a tx mined by the moveForward block must not be marked false")
 	require.False(t, store.markedFalse(m1), "a pure mempool tx must not be re-marked on a reorg")
@@ -527,6 +531,8 @@ func TestReorgBlocks_RequeuedForwardTxIsNotMarkedFalse(t *testing.T) {
 // With the kept block sets on, the same late transaction stays out of block assembly, and the
 // reorg still leaves it marked on the longest chain, since a forward block mined it.
 func TestReorgBlocks_LateForwardTxStaysOutAndIsNotMarkedFalse(t *testing.T) {
+	t.Parallel()
+
 	stp, store, subtreeStore, chain := newReorgMarkFixture(t)
 	stp.settings.BlockAssembly.MinedTxSetRetention = 10 * time.Second
 
@@ -559,6 +565,8 @@ func TestReorgBlocks_LateForwardTxStaysOutAndIsNotMarkedFalse(t *testing.T) {
 // A forward block's subtree that this node holds as a chained subtree is left out of the block's
 // transaction map, so a loser in it counts as mined by no forward block, and stays a loser.
 func TestReorgBlocks_LoserInChainedSubtreeStaysLoser(t *testing.T) {
+	t.Parallel()
+
 	stp, store, subtreeStore, chain := newReorgMarkFixture(t)
 
 	loserTx, winnerTx := createResetWALConflict(t, store, 7)
@@ -591,6 +599,8 @@ func TestReorgBlocks_LoserInChainedSubtreeStaysLoser(t *testing.T) {
 // Only a loser that no forward block mined is marked not on the longest chain, wherever the other
 // forward block's conflicting winner sits.
 func TestReorgBlocks_LoserMinedByForwardBlockIsNotMarkedFalse(t *testing.T) {
+	t.Parallel()
+
 	type subtrees struct{ first, second []*chainhash.Hash }
 
 	tests := []struct {
@@ -649,6 +659,8 @@ func TestReorgBlocks_LoserMinedByForwardBlockIsNotMarkedFalse(t *testing.T) {
 // If the losing filter cannot read a forward block's subtree it cannot tell whether a loser was
 // mined, so the reorg fails and rolls back before it writes any mark.
 func TestReorgBlocks_LoserFilterSubtreeFailureFailsReorg(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name  string
 		spoil func(t *testing.T, subtreeStore *blob_memory.Memory, subtreeHash *chainhash.Hash)

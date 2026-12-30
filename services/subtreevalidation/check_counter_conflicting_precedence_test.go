@@ -88,7 +88,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_overBudgetWalkChecksTheCoun
 
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
-		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, txs, blockIds, failOnMissingRecords)
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, txs, blockIds, nil, failOnMissingRecords)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 		require.ErrorContains(t, err, minedMember.String(), "the mined counter-cone member is named")
 	}
@@ -168,13 +168,13 @@ func Test_checkCounterConflictingOnCurrentChainBatch_provenTxInvalidWins(t *test
 
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
-		alone, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*orphan.TxIDChainHash()}, blockIds, failOnMissingRecords)
+		alone, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*orphan.TxIDChainHash()}, blockIds, nil, failOnMissingRecords)
 		require.Nil(t, alone)
 		require.ErrorIs(t, err, errors.ErrTxNotFound, "alone, the orphan is a retryable failure")
 
 		txHashes := []chainhash.Hash{*orphan.TxIDChainHash(), chain[0]}
 
-		_, err = s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, true, false, true)
+		_, err = s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, nil, true, false, true)
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 	})
 
@@ -297,7 +297,7 @@ func Test_processTxMetaUsingStore_passedConflictCheckKeepsEntries(t *testing.T) 
 	txHashes := []chainhash.Hash{chain[0], chainhash.HashH([]byte("missing-1")), chainhash.HashH([]byte("missing-2"))}
 	txMetaSlice := make([]metaSliceItem, len(txHashes))
 
-	_, err := s.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{77: true}, true, true, true)
+	_, err := s.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, map[uint32]bool{77: true}, nil, true, true, true)
 	require.ErrorIs(t, err, errors.ErrThresholdExceeded)
 	require.NotErrorIs(t, err, errors.ErrContextCanceled, "ValidateSubtreeInternal retries the threshold by its own code")
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
@@ -322,7 +322,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_perInputCounterSpenders(t *
 		t.Helper()
 
 		for _, policy := range []missingRecordPolicy{skipMissingRecords, failOnMissingRecords} {
-			notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{conflicting}, blockIds, policy)
+			notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{conflicting}, blockIds, nil, policy)
 			require.Nil(t, notFound)
 			require.ErrorIs(t, err, errors.ErrTxInvalid, "policy %d", policy)
 			require.ErrorContains(t, err, counter.String(), "the mined counter-spender on input 1 is named")
@@ -350,7 +350,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_perInputCounterSpenders(t *
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
 		// alone, input 0 is a processing error
-		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, failOnMissingRecords)
+		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, nil, failOnMissingRecords)
 		require.ErrorContains(t, err, "counter conflicting tx is frozen")
 
 		requireTxInvalid(t, s, *conflicting.TxIDChainHash(), *counter.TxIDChainHash())
@@ -381,11 +381,11 @@ func Test_checkCounterConflictingOnCurrentChainBatch_perInputCounterSpenders(t *
 
 		// alone, the pruned parent is a missing record: skipped on the cached
 		// path, a retryable failure on the fresh path
-		notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, skipMissingRecords)
+		notFound, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, nil, skipMissingRecords)
 		require.NoError(t, err)
 		require.Equal(t, []chainhash.Hash{*conflicting.TxIDChainHash()}, notFound)
 
-		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, failOnMissingRecords)
+		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, nil, failOnMissingRecords)
 		require.ErrorIs(t, err, errors.ErrTxNotFound)
 
 		requireTxInvalid(t, s, *conflicting.TxIDChainHash(), *counter.TxIDChainHash())
@@ -424,7 +424,7 @@ func Test_checkCounterConflictingOnCurrentChainBatch_perInputCounterSpenders(t *
 		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
 		// alone, input 0 is a processing error
-		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, failOnMissingRecords)
+		_, err = s.checkCounterConflictingOnCurrentChainBatch(ctx, []chainhash.Hash{*conflicting.TxIDChainHash()}, map[uint32]bool{}, nil, failOnMissingRecords)
 		require.ErrorContains(t, err, "out of range")
 
 		requireTxInvalid(t, s, *conflicting.TxIDChainHash(), *counter.TxIDChainHash())
@@ -471,7 +471,7 @@ func Test_blessMissingTransaction_provenTxInvalidWins(t *testing.T) {
 	}
 
 	bless := func() error {
-		_, err := s.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx1, 123, blockIds, validator.ProcessOptions())
+		_, err := s.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx1, 123, blockIds, nil, validator.ProcessOptions())
 		return err
 	}
 
@@ -518,7 +518,7 @@ func Test_processTxMetaUsingStore_provenConflictIsNotACancellation(t *testing.T)
 			s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
 			process := func(txHashes ...chainhash.Hash) error {
-				_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, batched, false, true)
+				_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, nil, batched, false, true)
 				return err
 			}
 
@@ -635,7 +635,7 @@ func Test_provenConflictWithCancelledCtxIsTxInvalidOnEveryPath(t *testing.T) {
 			s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
 
 			txHashes := []chainhash.Hash{*tx1.TxIDChainHash()}
-			_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, batched, false, true)
+			_, err := s.processTxMetaUsingStore(ctx, txHashes, make([]metaSliceItem, len(txHashes)), blockIds, nil, batched, false, true)
 
 			requireProvenAfterCancel(t, ctx, err)
 			require.True(t, provenConflict(err), "TX_INVALID on top: %v", err)
@@ -658,7 +658,7 @@ func Test_provenConflictWithCancelledCtxIsTxInvalidOnEveryPath(t *testing.T) {
 			validatorClient: conflictingValidator{},
 		}
 
-		_, err := s.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx1, 123, blockIds, validator.ProcessOptions())
+		_, err := s.blessMissingTransaction(ctx, chainhash.Hash{}, chainhash.Hash{}, tx1, 123, blockIds, nil, validator.ProcessOptions())
 		requireProvenAfterCancel(t, ctx, err)
 	})
 }

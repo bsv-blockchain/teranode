@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -153,7 +154,7 @@ func slotPositions(positions ...uint64) []byte {
 func installLaneIndex(t testing.TB, idx *lane.Index) {
 	t.Helper()
 
-	lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx)
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 }
 
@@ -340,6 +341,11 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 		"page reads":  lanePageReads(t),
 	}
 
+	wouldPush := map[string]float64{}
+	for _, reason := range []string{lanereader.ReasonSpenderShallow, lanereader.ReasonSpenderUnmined, lanereader.ReasonSpenderOffChain, lanereader.ReasonNoPosition, lanereader.ReasonCoinbase, lanereader.ReasonConflicting} {
+		wouldPush[reason] = lanePushbacks(t, reason, lanereader.PushbackWould)
+	}
+
 	pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -361,6 +367,13 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.Equal(t, before["fork"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderOffChain))
 	require.Equal(t, before["coinbase"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 	require.Equal(t, before["page reads"]+1, lanePageReads(t))
+
+	// What rows would push back is only counted: each record today deletes that the lane rule keeps,
+	// or cannot judge for want of a position or as a coinbase. A conflict loser follows today's rule.
+	for reason, n := range map[string]float64{lanereader.ReasonSpenderShallow: 1, lanereader.ReasonSpenderUnmined: 1,
+		lanereader.ReasonSpenderOffChain: 1, lanereader.ReasonNoPosition: 1, lanereader.ReasonCoinbase: 1, lanereader.ReasonConflicting: 0} {
+		require.Equal(t, wouldPush[reason]+n, lanePushbacks(t, reason, lanereader.PushbackWould), reason)
+	}
 
 	require.Equal(t, checksBefore[lanereader.SlotCheckMismatch]+1, slotChecks(lanereader.SlotCheckMismatch), "the stale slot")
 	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+1, slotChecks(lanereader.SlotCheckOwed), "the owed slot")
@@ -418,7 +431,7 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	hold := &laneHoldingLogger{held: make(chan struct{}), release: make(chan struct{})}
 	free := sync.OnceFunc(func() { close(hold.release) })
 	t.Cleanup(free)
-	lanereader.InstallIndex(hold, laneIndexForTests(t), 100)
+	lanereader.InstallIndex(hold, laneIndexForTests(t))
 
 	heldKeys := []*aerospike.Key{
 		put("held a", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneShallow)}),
@@ -500,10 +513,10 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting},
 		svc.queryBinNames(), "today's bins exactly")
 
-	svc.defensiveEnabled = true
+	svc.defensiveEnabled, svc.verifyChildren = true, true
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldUtxos},
 		svc.queryBinNames())
-	svc.defensiveEnabled = false
+	svc.defensiveEnabled, svc.verifyChildren = false, false
 
 	calls := 0
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
@@ -513,12 +526,96 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	}
 
 	before := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled)
+	wouldPush := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackWould)
 
-	processed, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+	// A spender no block takes: at off nothing judges it, and today deletes the parent.
+	chunk := pagedMasterChunk(t, svc)
+	chunk[0].Record.Bins[fields.SpendingLanePositions.String()] = slotPositions(laneUnmined)
+
+	processed, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
 	require.NoError(t, err)
 	require.Equal(t, 1, processed)
 	require.Zero(t, calls, "no page read at off")
 	require.Equal(t, before, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled))
+	require.Equal(t, wouldPush, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackWould))
+}
+
+// infoRecorder records the lines a service logs at info level.
+type infoRecorder struct {
+	ulogger.TestLogger
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *infoRecorder) Infof(format string, args ...interface{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.lines = append(r.lines, fmt.Sprintf(format, args...))
+}
+
+// NewService decides once whether defensive mode's child check runs, and the query asks for the bins
+// that follow: unminedSince except at lanes, where it is stale, and the utxos bin only for the child
+// check. At lanes with defensive mode on it logs one line saying the check is off.
+func TestNewServiceDecidesTheChildCheckAndTheQueryBins(t *testing.T) {
+	laneBins := []string{fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}
+	svcBins := func(withUnmined, withUtxos bool, extra ...string) []string {
+		bins := []string{fields.TxID.String(), fields.External.String(), fields.TotalExtraRecs.String()}
+		if withUnmined {
+			bins = append(bins, fields.UnminedSince.String())
+		}
+
+		bins = append(bins, fields.Conflicting.String())
+		if withUtxos {
+			bins = append(bins, fields.Utxos.String())
+		}
+
+		return append(bins, extra...)
+	}
+
+	for _, tc := range []struct {
+		step      settings.LaneMigration
+		defensive bool
+		verify    bool
+		logs      int
+		bins      []string
+	}{
+		{settings.LaneMigrationOff, false, false, 0, svcBins(true, false)},
+		{settings.LaneMigrationOff, true, true, 0, svcBins(true, true)},
+		{settings.LaneMigrationShadow, false, false, 0, svcBins(true, false, laneBins...)},
+		{settings.LaneMigrationShadow, true, true, 0, svcBins(true, true, laneBins...)},
+		{settings.LaneMigrationLanes, false, false, 0, svcBins(false, false, append(slices.Clone(laneBins), fields.DAHVersion.String())...)},
+		{settings.LaneMigrationLanes, true, false, 1, svcBins(false, false, append(slices.Clone(laneBins), fields.DAHVersion.String())...)},
+	} {
+		t.Run(fmt.Sprintf("%s/defensive=%t", tc.step, tc.defensive), func(t *testing.T) {
+			if tc.step == settings.LaneMigrationOff {
+				lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+			} else {
+				installLaneIndex(t, laneIndexForTests(t))
+			}
+
+			tSettings := createTestSettings()
+			tSettings.UtxoStore.LaneMigration = tc.step
+			tSettings.Pruner.UTXODefensiveEnabled = tc.defensive
+
+			logger := &infoRecorder{}
+
+			svc, err := NewService(tSettings, Options{
+				Logger:        logger,
+				Client:        &uaerospike.Client{},
+				ExternalStore: memory.New(),
+				Namespace:     "test",
+				Set:           "test",
+				IndexWaiter:   &MockIndexWaiter{},
+			})
+			require.NoError(t, err)
+
+			require.Equal(t, tc.verify, svc.verifyChildren)
+			require.Equal(t, tc.defensive, svc.defensiveEnabled, "conflict losers' parent references are cleared on defensive mode alone")
+			require.Equal(t, tc.bins, svc.queryBinNames())
+			require.Len(t, logger.lines, tc.logs)
+		})
+	}
 }
 
 // TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter: at shadow the query adds the lane bins and
@@ -529,17 +626,17 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting,
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"no utxos bin outside defensive mode")
 
-	svc.defensiveEnabled = true
+	svc.defensiveEnabled, svc.verifyChildren = true, true
 	require.Equal(t, []string{svc.fieldTxID, svc.fieldExternal, svc.fieldTotalExtraRecs, svc.fieldUnminedSince, svc.fieldConflicting, svc.fieldUtxos,
 		fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(), fields.SpentUtxos.String()}, svc.queryBinNames(),
 		"defensive mode reads utxos for today's child check")
-	svc.defensiveEnabled = false
+	svc.defensiveEnabled, svc.verifyChildren = false, false
 
 	// Deletes run, so the order of the page read and the delete batch shows.
 	svc.settings.Pruner.SkipDeletions = false
@@ -625,7 +722,7 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	delete(page.Record.Bins, svc.fieldTotalExtraRecs)
 
 	for name, rec := range map[string]*aerospike.Result{"a page": page, "a master with totalExtraRecs 0": plain} {
-		lanes := svc.newLaneShadow([]*aerospike.Result{rec})
+		lanes := svc.newLaneShadow([]*aerospike.Result{rec}, 1000)
 		lanes.markDeleted(rec)
 		require.Equal(t, rec == page, lanes.deletesPages, name)
 		lanes.abandon()
@@ -638,7 +735,7 @@ func TestLaneShadowUnreadPage(t *testing.T) {
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		for _, r := range records {
@@ -659,12 +756,12 @@ func TestLaneShadowUnreadPage(t *testing.T) {
 // transaction's output index, past the master's utxoBatchSize outputs, in the disagreement log.
 func TestLaneShadowNamesAPageSpenderByItsTransactionOutput(t *testing.T) {
 	log := &laneWarnLogger{}
-	lanereader.InstallIndex(log, laneIndexForTests(t), 100)
+	lanereader.InstallIndex(log, laneIndexForTests(t))
 	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		for _, r := range records {
@@ -785,7 +882,7 @@ func TestAppendSlotPositions(t *testing.T) {
 func TestLaneCountRuleMatchesTheUtxosRule(t *testing.T) {
 	installLaneIndex(t, laneIndexForTests(t))
 
-	judge := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)
+	judge := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)
 	require.True(t, judge.Ready())
 
 	// laneNotLoaded is below everything the index saw of lane 9, so it cannot be judged.
@@ -880,7 +977,7 @@ func TestLaneShadowJudgesAChunkTodayKeepsWhole(t *testing.T) {
 	for _, pages := range []int{0, 1} {
 		svc := newTestService(t)
 		svc.fieldConflicting = fields.Conflicting.String()
-		svc.laneRetention = 288
+		svc.laneDepth = 288
 
 		var pageReads int
 
@@ -919,7 +1016,7 @@ func TestLaneShadowCountsAFailedChunkUnjudged(t *testing.T) {
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 	svc.external = memory.New()
 
 	chunk := pagedMasterChunk(t, svc)
@@ -944,7 +1041,7 @@ func laneShadowTestService(t *testing.T) *Service {
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 
 	return svc
 }
@@ -1016,7 +1113,7 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return aerospike.ErrTimeout }
 	withMaster := append(pagedMasterChunk(t, svc), chunk[0])
-	shadow := svc.newLaneShadow(withMaster)
+	shadow := svc.newLaneShadow(withMaster, 1000)
 	for _, rec := range withMaster {
 		shadow.markDeleted(rec)
 	}
@@ -1024,7 +1121,7 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 	require.Equal(t, before+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "page_without_master"}),
 		"a page returned with its master is not counted twice")
 
-	svc.newLaneShadow(chunk).run()
+	svc.newLaneShadow(chunk, 1000).run()
 	require.Equal(t, before+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "page_without_master"}),
 		"a page today keeps is not counted")
 }
@@ -1158,7 +1255,7 @@ func TestLaneShadowReadsPagesOfConcurrentChunksAtOnce(t *testing.T) {
 
 	for range 2 {
 		chunk := pagedMasterChunk(t, svc)
-		shadow := svc.newLaneShadow(chunk)
+		shadow := svc.newLaneShadow(chunk, 1000)
 		shadow.markDeleted(chunk[0])
 
 		done.Add(1)
@@ -1215,7 +1312,7 @@ func TestLaneShadowCountsAMiscountedRecordUnread(t *testing.T) {
 
 			unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
 
-			shadow := svc.newLaneShadow(chunk)
+			shadow := svc.newLaneShadow(chunk, 1000)
 			shadow.markDeleted(chunk[0])
 			shadow.readPages()
 			shadow.run()
@@ -1352,7 +1449,7 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 		rec.Record.Bins[svc.fieldTotalExtraRecs] = 20
 	}
 
-	lanes := svc.newLaneShadow(chunk)
+	lanes := svc.newLaneShadow(chunk, 1000)
 	before := lanes.judge.Elapsed()
 
 	lanes.readPages()
@@ -1462,13 +1559,15 @@ func TestLaneShadowCountsAFailedDeleteBatchUnjudged(t *testing.T) {
 }
 
 // TestLaneShadowReadsNoPageBeforeTheIndexIsReady: before the index's first snapshot every verdict is
-// not_ready, so a paged master's pages are not read for it.
+// not_ready, so a paged master's pages are not read for it, even when the index is ready by the time
+// the chunk is judged.
 func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
-	installLaneIndex(t, lane.NewIndex(100))
+	idx := lane.NewIndex(100)
+	installLaneIndex(t, idx)
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
-	svc.laneRetention = 288
+	svc.laneDepth = 288
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 		_, isRead := records[0].(*aerospike.BatchRead)
 		require.False(t, isRead, "no page read before the index is ready")
@@ -1478,14 +1577,24 @@ func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
 
 	pages := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"})
 	notReady := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady)
+	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
 
 	chunk := pagedMasterChunk(t, svc)
-	shadow := svc.newLaneShadow(chunk)
+	shadow := svc.newLaneShadow(chunk, 1000)
 	shadow.markDeleted(chunk[0])
 	shadow.readPages()
+
+	// The index's first snapshot arrives before the chunk is judged.
+	rows, err := lane.BuildMapRows(250, roaring64.BitmapOf(1))
+	require.NoError(t, err)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: laneTestHash(1), Parent: laneTestHash(0)}, rows))
+	require.NoError(t, idx.SetTip(laneTestHash(1)))
+	require.NotNil(t, lanereader.Current().Snapshot(), "the index is ready")
+
 	shadow.run()
 
 	require.Equal(t, notReady+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady))
+	require.Equal(t, unread, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread), "not judged without its pages")
 	require.Equal(t, pages, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"}))
 }
 
@@ -1512,13 +1621,15 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		fail  int // the read that fails, 1 or 2; 0 for none
-		want  map[string]float64
-		calls int
+		name      string
+		fail      int // the read that fails, 1 or 2; 0 for none
+		cancelled bool
+		want      map[string]float64
+		calls     int
 		// first runs during the first read, as a read outliving its bound or a spent budget would.
 		first func(svc *Service)
 	}{
+		{name: "the pass is cancelled", cancelled: true, want: map[string]float64{lanereader.SlotCheckUnread: 4}},
 		{name: "the first read leaves a read stale", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
 			first: func(svc *Service) { svc.lanePageReadsStale.Add(1) }},
 		{name: "the first read spends the budget", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
@@ -1578,7 +1689,15 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 				before[outcome] = slotChecks(outcome)
 			}
 
-			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)}
+
+			if tc.cancelled {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				l.ctx = ctx
+			}
+
 			l.checkUnminedSlots(checks())
 			l.judge.Done()
 
@@ -1659,7 +1778,7 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 
 			before := slotChecks(tc.want)
 
-			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)}
 			l.checkUnminedSlots([]laneSlotCheck{{parent: parent, output: 4, pos: laneUnmined}})
 			l.judge.Done()
 
@@ -1682,7 +1801,7 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 			return nil
 		}
 
-		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)}
 		l.checkUnminedSlots(nil)
 	})
 
@@ -1697,7 +1816,7 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 
 		unread := slotChecks(lanereader.SlotCheckUnread)
 
-		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike)}
 		l.checkUnminedSlots(checks())
 		l.judge.Done()
 

@@ -112,6 +112,12 @@ func heapUsedBy(fn func() any) (allocated, retained int64) {
 }
 
 func measureHeap(fn func() any) (allocated, retained int64) {
+	return measureHeapThrough(callMeasured, fn)
+}
+
+// measureHeapThrough is measureHeap counting the allocations whose stack passes through the
+// function named anchor, on whichever goroutine makes them.
+func measureHeapThrough(anchor string, fn func() any) (allocated, retained int64) {
 	rate := runtime.MemProfileRate
 	runtime.MemProfileRate = 1
 
@@ -119,13 +125,13 @@ func measureHeap(fn func() any) (allocated, retained int64) {
 
 	runtime.GC()
 
-	before, cutBefore := heapRecordsThrough(callMeasured)
+	before, cutBefore := heapRecordsThrough(anchor)
 
 	held := callForHeapProfile(fn)
 
 	runtime.GC()
 
-	after, cutAfter := heapRecordsThrough(callMeasured)
+	after, cutAfter := heapRecordsThrough(anchor)
 
 	runtime.KeepAlive(held)
 

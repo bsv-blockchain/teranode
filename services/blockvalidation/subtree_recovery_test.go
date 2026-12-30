@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jarcoal/httpmock"
@@ -302,6 +303,8 @@ func TestSetTxMinedStatus_FetchesMissingSubtree(t *testing.T) {
 // its block's subtree files, extend-only, to a retention past the best height, so the retry still
 // finds them; on real stores a permanent file stays permanent, and a marked block extends nothing.
 func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
+	t.Parallel()
+
 	for _, tt := range []struct {
 		name      string
 		failing   bool
@@ -313,8 +316,11 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 		cancelled bool
 		// requeued starts the attempt believing the block invalid, so it is re-queued, not failed.
 		requeued bool
+		// lanes runs at utxostore_laneMigration shadow, where the block's proof file is extended too.
+		lanes bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
+		{name: "at lanes shadow a failed attempt extends the block's proof file too", failing: true, lanes: true},
 		{name: "a block above the best height counts from its own height", failing: true, belowBlock: true},
 		{name: "an attempt cancelled after it reads its subtree still extends its files", failing: true, cancelled: true},
 		{name: "a marked block extends nothing"},
@@ -328,6 +334,10 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			subtreeHash := f.subtree.RootHash()
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
 
+			if tt.lanes {
+				f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
+
 			// The best height is well past the block's, as on a node that kept syncing.
 			bestHeight := uint32(500)
 			if tt.belowBlock {
@@ -339,7 +349,7 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			if tt.realStore {
 				// A file store over a real blockchain SQL store, holding only the subtree data: the
 				// missing subtree list fails the attempt.
-				fileStore, deletions := realSubtreeStore(t, f)
+				fileStore, deletions := realSubtreeStore(t, f.bv.logger, f.bv.settings)
 
 				data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 				require.NoError(t, err)
@@ -406,32 +416,37 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			if tt.belowBlock {
 				require.Greater(t, f.block.Height, bestHeight)
 			}
-			require.ElementsMatch(t, []setDAHCall{
+			wantCalls := []setDAHCall{
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeData, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: want, extendOnly: true},
-			}, recording.calls)
+			}
+			if tt.lanes {
+				wantCalls = append(wantCalls, setDAHCall{key: *f.block.Hash(), fileType: fileformat.FileTypeLaneProof, dah: want, extendOnly: true})
+			}
+
+			require.ElementsMatch(t, wantCalls, recording.calls)
 		})
 	}
 }
 
 // realSubtreeStore returns a file store whose deletions are scheduled in a real blockchain SQL store,
 // and that SQL store.
-func realSubtreeStore(t *testing.T, f *setMinedFixture) (blob.Store, *blockchainsql.SQL) {
+func realSubtreeStore(t *testing.T, logger ulogger.Logger, tSettings *settings.Settings) (blob.Store, *blockchainsql.SQL) {
 	t.Helper()
 
 	sqlURL, err := url.Parse("sqlitememory:///")
 	require.NoError(t, err)
 
-	deletions, err := blockchainsql.New(f.bv.logger, sqlURL, f.bv.settings)
+	deletions, err := blockchainsql.New(logger, sqlURL, tSettings)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = deletions.Close(context.Background()) })
 
 	blobURL, err := url.Parse("file://" + t.TempDir())
 	require.NoError(t, err)
 
-	fileStore, err := blobfile.New(f.bv.logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
+	fileStore, err := blobfile.New(logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
 	require.NoError(t, err)
 
 	return fileStore, deletions

@@ -151,6 +151,8 @@ func chainRoots(stp *SubtreeProcessor) map[chainhash.Hash]struct{} {
 }
 
 func TestReorgScenario_StoreQueue_EachChainedSubtreeIsStoredOnce(t *testing.T) {
+	t.Parallel()
+
 	q := NewStoreQueue(1 << 40)
 	set := NewStoredSet()
 	cfg := smallScenarioConfig()
@@ -183,6 +185,8 @@ func TestReorgScenario_StoreQueue_EachChainedSubtreeIsStoredOnce(t *testing.T) {
 }
 
 func TestReorgScenario_StoreQueue_AFailedAwaitedStoreFailsTheReorg(t *testing.T) {
+	t.Parallel()
+
 	q := NewStoreQueue(1 << 40)
 	cfg := smallScenarioConfig()
 	cfg.storeQueue, cfg.storedSet = q, NewStoredSet()
@@ -238,6 +242,8 @@ func TestStoreQueue_CharacterizationWithoutAQueueTheSendBlocksOnAFullChannel(t *
 }
 
 func TestReorgScenario_StoreQueue_StoresAheadOfTheBacklog(t *testing.T) {
+	t.Parallel()
+
 	q := NewStoreQueue(1 << 40)
 	set := NewStoredSet()
 	cfg := smallScenarioConfig()
@@ -290,6 +296,8 @@ func TestReorgScenario_StoreQueue_StoresAheadOfTheBacklog(t *testing.T) {
 }
 
 func TestStoreQueue_ProcessorServesRemoveAndTheNextBlockWhileTheQueueIsFull(t *testing.T) {
+	t.Parallel()
+
 	q := NewStoreQueue(1) // every request but the first waits, and nothing takes one
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
 
@@ -440,6 +448,8 @@ func TestStoreQueue_HeldBytesNeverPassTheLimitUnlessOneRequestIsLarger(t *testin
 }
 
 func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
+	t.Parallel()
+
 	for name, tc := range map[string]struct {
 		res    *StoreResult // nil: the result is not posted yet, as while a failed write is retried
 		stored bool
@@ -592,6 +602,8 @@ func TestStoreQueue_AFailedAfterBlockSnapshotIsNotSentAgainByEveryCaller(t *test
 }
 
 func TestReorgScenario_StoreQueue_NothingIsAnnouncedBeforeTheMarks(t *testing.T) {
+	t.Parallel()
+
 	q := NewStoreQueue(1 << 40)
 	set := NewStoredSet()
 	cfg := smallScenarioConfig()
@@ -1505,6 +1517,8 @@ func announcementsOnSettle(req NewSubtreeRequest, stored bool) int {
 }
 
 func TestReorgScenario_StoreQueue_ARollbackAnnouncesEachRestoredSubtreeOnce(t *testing.T) {
+	t.Parallel()
+
 	stored := StoreResult{SubtreeStored: true, MetaNotApplicable: true}
 
 	cases := []struct {
@@ -1748,6 +1762,8 @@ func TestStoreQueue_AFailedAnnouncementOutlivesAMovementAndLeavesWithItsSubtree(
 }
 
 func TestReorgScenario_StoreQueue_WithTheFastPathStoresOnceAndAnnouncesAfterTheMarks(t *testing.T) {
+	t.Parallel()
+
 	for _, fast := range []bool{false, true} {
 		t.Run(map[bool]string{false: "slow", true: "fast"}[fast], func(t *testing.T) {
 			q := NewStoreQueue(1 << 40)

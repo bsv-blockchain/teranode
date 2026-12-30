@@ -34,7 +34,9 @@ func (s *Store) Stamper() pruner.Stamper {
 
 // GetPrunerService returns a pruner service for the SQL store.
 // This implements the pruner.PrunerProvider interface.
-func (s *Store) GetPrunerService() (pruner.Service, error) {
+func (s *Store) GetPrunerService() (_ pruner.Service, err error) {
+	defer wrapDriverFault(&err)
+
 	// Use a mutex to ensure thread safety when creating the singleton
 	prunerServiceMutex.Lock()
 	defer prunerServiceMutex.Unlock()

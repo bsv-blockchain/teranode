@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -713,6 +714,10 @@ func (m *MockStore) InsertLaneMapRows(ctx context.Context, blockID uint32, rows 
 	panic(implementMe)
 }
 
+func (m *MockStore) AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (uint64, uint64, error) {
+	panic(implementMe)
+}
+
 func (m *MockStore) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
 	panic(implementMe)
 }
@@ -758,6 +763,10 @@ func (m *MockStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane
 }
 
 func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
 	panic(implementMe)
 }
 

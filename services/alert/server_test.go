@@ -107,6 +107,12 @@ func TestServer_Init_basic(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, server.appConfig)
 	require.NotNil(t, server.appConfig.Services.Datastore)
+
+	// CheckConfig runs the same work with no clients, for a split alert process.
+	require.NoError(t, CheckConfig(ctx, logger, tSettings))
+
+	tSettings.Alert.GenesisKeys = []string{"not-a-key", "not-a-key-2", "not-a-key-3"}
+	require.ErrorIs(t, CheckConfig(ctx, logger, tSettings), errors.ErrConfiguration)
 }
 
 // TestServer_loadConfig_networkDefaults verifies that the alert network identity

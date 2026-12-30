@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -285,7 +287,7 @@ func TestStore_SetMinedMulti_EmptyHashes(t *testing.T) {
 // and ANY submitted hash is missing from the transactions table the store MUST
 // return TxNotFoundError rather than silently dropping the hash from the
 // returned map. This brings the SQL backend into parity with the Aerospike
-// KEY_NOT_FOUND handling.
+// KEY_NOT_FOUND handling, which also marks the error as reporting only missing records.
 func TestStore_SetMinedMultiChunk_NoExistingTransactions(t *testing.T) {
 	logger := ulogger.TestLogger{}
 	store, mock := CreateMockStore(logger)
@@ -298,7 +300,7 @@ func TestStore_SetMinedMultiChunk_NoExistingTransactions(t *testing.T) {
 	existsRows := sqlmock.NewRows([]string{"hash"})
 	mock.ExpectQuery(`SELECT hash FROM transactions WHERE hash IN`).
 		WillReturnRows(existsRows)
-	mock.ExpectRollback() // the postcondition error triggers the deferred rollback
+	mock.ExpectCommit() // nothing to mark, and the missing hashes are reported after the commit
 
 	ctx := context.Background()
 	result, err := store.setMinedMultiChunk(ctx, hashes, minedInfo)
@@ -306,7 +308,8 @@ func TestStore_SetMinedMultiChunk_NoExistingTransactions(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "transaction not found")
 	assert.True(t, errors.Is(err, errors.ErrTxNotFound), "must wrap ErrTxNotFound so callers can branch on it")
-	assert.Nil(t, result)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
+	require.Empty(t, result)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -339,8 +342,8 @@ func TestStore_SetMinedMultiChunk_NoExistingTransactions_UnsetMined(t *testing.T
 
 // TestStore_SetMinedMultiChunk_PartiallyMissing covers the partial-miss case:
 // some submitted hashes exist in transactions and some don't. The postcondition
-// must still fail closed — silently inserting block_ids for only the existing
-// subset is exactly the silent-drop bug the new contract is closing.
+// must still fail closed, but as on Aerospike the existing subset is marked and
+// committed, and the error says only records are missing.
 func TestStore_SetMinedMultiChunk_PartiallyMissing(t *testing.T) {
 	logger := ulogger.TestLogger{}
 	store, mock := CreateMockStore(logger)
@@ -349,12 +352,8 @@ func TestStore_SetMinedMultiChunk_PartiallyMissing(t *testing.T) {
 	hashes := CreateTestHashes(3)
 	minedInfo := CreateTestMinedBlockInfo() // UnsetMined: false
 
-	mock.ExpectBegin()
-	existsRows := sqlmock.NewRows([]string{"hash"})
-	existsRows.AddRow(hashes[0][:]) // only the first hash exists; hashes[1] and hashes[2] do not
-	mock.ExpectQuery(`SELECT hash FROM transactions WHERE hash IN`).
-		WillReturnRows(existsRows)
-	mock.ExpectRollback()
+	// Only the first hash exists; hashes[1] and hashes[2] do not.
+	SetupSetMinedMultiChunkMocks(mock, hashes[:1], minedInfo)
 
 	ctx := context.Background()
 	result, err := store.setMinedMultiChunk(ctx, hashes, minedInfo)
@@ -362,8 +361,43 @@ func TestStore_SetMinedMultiChunk_PartiallyMissing(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "transaction not found")
 	assert.True(t, errors.Is(err, errors.ErrTxNotFound))
-	assert.Nil(t, result)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
+	require.Equal(t, map[chainhash.Hash][]uint32{*hashes[0]: {minedInfo.BlockID}}, result)
 	assert.NoError(t, mock.ExpectationsWereMet())
+}
+
+// A hash with no row fails SetMinedMulti, but the rows that exist are still marked, in its chunk and
+// in the chunks after it, and the error says only records are missing.
+func TestSetMinedMultiMarksTheRestBesideAMissingRecord(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, ctx context.Context, store *Store) {
+		first, last := newTwoOutputParent(t, 41), newTwoOutputParent(t, 42)
+
+		for _, tx := range []*bt.Tx{first, last} {
+			_, err := store.Create(ctx, tx, 1000)
+			require.NoError(t, err)
+		}
+
+		hashes := []*chainhash.Hash{first.TxIDChainHash()}
+		for i := 0; len(hashes) < maxINClauseSize; i++ {
+			hashes = append(hashes, &chainhash.Hash{0xDE, 0xAD, byte(i), byte(i >> 8)})
+		}
+
+		hashes = append(hashes, last.TxIDChainHash()) // alone in the second chunk
+
+		info := utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 1001, OnLongestChain: true}
+
+		blockIDs, err := store.SetMinedMulti(ctx, hashes, info)
+		require.ErrorIs(t, err, errors.ErrTxNotFound)
+		require.True(t, utxo.SetMinedOnlyMissing(err), "%v", err)
+
+		for _, tx := range []*bt.Tx{first, last} {
+			require.Contains(t, blockIDs[*tx.TxIDChainHash()], uint32(7))
+
+			stored, getErr := store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs)
+			require.NoError(t, getErr)
+			require.Contains(t, stored.BlockIDs, uint32(7), "the existing record is marked")
+		}
+	})
 }
 
 func TestCreateTestHashes(t *testing.T) {

@@ -211,6 +211,7 @@ func (s *Server) drainWindows(ctx context.Context, drain pruner.StampDrain, floo
 			s.logger.Warnf("[pruner][stamp] read floors at drain exit: %v", err)
 		} else {
 			r.residualLag = stampableWindows(f.StampCompleteFloor, last.height, width, depth)
+			stampCompleteFloor.Set(float64(f.StampCompleteFloor))
 		}
 
 		return r

@@ -35,12 +35,11 @@ import (
 // run counts. When no lane has a hand-out other than a seed's and none is unknown, no record can be
 // kept, and the run reads nothing. Otherwise Aerospike's window starts at the cap time, or at the
 // earliest hand-out of the cap grants when that is later and no lane is unknown, since a record of a
-// grant is created after the grant was handed out; utxoset's starts at the cap's scan height, the
-// lower of the cap height and one above the lowest fork point of a block at or above it off the
-// target's chain, so a record created after the tip fell below the cap height is read. A sampled
-// transaction of today's pool the window did not read counts as no position when it has none; as
-// capped when its position is below its lane's cap grant or it was created before the cap time; and
-// as not read otherwise.
+// grant is created after the grant was handed out; utxoset's is every record whose body is still on
+// disk, since one created below the cap height at a position its cap grant does not cap can still be
+// waiting. A sampled transaction of today's pool the window did not read counts as no position when
+// it has none; as capped when its position is below its lane's cap grant or it was created before the
+// cap time; and as not read otherwise.
 
 const (
 	// laneRestartSampleTarget is about how many of today's kept transactions the hash comparison
@@ -93,6 +92,9 @@ const (
 	laneRecMissing = "missing"
 	// laneRecNotMaster: an Aerospike pagination record.
 	laneRecNotMaster = "not_master"
+	// laneRecCreating: an Aerospike record mid create-first (LaneWindowRecord.Creating), which the
+	// unmined reload leaves out.
+	laneRecCreating = "creating"
 	// laneRecCoinbase: a coinbase no row takes, which the window never keeps: one stored before
 	// coinbases took the coinbase lane, with an ordinary leased position the mined step does not
 	// list, or one in the coinbase lane whose block's row is not loaded. A coinbase a row does take,
@@ -102,10 +104,18 @@ const (
 	// laneRecNotLoaded: a row of the target's chain that may take the position was spilled past the
 	// lane index's budget and was not in memory (its read queued or failed), so the index cannot judge the record.
 	laneRecNotLoaded = "not_loaded"
+	// laneRecCappedParent: unmined, not itself capped, and carrying a parent position that reads
+	// unmined and is below that parent's lane's cap grant, whether or not the window also read the
+	// parent, so the reload at rows locks it and leaves it out.
+	laneRecCappedParent = "capped_parent"
+	// laneRecNoParentPosition: kept, but read without a valid lane position for each of its parents,
+	// which fails the reload at rows.
+	laneRecNoParentPosition = "no_parent_position"
 )
 
 var laneRecOutcomes = []string{laneRecKeep, laneRecMinedRow, laneRecMinedFloor, laneRecCapped, laneRecConflicting,
-	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase, laneRecNotLoaded}
+	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCreating, laneRecCoinbase, laneRecNotLoaded,
+	laneRecCappedParent, laneRecNoParentPosition}
 
 // Sample kinds: how a sampled transaction compares between today's pool and the window's.
 const (
@@ -164,9 +174,10 @@ type laneTodayEntry struct {
 }
 
 // newLaneRestartToday starts gathering for a reload against block assembly's current block, or
-// returns nil at utxostore_laneMigration off, where the reload does no added work.
+// returns nil at utxostore_laneMigration off, where the reload does no added work, and at rows and
+// lanes, where the reload itself reads the window (lane_window_load.go).
 func (b *BlockAssembler) newLaneRestartToday(ids map[uint32]bool, started time.Time) *laneRestartToday {
-	if b.settings == nil || !b.settings.UtxoStore.LaneMigration.Stamps() {
+	if b.settings == nil || !b.settings.UtxoStore.LaneMigration.Stamps() || b.settings.UtxoStore.LaneMigration.ReadsRows() {
 		return nil
 	}
 
@@ -278,8 +289,8 @@ type laneRestartResult struct {
 	// not hold, past laneRestartLaneSampleMax.
 	laneSampleOverflow uint64
 	// capBlocks is the target chain's blocks from the scan height to the target, and
-	// capBlocksWithoutRows those the index holds no usable rows of: positions they took read
-	// unmined.
+	// capBlocksWithoutRows those the index holds no usable rows of and its floors do not answer for:
+	// positions they took read unmined.
 	capBlocks, capBlocksWithoutRows uint64
 	// unknownLanes is how many lanes' hand-outs could not be read, and keptWithoutCapGrant how many
 	// kept records are in a lane that caps nothing: one with no readable grant, or whose cap grant
@@ -460,19 +471,16 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		return res
 	}
 
-	caps := make(map[uint8]lane.CapGrant, len(c.Grants))
-	for _, g := range c.Grants {
-		caps[g.Lane] = g
-	}
+	caps := laneCapGrants(c)
 
 	res.unknownLanes = uint64(len(c.Unknown))
-	res.window = utxo.LaneWindow{From: laneWindowStart(c), FromHeight: c.ScanHeight}
+	res.window = utxo.LaneWindow{From: laneWindowStart(c)}
 
 	if len(c.Unknown) > 0 {
 		deps.logger.Warnf("[laneRestart] the hand-outs of lanes %v could not be read: they cap nothing", c.Unknown)
 	}
 
-	j := &laneJudge{t: t, caps: caps, floor: c.Time, laneSample: map[chainhash.Hash]laneTodayEntry{}}
+	j := &laneJudge{laneWindowJudge: laneWindowJudge{caps: caps}, t: t, floor: c.Time, laneSample: map[chainhash.Hash]laneTodayEntry{}}
 
 	if len(c.Grants) == 0 && len(c.Unknown) == 0 {
 		// No lane has a hand-out other than a seed's, whose records are all mined: no record can be
@@ -496,11 +504,37 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 		return res
 	}
 
-	res.capBlocks, res.capBlocksWithoutRows = laneCapCoverage(j.view, t.ids, min(capHeight, c.ScanHeight), t.targetHeight)
+	capFrom := min(capHeight, c.ScanHeight)
+	res.capBlocks = uint64(t.targetHeight-capFrom) + 1
+	// Depth 0: only the cap blocks count here, not the deeper ones the reload also waits for.
+	rowsFrom := laneRowsFrom(j.view, capFrom, t.targetHeight, 0)
+	_, res.capBlocksWithoutRows, _ = laneCapCoverage(j.view, t.ids, rowsFrom, t.targetHeight)
+	// The floors lack the positions of a cap block folded before its rows came.
+	res.capBlocksWithoutRows += j.view.RowsPendingBelow(rowsFrom) - j.view.RowsPendingBelow(capFrom)
+
+	// The read is the reload's at rows: a record that would be loaded comes with its parents, an
+	// external one's from its file, so the run costs what that reload would.
+	res.window.Wants = j.wants
+
+	// counted holds the records not judged mined or missing, which the store can return twice. A mined or
+	// missing one is not held, since those are most of the window, so a repeat of one counts twice.
+	counted := map[chainhash.Hash]struct{}{}
 
 	res.stats, err = deps.window.ReadLaneWindow(ctx, res.window, func(batch []utxo.LaneWindowRecord) error {
 		for i := range batch {
-			res.records[j.judge(&batch[i])]++
+			rec := &batch[i]
+			if _, repeat := counted[rec.Hash]; repeat {
+				continue
+			}
+
+			outcome := j.judge(rec)
+			res.records[outcome]++
+
+			switch outcome {
+			case laneRecMinedRow, laneRecMinedFloor, laneRecMissing, laneRecNotMaster:
+			default:
+				counted[rec.Hash] = struct{}{}
+			}
 		}
 
 		return nil
@@ -517,9 +551,9 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 	j.finish(&res)
 	logLaneRestartDisagreements(ctx, deps, j, t)
 
-	deps.logger.Infof("[laneRestart] target %s at %d, cap height %d, window from %s (height %d): read %d records, %d bytes, in %s (%d external); today's reload read %d and kept %d; would keep %d, %d of them in a lane that caps nothing; %d lanes unknown; by outcome %v; sample one in %d: %v; %d of %d cap blocks without rows",
+	deps.logger.Infof("[laneRestart] target %s at %d, cap height %d, window from %s (height %d): read %d records, %d bytes, in %s (%d external, %d of them read); today's reload read %d and kept %d; would keep %d, %d of them in a lane that caps nothing; %d lanes unknown; by outcome %v; sample one in %d: %v; %d of %d cap blocks without rows",
 		t.target.String(), t.targetHeight, capHeight, res.window.From.Format(time.RFC3339Nano), res.window.FromHeight,
-		res.stats.Records, res.stats.Bytes, res.stats.Duration, res.stats.External,
+		res.stats.Records, res.stats.Bytes, res.stats.Duration, res.stats.External, res.stats.ExternalRead,
 		t.read, t.kept, res.records[laneRecKeep], res.keptWithoutCapGrant, res.unknownLanes, res.records, res.sampleRate, res.sample, res.capBlocksWithoutRows, res.capBlocks)
 
 	return res
@@ -561,8 +595,8 @@ func laneWindowStart(c *lane.Cap) time.Time {
 
 // laneCapCoverage counts the target chain's blocks from fromHeight, the scan height, to
 // targetHeight, and those the view has no usable rows for: not loaded, without rows, or folded on a
-// chain the floors do not hold.
-func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetHeight uint32) (blocks, withoutRows uint64) {
+// chain the floors do not hold. folded counts the last, which no wait brings back.
+func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetHeight uint32) (blocks, withoutRows, folded uint64) {
 	blocks = uint64(targetHeight-fromHeight) + 1
 	covered := uint64(0)
 	s := v.Snapshot()
@@ -574,19 +608,22 @@ func laneCapCoverage(v *lane.ChainView, ids map[uint32]bool, fromHeight, targetH
 		}
 
 		state, _ := s.Block(id)
-		if state == lane.BlockHasRows && (!s.Folded(id) || v.FloorValid()) {
+
+		switch {
+		case s.Folded(id) && !v.FloorValid():
+			folded++
+		case state == lane.BlockHasRows:
 			covered++
 		}
 	}
 
-	return blocks, blocks - min(blocks, covered)
+	return blocks, blocks - min(blocks, covered), folded
 }
 
-// laneJudge judges the window's records and holds the sample.
+// laneJudge judges the window's records, as the reload at rows does, and holds the sample.
 type laneJudge struct {
-	t    *laneRestartToday
-	view *lane.ChainView
-	caps map[uint8]lane.CapGrant
+	laneWindowJudge
+	t *laneRestartToday
 	// floor is the cap time: a record created before it was created below the cap height.
 	floor time.Time
 	// keptWithoutCapGrant counts kept records in a lane that caps nothing: one with no readable grant,
@@ -596,14 +633,6 @@ type laneJudge struct {
 	// have, up to laneRestartLaneSampleMax.
 	laneSample map[chainhash.Hash]laneTodayEntry
 	overflow   uint64
-}
-
-// capped reports whether pos is below its lane's cap grant. A lane with no readable grant caps
-// nothing.
-func (j *laneJudge) capped(pos uint64) bool {
-	g, ok := j.caps[lane.Lane(pos)]
-
-	return ok && g.Below(pos)
 }
 
 // judge judges one record and notes it in the sample.
@@ -637,27 +666,25 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 		return laneRecNotMaster
 	case rec.Missing:
 		return laneRecMissing
+	case rec.Creating:
+		return laneRecCreating
 	case rec.CreatedAt > 0 && rec.CreatedAt >= j.t.started.UnixMilli():
 		return laneRecAfterReload
-	case !lane.Valid(rec.LanePosition):
-		return laneRecNoPosition
-	case rec.Conflicting:
-		return laneRecConflicting
 	}
 
-	a := j.view.Lookup(rec.LanePosition)
+	if outcome := j.verdict(rec); outcome != laneRecKeep {
+		return outcome
+	}
 
-	switch {
-	case a.Via == lane.ViaUnread:
+	if parentPositionsMissing(rec) {
+		return laneRecNoParentPosition
+	}
+
+	switch over, unread := j.parentOverCap(rec.ParentLanePositions); {
+	case unread:
 		return laneRecNotLoaded
-	case a.Mined && a.Via == lane.ViaFloor:
-		return laneRecMinedFloor
-	case a.Mined:
-		return laneRecMinedRow
-	case rec.Coinbase:
-		return laneRecCoinbase
-	case j.capped(rec.LanePosition):
-		return laneRecCapped
+	case over:
+		return laneRecCappedParent
 	}
 
 	if g, ok := j.caps[lane.Lane(rec.LanePosition)]; !ok || g.First <= lane.FirstPosition {

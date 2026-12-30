@@ -25,6 +25,8 @@ import (
 // context error. A failed unlock comes before the store, so it carries no marker and is labelled by
 // its inner error.
 func TestReleaseCatchupLock_QuickValidationMarkersAreLocal(t *testing.T) {
+	t.Parallel()
+
 	const caller = "quickValidateBlockAsync"
 
 	hash := "0000000000000000000000000000000000000000000000000000000000000001"

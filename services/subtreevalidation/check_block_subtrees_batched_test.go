@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -96,16 +97,21 @@ func (p *publishSpy) PublishTxMeta(txMeta *meta.Data, txHash *chainhash.Hash, in
 	p.Validator.PublishTxMeta(txMeta, txHash, inBlock, parentLanes)
 }
 
-// spyChecker records which transactions reached the script check.
+// spyChecker records which transactions reached the script check, and with heights set, the parent
+// heights each was checked with.
 type spyChecker struct {
 	validator.BlockBatchChecker
 	mu      sync.Mutex
 	checked map[chainhash.Hash]bool
+	heights map[chainhash.Hash][]uint32
 }
 
 func (s *spyChecker) CheckExtendedTransaction(ctx context.Context, tx *bt.Tx, blockHeight uint32, utxoHeights []uint32, opts *validator.Options) error {
 	s.mu.Lock()
 	s.checked[*tx.TxIDChainHash()] = true
+	if s.heights != nil {
+		s.heights[*tx.TxIDChainHash()] = append([]uint32(nil), utxoHeights...)
+	}
 	s.mu.Unlock()
 
 	return s.BlockBatchChecker.CheckExtendedTransaction(ctx, tx, blockHeight, utxoHeights, opts)
@@ -976,7 +982,7 @@ func TestProcessTransactionsBatched_ForgedExtensionFails(t *testing.T) {
 	checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
 	require.True(t, ok)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{forged}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{forged}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.ErrorIs(t, err, errors.ErrTxInvalid)
 	requireAbsent(t, f, []*bt.Tx{forged})
 }
@@ -999,7 +1005,7 @@ func TestProcessTransactionsBatched_CoinbaseIsNeverAParent(t *testing.T) {
 
 	spy := &spyChecker{BlockBatchChecker: inner, checked: map[chainhash.Hash]bool{}}
 
-	_ = f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{coinbase, spender}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	_ = f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{coinbase, spender}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 
 	require.False(t, spy.checked[*spender.TxIDChainHash()], "a spend of the subtree data's coinbase must not reach the batch script check")
 	require.False(t, spy.checked[*coinbase.TxIDChainHash()])
@@ -1018,11 +1024,11 @@ func TestProcessTransactionsBatched_InvalidBodiesFailBeforeWriting(t *testing.T)
 	a := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
 	b := opTrueTx(t, 2, []*bt.Tx{root}, []uint32{0})
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{a, b}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{a, b}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.ErrorIs(t, err, errors.ErrBlockInvalid)
 
 	child := opTrueTx(t, 3, []*bt.Tx{a}, []uint32{0})
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{child, a}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{child, a}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.ErrorIs(t, err, errors.ErrBlockInvalid)
 
 	require.Zero(t, f.store.multiCalls.Load())
@@ -1049,7 +1055,7 @@ func TestProcessTransactionsBatched_FailedSpendGoesThroughTodaysPath(t *testing.
 	winner := opTrueTx(t, 2, []*bt.Tx{roots[1]}, []uint32{0})
 	child := opTrueTx(t, 3, []*bt.Tx{winner}, []uint32{0})
 
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner, child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Positive(t, f.store.multiCalls.Load())
 
@@ -1058,6 +1064,71 @@ func TestProcessTransactionsBatched_FailedSpendGoesThroughTodaysPath(t *testing.
 	md, err := f.store.Get(context.Background(), loser.TxIDChainHash())
 	require.NoError(t, err)
 	require.True(t, md.Conflicting, "the per-transaction path creates a double spend in a block as conflicting")
+}
+
+// At lanes the batch path takes each parent's height from the lane rows, by the per-transaction path's
+// rule: a row's height reaches the check, and a parent the index cannot judge is neither checked nor
+// written here, so the per-transaction path returns its error.
+func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		wantErr  string
+	}{
+		{name: "a row's height", position: lanetest.RowPos},
+		{name: "a position the index cannot judge", position: lanetest.UnloadedPos, wantErr: "the lane index cannot say whether parent transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchedFixture(t, blockchain.FSMStateCATCHINGBLOCKS)
+			r := lanetest.Install(t, lanetest.Options{})
+
+			source := f.store.Store.(interface {
+				SetLanePositionSource(utxo.LanePositionSource)
+			})
+			source.SetLanePositionSource(tests.NewScriptedLanePositions(tc.position, lanetest.UnminedPos+1))
+			t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+			root := storedRoot(t, f, 1, opTrue)
+			child := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
+
+			f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
+			require.True(t, ok)
+
+			spy := &spyChecker{BlockBatchChecker: checker, checked: map[chainhash.Hash]bool{}, heights: map[chainhash.Hash][]uint32{}}
+
+			err := f.server.processTransactionsBatched(context.Background(), spy, []*bt.Tx{child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{},
+				r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip)))
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.False(t, spy.checked[*child.TxIDChainHash()], "the batch path did not check it")
+				require.Zero(t, f.store.multiCalls.Load(), "nor write it")
+				requireAbsent(t, f, []*bt.Tx{child})
+
+				h, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+				require.NoError(t, err)
+				spend, err := f.store.GetSpend(context.Background(), &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: h})
+				require.NoError(t, err)
+				require.Nil(t, spend.SpendingData, "the parent's output is still unspent")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, []uint32{lanetest.RowHeight}, spy.heights[*child.TxIDChainHash()])
+			require.Positive(t, f.store.multiCalls.Load(), "the batch path wrote it")
+			requireCreatedUnmined(t, f, []*bt.Tx{child})
+
+			h, err := util.UTXOHashFromOutput(root.TxIDChainHash(), root.Outputs[0], 0)
+			require.NoError(t, err)
+			spend, err := f.store.GetSpend(context.Background(), &utxo.Spend{TxID: root.TxIDChainHash(), Vout: 0, UTXOHash: h})
+			require.NoError(t, err)
+			require.NotNil(t, spend.SpendingData, "the parent's output is spent")
+			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
+	}
 }
 
 // Lists are cut by the configured size, in block order, and a chain that spans
@@ -1072,7 +1143,7 @@ func TestProcessTransactionsBatched_CutsLists(t *testing.T) {
 	roots := []*bt.Tx{storedRoot(t, f, 1, opTrue), storedRoot(t, f, 2, opTrue), storedRoot(t, f, 3, opTrue)}
 	txs := chainedTxs(t, roots, 4)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), f.store.multiCalls.Load(), "12 transactions in lists of 4")
 	requireCreatedUnmined(t, f, txs)
@@ -1211,7 +1282,7 @@ func TestProcessTransactionsBatched_StoreFaultIsRetryable(t *testing.T) {
 	checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
 	require.True(t, ok)
 
-	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{})
+	err := f.server.processTransactionsBatched(context.Background(), checker, txs, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil)
 	require.ErrorIs(t, err, errors.ErrProcessing)
 	require.NotErrorIs(t, err, errors.ErrTxInvalid)
 	require.NotErrorIs(t, err, errors.ErrBlockInvalid)
@@ -1268,7 +1339,7 @@ func TestProcessTransactionsBatched_StepMetricsSeparateReadsFromChecks(t *testin
 
 		resolveBefore, tailBefore := batchStepSum(t, "resolve"), batchStepSum(t, "check_after_reads")
 
-		require.NoError(t, f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}))
+		require.NoError(t, f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil))
 
 		require.GreaterOrEqual(t, batchStepSum(t, "resolve")-resolveBefore, delay.Seconds(), "resolve covers the parent reads")
 		require.Less(t, batchStepSum(t, "check_after_reads")-tailBefore, delay.Seconds(), "a fast check leaves little after the reads")
@@ -1284,7 +1355,7 @@ func TestProcessTransactionsBatched_StepMetricsSeparateReadsFromChecks(t *testin
 
 		tailBefore := batchStepSum(t, "check_after_reads")
 
-		require.NoError(t, f.server.processTransactionsBatched(context.Background(), &slowChecker{BlockBatchChecker: inner, delay: delay}, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}))
+		require.NoError(t, f.server.processTransactionsBatched(context.Background(), &slowChecker{BlockBatchChecker: inner, delay: delay}, []*bt.Tx{tx}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, nil))
 
 		require.GreaterOrEqual(t, batchStepSum(t, "check_after_reads")-tailBefore, delay.Seconds(), "a slow check shows after the reads")
 	})
@@ -1527,7 +1598,7 @@ func TestProcessTransactionsBatched_FallbackCarriesBranchCoinTimes(t *testing.T)
 	loser := opTrueTx(t, 1, []*bt.Tx{roots[0]}, []uint32{0})
 	winner := opTrueTx(t, 2, []*bt.Tx{roots[1]}, []uint32{0})
 
-	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner}, chainhash.Hash{}, batchedTestHeight, 1_700_000_000, 1_700_000_000, f.fork, map[uint32]bool{})
+	err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{loser, winner}, chainhash.Hash{}, batchedTestHeight, 1_700_000_000, 1_700_000_000, f.fork, map[uint32]bool{}, nil)
 	require.NoError(t, err)
 
 	f.recorder.mu.Lock()

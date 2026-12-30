@@ -28,6 +28,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -2086,6 +2089,34 @@ func TestMarkSkippedForkTxs_FailuresKeepItPending(t *testing.T) {
 			require.Equal(t, []byte{0}, record, "a run that finished records that nothing is pending")
 		})
 	}
+
+	t.Run("deferred lane mark cannot be recorded", func(t *testing.T) {
+		items, _, _, y := skippedForkSetup(t, true, true, withLaneMigration(settings.LaneMigrationLanes))
+		ba := items.blockAssembler
+
+		lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+		t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+		ba.utxoStore = &failingMarkStore{
+			Store:         items.utxoStore,
+			lanePositions: map[chainhash.Hash]uint64{*y.TxIDChainHash(): lane.Pack(1, 9)},
+			stamped:       []chainhash.Hash{*y.TxIDChainHash()},
+		}
+		client := &countingStateClient{ClientI: ba.blockchainClient, failRecheck: true}
+		ba.blockchainClient = client
+
+		require.ErrorContains(t, ba.markSkippedForkTxs(t.Context(), false), SkippedForkRecheckStateKey)
+		require.True(t, ba.skippedForkMarkPending)
+		require.Contains(t, ba.skippedForkRecheck, *y.TxIDChainHash())
+		record, err := ba.blockchainClient.GetState(t.Context(), SkippedForkMarkStateKey)
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, record, "the restart must retry the skipped fork")
+		require.Zero(t, client.recheckWrites, "the refused write did not record the deferred hash")
+
+		client.failRecheck = false
+		require.NoError(t, ba.markSkippedForkTxs(t.Context(), false))
+		require.ElementsMatch(t, []chainhash.Hash{*y.TxIDChainHash()}, recordedLaneRecheck(t, ba))
+	})
 }
 
 // TestMarkSkippedForkTxs_WaitsForMinedSet: a fork block block validation has not finished is
@@ -3007,18 +3038,42 @@ func TestRunOwedSkippedForkWork_RunsARecheckOffTheTip(t *testing.T) {
 	require.False(t, ba.reconcileDue(time.Now()), "nothing is owed, so the idle wake is not due")
 }
 
+// stampingStore reads its store and adds markOwed to one record.
+type stampingStore struct {
+	utxo.Store
+	stamped chainhash.Hash
+}
+
+func (s *stampingStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, requested...); err != nil {
+		return err
+	}
+
+	for _, it := range items {
+		if it.Hash == s.stamped && it.Err == nil && slices.Contains(requested, fields.MarkOwed) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.MarkOwed = true
+		}
+	}
+
+	return nil
+}
+
 // heldTxReorgSetup builds the case a missing fork subtree leaves to the pool. Block assembly is
 // on A2 and holds Y. F2, a sibling of A2 whose subtree files are gone, was the best tip for a
 // moment and block validation marked Y mined in it; C2 and C3 overtook it before block assembly
 // looked. Following the best header is a reorg from A2 to C3 over a moved-back block, A2, whose
 // transactions do not include Y, so the reorg's mark leaves Y marked mined. F2 is returned with
 // the block assembler's client, which does not serve the best-tip order.
-func heldTxReorgSetup(t *testing.T) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
+func heldTxReorgSetup(t *testing.T, opts ...func(*settings.Settings)) (*baTestItems, *noBestTipOrderClient, *model.BlockHeader, *model.BlockHeader, *bt.Tx) {
 	t.Helper()
 	initPrometheusMetrics()
 	ctx := t.Context()
 
-	items := setupBlockAssemblyTest(t, withCoinbaseMaturity(testCoinbaseMaturity))
+	items := setupBlockAssemblyTest(t, append([]func(*settings.Settings){withCoinbaseMaturity(testCoinbaseMaturity)}, opts...)...)
 	ba := items.blockAssembler
 	ba.subtreeProcessor.Stop(context.Background())
 	stp, err := subtreeprocessor.NewSubtreeProcessor(ctx, ulogger.TestLogger{}, ba.settings, items.blobStore, items.blockchainClient, items.utxoStore, items.newSubtreeChan)
@@ -3216,6 +3271,32 @@ func TestMarkSkippedForkTxs_HeldRepairOfAGoneForkBlock(t *testing.T) {
 		requireBlockAssemblyTip(t, items, c3)
 		require.NotZero(t, unminedSince(t, items, y))
 		require.Zero(t, unminedSince(t, items, v), "V is no transaction of a fork block whose subtree is gone")
+	})
+
+	// At lanes Z, held and stamped, cannot be judged, and its recheck record cannot be written. Y is
+	// still repaired, and Z stays on the recheck for the next tip write.
+	t.Run("at lanes the recheck record of an undecided held tx is refused", func(t *testing.T) {
+		items, client, f2, c3, y := heldTxReorgSetup(t, withLaneMigration(settings.LaneMigrationLanes))
+		ba := items.blockAssembler
+		ctx := t.Context()
+
+		z := replayPoolTx(y.TxIDChainHash(), 70)
+		_, err := items.utxoStore.(*utxosql.Store).Create(ctx, z, 1)
+		require.NoError(t, err)
+
+		ba.subtreeProcessor.AddBatch([]subtree.Node{{Hash: *z.TxIDChainHash(), Fee: 1, SizeInBytes: uint64(len(z.Bytes()))}}, []*subtree.TxInpoints{{}})
+		require.Eventually(t, func() bool { return ba.subtreeProcessor.GetCurrentTxMap().Exists(*z.TxIDChainHash()) }, 5*time.Second, 10*time.Millisecond)
+
+		ba.utxoStore = &stampingStore{Store: items.utxoStore, stamped: *z.TxIDChainHash()}
+		ba.blockchainClient = &countingStateClient{ClientI: client, failRecheck: true}
+		ba.skippedForkBlocksMarked = map[chainhash.Hash]uint32{}
+
+		_, f2Meta, err := items.blockchainClient.GetBlockHeader(ctx, f2.Hash())
+		require.NoError(t, err)
+
+		require.NoError(t, ba.repairHeldTxsOfGoneBlocks(ctx, []blockHeaderWithMeta{{header: f2, meta: f2Meta}}, c3))
+		require.NotZero(t, unminedSince(t, items, y), "Y is repaired although Z's record cannot be written")
+		require.Contains(t, ba.skippedForkRecheck, *z.TxIDChainHash())
 	})
 
 	// A read of the pool cut short is not an empty pool.

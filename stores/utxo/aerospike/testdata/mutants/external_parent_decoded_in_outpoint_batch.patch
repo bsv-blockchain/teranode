@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2467 at get.go sendOutpointBatch: an external parent goes back
+through the decoding reader, every output its own objects, instead of externalParentOutputs.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^parent_outputs_read_whole$
+Mutant-Expect: allocated objects by the parent's outputs
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/get.go b/stores/utxo/aerospike/get.go
+index f9d7fa887d..5dce547e4f 100644
+--- a/stores/utxo/aerospike/get.go
++++ b/stores/utxo/aerospike/get.go
+@@ -2079,5 +2079,6 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
+
+ 				if !handled {
+-					outputs, readErr = s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
++					opened.close()
++					outputs, _, readErr = s.decodedExternalOutputs(readCtx, previousTxHash, creationHeight) // mutant: decode the whole parent
+ 				}
+ 			}()

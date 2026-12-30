@@ -54,6 +54,8 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -412,7 +414,8 @@ CREATE TABLE IF NOT EXISTS tx_mined (
 -- partition whose deep stamp has started and completed respectively. They are created now and
 -- written by nothing until the stamp of build step 5 exists, except by the interim drop, which
 -- raises all three together so that the ordering constraint holds on a database the interim
--- build made: 288 x floor <= stamp_complete_floor <= stamp_fence. The constraint is in the DDL
+-- build made: W x floor <= stamp_complete_floor <= stamp_fence, W being the database's tx_mined
+-- partition width (288 at the default retention, written in by schemaFor). The constraint is in the DDL
 -- from the first build that has the columns because there is no migration, so a constraint
 -- added later would never reach a database an earlier build created.
 CREATE TABLE IF NOT EXISTS tx_mined_floor (
@@ -700,9 +703,16 @@ CREATE INDEX IF NOT EXISTS tx_ident_off_chain_idx ON tx_ident (off_chain_since)
 
 `
 
-// CreateSchema installs the M1 schema. Idempotent.
-func CreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, schemaSQL); err != nil {
+// CreateSchema installs the M1 schema with the database's partition widths. Idempotent. The widths
+// reach only a database whose tables it creates: an existing table keeps the constraints it was
+// created with, which is why the widths are the database's and never change.
+func CreateSchema(ctx context.Context, pool *pgxpool.Pool, widths PartitionWidths) error {
+	schema, err := schemaFor(widths)
+	if err != nil {
+		return err
+	}
+
+	if _, err := pool.Exec(ctx, schema); err != nil {
 		return err
 	}
 
@@ -721,20 +731,45 @@ func CreateSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	return assertSchemaShape(ctx, pool)
 }
 
+// widthLiterals are the two constraints in schemaSQL that name the tx_mined width, in the form the
+// schema writes them at the reference width.
+var widthLiterals = []string{
+	"floor * 288 <= stamp_complete_floor",
+	"window_start % 288 = 0",
+}
+
+// schemaFor is schemaSQL with the database's tx_mined width written into the constraints that name
+// it. A constraint that holds only at 288 would refuse the first partition drop, or the first
+// completion record, of a narrower database.
+func schemaFor(widths PartitionWidths) (string, error) {
+	schema := schemaSQL
+	width := strconv.FormatUint(uint64(widths.TxMined), 10)
+
+	for _, lit := range widthLiterals {
+		if n := strings.Count(schema, lit); n != 1 {
+			return "", errors.NewProcessingError("[utxoset] the schema names %q %d times, not once; the width cannot be written into it", lit, n)
+		}
+
+		schema = strings.Replace(schema, lit, strings.Replace(lit, "288", width, 1), 1)
+	}
+
+	return schema, nil
+}
+
 // openLaneColumns reports whether this database has lane_position on its identity tables, adding
-// those three columns first when lane positions are on. The columns are not in the schema, because
-// a NULL in a row that has no other NULL adds a null bitmap, which is 8 bytes of heap and WAL per
-// row with nothing to show for them. A database that has never had lane positions on keeps the
+// those three columns first when add is set, which New does at shadow. The columns are not in the
+// schema, because a NULL in a row that has no other NULL adds a null bitmap, which is 8 bytes of
+// heap and WAL per row with nothing to show for them. A database that has never had lane positions on keeps the
 // rows main writes, until an operator installs the lane schema with PrepareLaneSchema. The other
 // five lane columns arrive only that way, and this build writes them only once PrepareLaneSchema
-// has installed them, so turning lane positions on adds only those three identity columns.
+// has installed them, so a start at shadow adds only those three identity columns.
 //
-// A process with the flag off still looks, because the columns outlive the flag: on a database
+// A process with lane positions off still looks, because the columns outlive the flag: on a database
 // where they exist, the statements that copy a record's payload keep carrying the position. A process
-// started before another one added the columns does not see them until it restarts, so switch the
-// flag on, or install the lane schema, with every process of a node stopped.
-func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, on bool) (bool, error) {
-	if on {
+// started before another one added the columns does not see them until it restarts, so move to
+// shadow, or install the lane schema, with every process of a node stopped.
+func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, add bool) (bool, error) {
+	if add {
 		if err := addLanePositionColumns(ctx, pool, laneColumnMigrationLimit); err != nil {
 			return false, err
 		}
@@ -756,8 +791,9 @@ func openLaneColumns(ctx context.Context, pool *pgxpool.Pool, on bool) (bool, er
 // three openLaneColumns opens: parent_lane_positions on every table that carries a record's
 // payload (parents), and lane_position on utxo and spend_journal (coins). It only looks. These
 // columns arrive with PrepareLaneSchema, run as the table owner with the node stopped, so a store
-// opened with lane positions on but without them writes what it can and counts the rest. Each needs
-// the identity columns too, because the statements that write them are the lane forms.
+// opened at shadow without them writes what it can and counts the rest, and New refuses to open at
+// lanes without them. Each needs the identity columns too, because the statements that write them are
+// the lane forms.
 func openLaneCopyColumns(ctx context.Context, pool *pgxpool.Pool, laneColumn bool) (parents, coins bool, err error) {
 	if !laneColumn {
 		return false, false, nil
@@ -791,7 +827,7 @@ func schemaHasAll(ctx context.Context, pool *pgxpool.Pool, tables []string, colu
 var laneColumnTables = []string{"tx_ident", "tx_mined", "preserved_parent"}
 
 // laneOwnPositionColumns are the lane_position columns of laneColumnTables: the only lane columns
-// that opening the store with lane positions on adds.
+// that opening the store at shadow adds.
 func laneOwnPositionColumns() []laneSchemaColumn {
 	cols := make([]laneSchemaColumn, 0, len(laneColumnTables))
 	for _, table := range laneColumnTables {
@@ -864,7 +900,7 @@ func (s *Store) LaneSchemaInstalled(ctx context.Context) (bool, error) {
 }
 
 // addLanePositionColumns gives the database the lane_position column of each of laneColumnTables,
-// which is all that opening the store with lane positions on adds.
+// which is all that opening the store at shadow adds.
 func addLanePositionColumns(ctx context.Context, pool *pgxpool.Pool, limit time.Duration) error {
 	return addLaneColumns(ctx, pool, laneOwnPositionColumns(), limit)
 }

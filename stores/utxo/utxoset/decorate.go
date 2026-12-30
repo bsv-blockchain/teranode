@@ -31,7 +31,7 @@ SELECT k.ref, u.satoshis, u.script, u.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, ref)
   JOIN utxo u
     ON u.leaf = k.leaf
-   AND u.ukey = k.ukey
+   AND u.ukey >= k.ukey AND u.ukey <= k.ukey
    AND u.txid = k.txid`
 
 // inputRef identifies one input across a batch of transactions.

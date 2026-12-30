@@ -8,17 +8,21 @@ validation operations.
 package validator
 
 import (
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
 // Options defines the configuration options for validation operations
 type Options struct {
 	// SkipUtxoCreation determines whether UTXO creation should be skipped
-	// When true, the validator won't create new UTXOs for transaction outputs
+	// When true, the validator won't create new UTXOs for transaction outputs. Under strict lane
+	// input it cannot be combined with AddTXToBlockAssembly while block assembly runs: Validate
+	// refuses that before it spends.
 	SkipUtxoCreation bool
 
 	// AddTXToBlockAssembly determines whether transactions should be added to block assembly
-	// When true, validated transactions are forwarded to the block assembly process
+	// When true, validated transactions are forwarded to the block assembly process. It defaults to
+	// true, so a SkipUtxoCreation call under strict lane input must set it false.
 	AddTXToBlockAssembly bool
 
 	// SkipPolicyChecks determines whether policy checks should be skipped
@@ -130,6 +134,12 @@ type Options struct {
 	// ProcessingError, never a verdict. Unset, the store is read without the check.
 	CandidateBaseID  uint32
 	CandidateBaseSet bool
+
+	// CandidateParent, when set, is the hash of the candidate block's parent. At
+	// utxostore_laneMigration lanes the validator reads a parent transaction's creation height
+	// from the lane rows of that chain, so a parent mined on the candidate's own fork after the
+	// switch is found there. Unset, as for a mempool transaction, it reads the main chain.
+	CandidateParent *chainhash.Hash
 
 	// UnconfirmedParentsAtCandidateHeight makes the unconfirmedParentHeight
 	// sentinel resolve to the candidate block height instead of failing closed
@@ -439,6 +449,14 @@ func WithCandidateBase(id uint32) Option {
 	return func(o *Options) {
 		o.CandidateBaseID = id
 		o.CandidateBaseSet = true
+	}
+}
+
+// WithCandidateParent names the candidate block's parent, whose chain the lanes parent-height
+// lookup reads (Options.CandidateParent).
+func WithCandidateParent(hash chainhash.Hash) Option {
+	return func(o *Options) {
+		o.CandidateParent = &hash
 	}
 }
 

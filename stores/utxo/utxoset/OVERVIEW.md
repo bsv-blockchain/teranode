@@ -86,6 +86,7 @@ The shared conformance tests in `stores/utxo/tests` run against all three stores
 Three ideas hold for every table:
 
 - **Partitions.** A big table is split into child tables. Most are split by a block-height range. Old data leaves with a `DROP TABLE` of a whole partition, which costs the same however many rows it holds and makes no work for autovacuum.
+- **Widths and horizons follow the retention.** Every block count in this document is the value at the default `global_blockHeightRetention` of 288. Here R is the UTXO store retention, `global_blockHeightRetention` plus `utxostore_blockHeightRetentionAdjustment`, the value block assembly's deep-reorg halt and reset also use. At another retention R, a new database's partition widths, both retentions and the stamp depth are that value x R / 288, rounded up, and the create probe's reach is five retentions plus one journal and one `tx_mined` partition. An existing database keeps its recorded widths, so its stamp depth rounds up to its `tx_mined` width and its probe reach adds its own widths. At R = 8 the `tx_body` partitions are 2 blocks wide, the journal and `tx_mined` partitions 8, and both retentions and the stamp depth 8. The widths belong to the database: they are recorded in `utxoset_widths` when the schema is first created and never change, because a partition's name is its first height divided by the width. A database created before the record keeps 48/288/288. A later retention moves the horizons but not the widths; a reset of the store adopts new widths. On a new database below R = 200 the journal retention or the stamp depth falls under the reorg depth the node accepts, and the store refuses to start unless `utxostore_allowRetentionBelowReorgDepth` is on. On a database with wider recorded partitions, or with an explicit journal retention, the floors are checked on those values instead. R must be at least 2 even then.
 - **Leaves.** The `utxo` and `tx_ident` tables are split eight ways by `leaf = txid[0] & 7`, the low three bits of the first byte of the transaction id. All the outputs of one transaction are thus in one partition.
 - **The full transaction id is checked in every statement.** The UTXO key is shorter than the id (see below), so the key finds candidates and the full 32-byte id decides.
 
@@ -243,10 +244,19 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 |---|---|---|
 | `utxostore` URL `utxoset://...` | | Selects this store |
 | `utxostore_skipTxBodyBelowCheckpoint` | off | Below the highest checkpoint, keep no body. Saves most of the write volume during sync |
-| `utxostore_spendJournalRetentionBlocks` | 288 | How long undo copies stay. At most 1,440 |
+| `utxostore_spendJournalRetentionBlocks` | 0 | How long undo copies stay. 0 follows the UTXO store retention R. At most five retentions (1,440 at 288) |
+| `utxostore_allowRetentionBelowReorgDepth` | off | Start even when the retention puts the journal retention or the stamp depth below the reorg depth the node accepts. For scaling networks only |
 | `utxostore_retainWindowsIndefinitely` | off | Keep every partition, for an archive node. The stamp still runs |
 
 The store needs a **new database**. A schema check at startup refuses a database from an earlier layout, and there is no migration. Every connection uses `plan_cache_mode = force_custom_plan`, so PostgreSQL plans each statement with its real parameters; several statements depend on that to skip partitions.
+
+**At `utxostore_laneMigration=lanes`.** Each new transaction carries a lane position, the 8-byte place it took in one of the node's lanes, and at `lanes` block validation records a block's transactions as lane rows in the blockchain store instead of writing the block onto each record. utxoset runs there, with three changes:
+
+- **No new containment above the checkpoint.** `SetMinedMulti` refuses, so mining at `lanes` writes no `tx_mined` row. `MarkTransactionsOnLongestChain` leaves the unmined marker as it is.
+- **Identity rows leave through the pruner.** Before a `tx_body` partition drops, the carry's read judges each waiting identity row created below the drop bound by its own lane position. It deletes the row when the lane index judges that position settled at the pruner height, for example when a main-chain block at or below the pruner height took it at least the lane depth (`settings.LaneDepth`: the larger of the UTXO store retention and the coinbase maturity, 288 blocks by default) below the index's tip. A settled row still stays while it is locked, while it was created less than the retention below the pruner height, or while the journal recorded one of the spends it made less than the retention below it. Every row that stays has its body carried, and the journal's copy-forward carries the spends of the rows that stay. With no ready lane index the pruner keeps every row and logs a warning.
+- **A retired transaction answers with no block while a UTXO or an undo copy of it remains.** `Get` answers it from those, and `Unspend` restores its coin at "no block yet". Once its last UTXO is spent and the undo copies of those spends have dropped, the store no longer holds it.
+
+Only the Aerospike and utxoset stores run at `lanes`, and neither runs it with `utxostore_useCreateFirstOrder` on. utxoset refuses to open at `lanes` until `teranode-cli prepare-lane-schema` has installed the lane copy columns (`parent_lane_positions`, and `lane_position` on `utxo` and `spend_journal`). Lane input is strict there: without `lane_position` on those two tables every spend of a stored output would be refused, and without `parent_lane_positions` new records would keep no copy of their parents' positions.
 
 ## 14. Known limits
 
@@ -273,6 +283,7 @@ The store needs a **new database**. A schema check at startup refuses a database
 | Containment, mark on longest chain | `set_mined.go`, `tx_mined.go`, `mark_on_longest_chain.go` |
 | The stamp and its fence | `stamp.go`, `fence.go`, `services/pruner/stamp_worker.go` |
 | The pruner, the copy-forward, the carry | `pruner.go`, `spend_journal.go`, `tx_body.go` |
+| The lane rule: identity rows retired at `lanes`, the journal judged at `shadow` | `lane_prune.go` |
 | Unspend | `unspend.go` |
 | Conflicts | `conflicting.go`, `conflicting_reads.go`, `conflict_wal.go`, `spends_made_by.go` |
 | Freeze and reassign | `freeze.go`, `reassign.go` |

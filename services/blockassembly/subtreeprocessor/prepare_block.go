@@ -288,10 +288,6 @@ func (stp *SubtreeProcessor) openSubtree(ctx context.Context, hash *chainhash.Ha
 	return reader, nil
 }
 
-// subtreeHeaderSize is the head of a subtree file: the root, the fees, the size in bytes and the leaf
-// count, in that order.
-const subtreeHeaderSize = 32 + 8 + 8 + 8
-
 // readSubtreeLength reads the leaf count a subtree file's header claims, and checks that the header's root
 // is the key. It reads no node: whatever reads the nodes next fails on a count the file does not hold.
 func (stp *SubtreeProcessor) readSubtreeLength(ctx context.Context, hash *chainhash.Hash) (uint64, error) {
@@ -304,7 +300,7 @@ func (stp *SubtreeProcessor) readSubtreeLength(ctx context.Context, hash *chainh
 		_ = reader.Close()
 	}()
 
-	var header [subtreeHeaderSize]byte
+	var header [subtreeHeaderLen]byte
 	if _, err = io.ReadFull(reader, header[:]); err != nil {
 		return 0, errors.NewProcessingError("error reading the header of subtree %s", hash.String(), err)
 	}
@@ -313,7 +309,7 @@ func (stp *SubtreeProcessor) readSubtreeLength(ctx context.Context, hash *chainh
 		return 0, errors.NewProcessingError("subtree %s does not hash to its key", hash.String())
 	}
 
-	return binary.LittleEndian.Uint64(header[subtreeHeaderSize-8:]), nil
+	return binary.LittleEndian.Uint64(header[subtreeHeaderLen-8:]), nil
 }
 
 // takePreparedTxMap returns the map prepared for block, waiting for it if it is still being

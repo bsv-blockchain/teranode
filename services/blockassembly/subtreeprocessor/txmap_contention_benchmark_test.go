@@ -180,7 +180,7 @@ func benchmarkPhaseAInsertOwners(b *testing.B, totalTx, numSubtrees int) {
 	for i := 0; i < b.N; i++ {
 		m = NewSortedHashSet(totalTx)
 
-		ins := newBucketInserter(m, runtime.GOMAXPROCS(0))
+		ins := newBucketInserter(context.Background(), m, runtime.GOMAXPROCS(0))
 
 		g := errgroup.Group{}
 		g.SetLimit(benchConcurrentSubtreeReads)

@@ -834,6 +834,8 @@ func (c *addBlockTolerantInvalidateRecordingClient) InvalidateBlock(ctx context.
 // Mutation proof: remove the !opts.IsRevalidation gate and the revalidation run records a strike
 // against the stale announcing peer, reddening the "no strike" assertion.
 func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
+	t.Parallel()
+
 	initPrometheusMetrics()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1001,6 +1003,8 @@ func TestOptimisticCorrupt_StrikeGatedOnRevalidation(t *testing.T) {
 // TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute: a block queued before any route stored
 // it is left alone once one has, and every other combination still runs the subtree check.
 func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name                string
 		queuedUnstored      bool
@@ -1067,6 +1071,8 @@ func TestReValidateBlock_QueuedUnstoredBlockStoredByAnotherRoute(t *testing.T) {
 // block's write gate or owns its validation, the worker writes nothing and returns at once, and the
 // block is queued again with its flags and no retry spent, only once that validation is done.
 func TestProcessRevalidation_WriteGateHeldDoesNotHoldWorker(t *testing.T) {
+	t.Parallel()
+
 	initPrometheusMetrics()
 
 	queuedBlock := func(block *model.Block) revalidateBlockData {

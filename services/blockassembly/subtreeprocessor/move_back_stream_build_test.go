@@ -54,6 +54,8 @@ func requireSameSubtrees(t *testing.T, want, got *SubtreeProcessor) {
 // bulkBuildSubtrees leaves for the same nodes in one slice: whole subtrees, a partial one, none, and
 // the edge where the open subtree fills exactly.
 func TestStreamBuildSubtrees_MatchesBulkBuild(t *testing.T) {
+	t.Parallel()
+
 	// the open subtree of a new processor holds the coinbase placeholder, so it takes size-1 nodes; a
 	// size of 1 is full from the start
 	for _, size := range []int{1, 2, 64} {

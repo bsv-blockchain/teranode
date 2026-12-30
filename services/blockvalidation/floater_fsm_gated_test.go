@@ -3,6 +3,8 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,7 +214,8 @@ func TestBlockValidation_OptimisticFloaterInvalidatedWhenCaughtUp(t *testing.T) 
 			lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 			lifecycleCancel()
 
-			blockValidation := NewBlockValidation(lifecycleCtx, ulogger.TestLogger{}, tSettings, tracker, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient, opts...)
+			logger := &errorRecordingLogger{Logger: ulogger.TestLogger{}}
+			blockValidation := NewBlockValidation(lifecycleCtx, logger, tSettings, tracker, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient, opts...)
 
 			// Optimistic path: ValidateBlock returns nil immediately after AddBlock; the
 			// floater is caught asynchronously.
@@ -245,6 +248,12 @@ func TestBlockValidation_OptimisticFloaterInvalidatedWhenCaughtUp(t *testing.T) 
 			case <-time.After(10 * time.Second):
 				t.Fatal("caught-up optimistic floater must be invalidated by the background goroutine (InvalidateBlock not called)")
 			}
+
+			// The goroutine reads the UTXO store for the verdict's log label after the invalidation,
+			// so wait for that line before the deferred cleanup closes the store under it.
+			require.Eventually(t, func() bool {
+				return slices.ContainsFunc(logger.errorLines(), func(line string) bool { return strings.Contains(line, "floater verdict") })
+			}, 10*time.Second, 10*time.Millisecond, "the background goroutine must log the floater verdict")
 		})
 	}
 }

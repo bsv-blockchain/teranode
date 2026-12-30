@@ -1,0 +1,22 @@
+Undoes bsv-blockchain/teranode#2484 at external_outputs.go oncePerIndex: every lookup of an output
+copies its script again, so inputs on one output each hold a copy.
+Mutant-Package: ./stores/utxo/aerospike
+Mutant-Run: ^TestExternalParentReadsCostTheOutputsUsed$/^inputs_on_one_output_share_its_script$
+Mutant-Expect: each hold a copy of its script
+Mutant-Tags: testtxmetacache
+
+diff --git a/stores/utxo/aerospike/external_outputs.go b/stores/utxo/aerospike/external_outputs.go
+index 5a9070472a..1f4e0d2a90 100644
+--- a/stores/utxo/aerospike/external_outputs.go
++++ b/stores/utxo/aerospike/external_outputs.go
+@@ -106,6 +106,10 @@ const onceScriptBytes = 128
+ // claiming one output each held their own copy: about 100,000 sendrawtransaction inputs on one
+ // script just under sharedScriptBytes held 6 to 8 GiB.
+ func (e *externalOutputs) oncePerIndex() func(vout uint32) *bt.Output {
++	if e != nil {
++		return e.output // mutant: no output answered once
++	}
++
+ 	var answered map[uint32]*bt.Output
+
+ 	return func(vout uint32) *bt.Output {

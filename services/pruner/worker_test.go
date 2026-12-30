@@ -740,31 +740,60 @@ func TestPhase1ErrorOnContextCancelIsNotAFailure(t *testing.T) {
 	require.Empty(t, pruneSvc.calls, "Phase 2 must not run")
 }
 
-// With pruner_skipPreserveParents set, Phase 1 is skipped on purpose, not failed:
-// Phase 2 still runs.
+// Phase 1 is skipped on purpose, not failed, with pruner_skipPreserveParents set and at
+// utxostore_laneMigration lanes, where the lane rule keeps parents and creates' unminedSince is
+// never cleared: Phase 2 still runs and the failure gauge resets. Off and shadow still run it.
 func TestSkipPreserveParentsStillPrunes(t *testing.T) {
 	initPrometheusMetrics()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	for _, tc := range []struct {
+		name         string
+		skipPreserve bool
+		step         settings.LaneMigration
+		wantPhase1   bool
+	}{
+		{"pruner_skipPreserveParents", true, settings.LaneMigrationOff, false},
+		{"lanes", false, settings.LaneMigrationLanes, false},
+		{"off", false, settings.LaneMigrationOff, true},
+		{"shadow", false, settings.LaneMigrationShadow, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prunerPreserveParentsFailing.Set(1) // a streak from an earlier cycle, which a skip or a success ends
 
-	mockStore := &utxo.MockUtxostore{}
-	mockStore.On("ProcessExpiredPreservations", mock.Anything, mock.Anything).Return(nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	pruneSvc := &recordingPruner{calls: make(chan uint32, 2)}
-	server := newPhase1TestServer(ctx, mockStore, pruneSvc, true)
+			mockStore := &utxo.MockUtxostore{}
+			mockStore.On("ProcessExpiredPreservations", mock.Anything, mock.Anything).Return(nil)
 
-	go server.prunerProcessor(ctx)
-	server.pruneNotify <- pruneSignal{blockHeight: 101, blockHash: chainhash.Hash{}}
+			if tc.wantPhase1 {
+				mockStore.On("GetPrunableUnminedTxIterator", mock.Anything).Return(emptyIterator{}, nil)
+			}
 
-	select {
-	case h := <-pruneSvc.calls:
-		require.Equal(t, uint32(101), h)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Phase 2 did not run with pruner_skipPreserveParents set")
+			pruneSvc := &recordingPruner{calls: make(chan uint32, 2)}
+			server := newPhase1TestServer(ctx, mockStore, pruneSvc, tc.skipPreserve)
+			server.settings.UtxoStore.LaneMigration = tc.step
+
+			go server.prunerProcessor(ctx)
+			server.pruneNotify <- pruneSignal{blockHeight: 101, blockHash: chainhash.Hash{}}
+
+			select {
+			case h := <-pruneSvc.calls:
+				require.Equal(t, uint32(101), h)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Phase 2 did not run")
+			}
+
+			if tc.wantPhase1 {
+				mockStore.AssertCalled(t, "GetPrunableUnminedTxIterator", mock.Anything)
+			} else {
+				mockStore.AssertNotCalled(t, "GetPrunableUnminedTxIterator", mock.Anything)
+			}
+
+			mockStore.AssertCalled(t, "ProcessExpiredPreservations", mock.Anything, uint32(101))
+			require.Equal(t, float64(0), testutil.ToFloat64(prunerPreserveParentsFailing))
+		})
 	}
-
-	mockStore.AssertNotCalled(t, "GetPrunableUnminedTxIterator", mock.Anything)
 }
 
 // A prune that fails after deleting records still counts them: each chunk commits on its own,

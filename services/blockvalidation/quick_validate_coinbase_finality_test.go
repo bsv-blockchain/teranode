@@ -138,6 +138,8 @@ func (h *preBindHarness) requirePreCSVHarness() {
 // block's own header time: When nLockTime equals the header time, Then the block is rejected and
 // never stored; When it is one below the header time, Then the block commits.
 func TestQuickValidateBlock_CoinbaseFinalityBoundaries(t *testing.T) {
+	t.Parallel()
+
 	const (
 		peerID         = "peer"
 		noBaseURL      = ""

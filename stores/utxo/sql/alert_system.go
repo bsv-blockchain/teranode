@@ -59,7 +59,9 @@ var freezeBeforeRecheck func()
 
 // FreezeUTXOs marks UTXOs as frozen, preventing them from being spent.
 // Returns an error if any UTXO is already spent or frozen.
-func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxostore.Spend, tSettings *settings.Settings) error {
+func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxostore.Spend, tSettings *settings.Settings) (err error) {
+	defer wrapDriverFault(&err)
+
 	txHashIDMap := make(map[string]int)
 
 	// check whether the UTXOs are already spent or frozen
@@ -165,7 +167,9 @@ func (s *Store) freezeOutput(ctx context.Context, id int, spend *utxostore.Spend
 
 // UnFreezeUTXOs removes the frozen status from UTXOs.
 // Returns an error if any UTXO is not frozen.
-func (s *Store) UnFreezeUTXOs(ctx context.Context, spends []*utxostore.Spend, tSettings *settings.Settings) error {
+func (s *Store) UnFreezeUTXOs(ctx context.Context, spends []*utxostore.Spend, tSettings *settings.Settings) (err error) {
+	defer wrapDriverFault(&err)
+
 	txHashIDMap := make(map[string]int)
 
 	// check whether the UTXOs are already spent or frozen
@@ -208,7 +212,9 @@ func (s *Store) UnFreezeUTXOs(ctx context.Context, spends []*utxostore.Spend, tS
 // ReAssignUTXO reassigns a frozen UTXO to a new transaction output.
 // The UTXO must be frozen before it can be reassigned.
 // The reassigned UTXO becomes spendable after ReAssignedUtxoSpendableAfterBlocks blocks.
-func (s *Store) ReAssignUTXO(ctx context.Context, utxo *utxostore.Spend, newUtxo *utxostore.Spend, tSettings *settings.Settings) error {
+func (s *Store) ReAssignUTXO(ctx context.Context, utxo *utxostore.Spend, newUtxo *utxostore.Spend, tSettings *settings.Settings) (err error) {
+	defer wrapDriverFault(&err)
+
 	// check whether the UTXO is frozen
 	q := `
             SELECT t.id, o.frozen

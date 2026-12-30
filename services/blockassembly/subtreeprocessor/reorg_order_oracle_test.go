@@ -38,22 +38,35 @@ func (c oracleCase) check() error {
 
 func TestOrderOracle_AcceptsParentFirst(t *testing.T) {
 	chainParent, x, c := oracleHash(1), oracleHash(2), oracleHash(3)
+	onChain := map[chainhash.Hash]struct{}{chainParent: {}}
 
-	require.NoError(t, oracleCase{
-		seq:      []chainhash.Hash{x, c},
-		inpoints: map[chainhash.Hash]*subtreepkg.TxInpoints{x: oracleInpoints(chainParent), c: oracleInpoints(x)},
-		onChain:  map[chainhash.Hash]struct{}{chainParent: {}},
-	}.check())
-}
+	tests := []struct {
+		name string
+		c    oracleCase
+	}{
+		{
+			name: "parent first",
+			c: oracleCase{
+				seq:      []chainhash.Hash{x, c},
+				inpoints: map[chainhash.Hash]*subtreepkg.TxInpoints{x: oracleInpoints(chainParent), c: oracleInpoints(x)},
+				onChain:  onChain,
+			},
+		},
+		{
+			name: "skips the coinbase placeholder",
+			c: oracleCase{
+				seq:      []chainhash.Hash{subtreepkg.CoinbasePlaceholderHashValue, x},
+				inpoints: map[chainhash.Hash]*subtreepkg.TxInpoints{x: oracleInpoints(chainParent)},
+				onChain:  onChain,
+			},
+		},
+	}
 
-func TestOrderOracle_SkipsCoinbasePlaceholder(t *testing.T) {
-	chainParent, x := oracleHash(1), oracleHash(2)
-
-	require.NoError(t, oracleCase{
-		seq:      []chainhash.Hash{subtreepkg.CoinbasePlaceholderHashValue, x},
-		inpoints: map[chainhash.Hash]*subtreepkg.TxInpoints{x: oracleInpoints(chainParent)},
-		onChain:  map[chainhash.Hash]struct{}{chainParent: {}},
-	}.check())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, tt.c.check())
+		})
+	}
 }
 
 func TestSubtreeShapeOracle(t *testing.T) {

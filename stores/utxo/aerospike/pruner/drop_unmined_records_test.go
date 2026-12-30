@@ -1,6 +1,7 @@
 package pruner
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -44,6 +45,9 @@ func TestDropUnminedRecords(t *testing.T) {
 		batchErr      error
 		wantDeletable bool
 		wantReads     bool
+		// wantFollows: at rows and lanes (followMaster) the page goes only with its master, dropped
+		// with no write and not counted as unmined.
+		wantFollows bool
 	}{
 		{name: "mined master", rec: master(aerospike.BinMap{}), wantDeletable: true},
 		{name: "unmined master", rec: master(unmined), wantDeletable: false},
@@ -51,41 +55,83 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "legacy master without totalExtraRecs, mined", rec: record(0, aerospike.BinMap{}), wantDeletable: true},
 		{name: "legacy master without totalExtraRecs, unmined", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7}), wantDeletable: false},
 		{name: "legacy master without totalExtraRecs, unmined conflicting", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}), wantDeletable: true},
-		{name: "page of mined master", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{}}}}, wantDeletable: true, wantReads: true},
+		{name: "page of mined master", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{}}}}, wantDeletable: true, wantReads: true, wantFollows: true},
 		{name: "page of unmined master", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUnminedSince: 7}}}}, wantDeletable: false, wantReads: true},
-		{name: "page of conflicting master", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}}}}, wantDeletable: true, wantReads: true},
+		{name: "page of conflicting master", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}}}}, wantDeletable: true, wantReads: true, wantFollows: true},
 		{name: "orphan page", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{err: notFound}}, wantDeletable: true, wantReads: true},
 		{name: "page, master read errors", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{err: other}}, wantDeletable: false, wantReads: true},
 		{name: "page, whole batch fails", rec: record(1, aerospike.BinMap{}), batchErr: other, wantDeletable: false, wantReads: true},
 		{name: "page, neither error nor record", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{}}, wantDeletable: false, wantReads: true},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			called := false
-			svc.readMastersFn = func(keys []*aerospike.Key) ([]masterRead, error) {
-				called = true
-				require.Len(t, keys, 1)
+	for _, followMaster := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/followMaster=%t", tt.name, followMaster), func(t *testing.T) {
+				called := false
+				svc.readMastersFn = func(keys []*aerospike.Key) ([]masterRead, error) {
+					called = true
+					require.Len(t, keys, 1)
 
-				return tt.reads, tt.batchErr
+					return tt.reads, tt.batchErr
+				}
+
+				before := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
+
+				kept, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{tt.rec}, followMaster)
+
+				require.Equal(t, tt.wantReads, called)
+
+				switch {
+				case followMaster && tt.wantFollows:
+					require.Empty(t, kept, "the page waits for its master")
+					require.Zero(t, dropped)
+					require.Empty(t, clears, "nothing is written for a page that follows its master")
+				case tt.wantDeletable:
+					require.Len(t, kept, 1)
+					require.Zero(t, dropped)
+				default:
+					require.Empty(t, kept)
+					require.Equal(t, 1, dropped)
+				}
+
+				require.Equal(t, float64(dropped), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before)
+			})
+		}
+	}
+}
+
+// The page-master read asks for unminedSince and conflicting, and at lanes, where unminedSince is
+// stale, for conflicting alone.
+func TestReadMastersAsksForUnminedSinceBelowLanes(t *testing.T) {
+	for _, tc := range []struct {
+		stale bool
+		want  []string
+	}{
+		{stale: false, want: []string{"unminedSince", "conflicting"}},
+		{stale: true, want: []string{"conflicting"}},
+	} {
+		svc := newTestService(t)
+		svc.fieldConflicting = "conflicting"
+		svc.unminedSinceStale = tc.stale
+
+		var asked [][]string
+
+		svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+			for _, r := range records {
+				asked = append(asked, r.(*aerospike.BatchRead).BinNames)
 			}
 
-			before := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
+			return nil
+		}
 
-			kept, dropped, _ := svc.dropUnminedRecords([]*aerospike.Result{tt.rec})
+		txID := chainhash.HashH([]byte("master"))
+		key, keyErr := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&txID, 0))
+		require.NoError(t, keyErr)
 
-			require.Equal(t, tt.wantReads, called)
-
-			if tt.wantDeletable {
-				require.Len(t, kept, 1)
-				require.Zero(t, dropped)
-			} else {
-				require.Empty(t, kept)
-				require.Equal(t, 1, dropped)
-			}
-
-			require.Equal(t, float64(dropped), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before)
-		})
+		reads, err := svc.readMasters([]*aerospike.Key{key, key})
+		require.NoError(t, err)
+		require.Len(t, reads, 2)
+		require.Equal(t, [][]string{tc.want, tc.want}, asked, "stale=%t", tc.stale)
 	}
 }
 
@@ -109,7 +155,7 @@ func TestDropUnminedRecords_Clears(t *testing.T) {
 	t.Run("unmined master with 2 pages", func(t *testing.T) {
 		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{
 			record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldTotalExtraRecs: 2}),
-		})
+		}, false)
 		require.Equal(t, 1, dropped)
 		require.Len(t, clears, 1)
 		require.Len(t, clears[0].pageKeys, 2)
@@ -121,7 +167,7 @@ func TestDropUnminedRecords_Clears(t *testing.T) {
 		}
 		defer func() { svc.readMastersFn = nil }()
 
-		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(1, aerospike.BinMap{})})
+		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(1, aerospike.BinMap{})}, false)
 		require.Equal(t, 1, dropped)
 		require.Len(t, clears, 1)
 		require.Len(t, clears[0].pageKeys, 1)
@@ -133,13 +179,32 @@ func TestDropUnminedRecords_Clears(t *testing.T) {
 		}
 		defer func() { svc.readMastersFn = nil }()
 
-		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(1, aerospike.BinMap{})})
+		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(1, aerospike.BinMap{})}, false)
 		require.Equal(t, 1, dropped)
 		require.Empty(t, clears)
 	})
 
 	t.Run("mined master is not cleared", func(t *testing.T) {
-		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 1})})
+		_, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{record(0, aerospike.BinMap{svc.fieldTotalExtraRecs: 1})}, false)
+		require.Zero(t, dropped)
+		require.Empty(t, clears)
+	})
+
+	// At lanes a record keeps its create's unminedSince once the mined write stops; the lane gate judges it.
+	t.Run("at lanes an unmined master is neither protected nor cleared, and its page follows it", func(t *testing.T) {
+		svc.unminedSinceStale = true
+		svc.readMastersFn = func(keys []*aerospike.Key) ([]masterRead, error) {
+			return []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUnminedSince: 7}}}}, nil
+		}
+
+		defer func() {
+			svc.unminedSinceStale = false
+			svc.readMastersFn = nil
+		}()
+
+		master := record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldTotalExtraRecs: 1})
+		kept, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{master, record(1, aerospike.BinMap{})}, true)
+		require.Equal(t, []*aerospike.Result{master}, kept, "the master goes to the lane gate, its page with it")
 		require.Zero(t, dropped)
 		require.Empty(t, clears)
 	})

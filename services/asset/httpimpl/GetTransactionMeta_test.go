@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/labstack/echo/v4"
@@ -127,6 +128,28 @@ func TestGetTransactionMeta(t *testing.T) {
 		assert.Equal(t, false, response["isCoinbase"])
 		assert.Equal(t, float64(500000), response["lockTime"])
 		assert.Equal(t, float64(1), response["mainChainIndex"], "block 2 (index 1) is on main chain")
+	})
+
+	// At utxostore_laneMigration lanes a transaction mined in a settled block below the lane floor lists
+	// no block: the response says it is mined and names none.
+	t.Run("lanes: mined in a settled block", func(t *testing.T) {
+		httpServer, mockRepo, echoContext, responseRecorder := GetMockHTTP(t, nil)
+		httpServer.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+		mockRepo.On("GetTxMetaPlaced", mock.Anything).Return(&meta.Data{Fee: 5}, true, nil)
+
+		echoContext.SetPath("/tx/meta/:hash")
+		echoContext.SetParamNames("hash")
+		echoContext.SetParamValues("9d45ad79ad3c6baecae872c0e35022d60c3bbbd024ccce06690321ece15ea995")
+
+		require.NoError(t, httpServer.GetTransactionMeta(JSON)(echoContext))
+		require.Equal(t, http.StatusOK, responseRecorder.Code)
+
+		var response map[string]interface{}
+		require.NoError(t, json.Unmarshal(responseRecorder.Body.Bytes(), &response))
+		require.Equal(t, true, response["minedInSettledBlock"])
+		require.Empty(t, response["blockIDs"])
+		mockRepo.AssertNotCalled(t, "GetTxMeta", mock.Anything)
 	})
 
 	t.Run("Invalid hash length", func(t *testing.T) {

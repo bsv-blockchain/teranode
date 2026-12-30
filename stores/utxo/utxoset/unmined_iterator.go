@@ -89,7 +89,10 @@ SELECT i.txid, i.fee, i.size_in_bytes, i.tx_inpoints, i.created_at, i.off_chain_
 // needless peak.
 type unminedIterator struct {
 	rows pgx.Rows
-	err  error
+	// tx, when set, is the transaction rows runs in (scanByDesign), ended with them.
+	tx         pgx.Tx
+	err        error
+	cancelScan context.CancelFunc
 	// withLane: the rows end with lane_position (unminedLaneSQL).
 	withLane bool
 }
@@ -105,7 +108,7 @@ func (it *unminedIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction
 	// hands the connection back to the pool, which Store.Close waits for.
 	if err := ctx.Err(); err != nil {
 		it.err = err
-		it.rows.Close()
+		it.end()
 
 		return nil, err
 	}
@@ -205,17 +208,33 @@ func (it *unminedIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction
 	// The interface documents nil as the terminator, the sql store returns nil, and the
 	// consistency scan in this package returns nil. This was the one that did not.
 	if len(batch) == 0 {
+		it.end()
+
 		return nil, nil
 	}
 
 	return batch, nil
 }
 
+// end closes the rows and ends their transaction, if they have one.
+func (it *unminedIterator) end() {
+	if it.cancelScan != nil {
+		it.cancelScan()
+		it.cancelScan = nil
+	}
+	it.rows.Close()
+
+	if it.tx != nil {
+		rollbackScanTx(it.tx)
+		it.tx = nil
+	}
+}
+
 func (it *unminedIterator) Err() error { return it.err }
 
 func (it *unminedIterator) Close() error {
 	if it.rows != nil {
-		it.rows.Close()
+		it.end()
 	}
 
 	return nil
@@ -299,10 +318,20 @@ SELECT i.txid, i.fee, i.size_in_bytes, i.tx_inpoints, i.created_at, i.off_chain_
 // snapshot open for the length of the scan, which would defer the journal pruner's concurrent
 // detach on a running node; that is acceptable because the tool runs with the node stopped.
 func (s *Store) GetConflictingTxIterator() (utxo.UnminedTxIterator, error) {
-	rows, err := s.pool.Query(context.Background(), conflictingSQL, FlagConflicting, FlagCoinbase)
+	// It reads every identity row by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(context.Background(), s.pool)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetConflictingTxIterator]", err)
 	}
 
-	return &unminedIterator{rows: rows}, nil
+	scanCtx, cancel := context.WithCancel(context.Background())
+	rows, err := dbTx.Query(scanCtx, conflictingSQL, FlagConflicting, FlagCoinbase)
+	if err != nil {
+		cancel()
+		rollbackScanTx(dbTx)
+
+		return nil, errors.NewStorageError("[utxoset][GetConflictingTxIterator]", err)
+	}
+
+	return &unminedIterator{rows: rows, tx: dbTx, cancelScan: cancel}, nil
 }

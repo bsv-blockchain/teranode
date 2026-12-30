@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -14,6 +15,24 @@ import (
 type HeaderSource interface {
 	GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	GetBlockHeadersByParentLinks(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
+}
+
+// ConversionRowOnly reports that rows are exactly the map row listing lane 255 position 1, the row
+// the conversion's fill writes at genesis for the placeholder it gives a spender or a parent with no
+// record.
+func ConversionRowOnly(rows []lane.MapRow) (bool, error) {
+	want, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
+	if err != nil || len(rows) != len(want) {
+		return false, err
+	}
+
+	for i := range want {
+		if same, sErr := lane.SameRow(rows[i], want[i]); sErr != nil || !same {
+			return false, sErr
+		}
+	}
+
+	return true, nil
 }
 
 // RowSource is the part of the blockchain store the rows check reads.
@@ -75,7 +94,7 @@ func WalkMainChain(ctx context.Context, src HeaderSource, fromHeight uint32) (*C
 				return nil, tip, errors.NewProcessingError("header %s at height %d is not the parent %s the block above names", h.Hash(), metas[i].Height, expect)
 			}
 
-			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, MinedSet: metas[i].MinedSet})
+			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), MinedSet: metas[i].MinedSet})
 
 			if metas[i].Height <= fromHeight {
 				blocks := make([]Block, len(down))
@@ -132,15 +151,45 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 			return samples, errors.NewStorageError("could not read the map rows of block ID %d at height %d", b.ID, b.Height, err)
 		}
 
+		hasRows := len(rows) > 0
+		if hasRows && b.Height == 0 {
+			// A genesis holding only the conversion's placeholder row counts as a genesis without
+			// rows, so blocks without rows above it still count as from before shadow.
+			only, oErr := ConversionRowOnly(rows)
+			if oErr != nil {
+				return samples, oErr
+			}
+
+			hasRows = !only
+		}
+
+		want := t.want[b.ID]
+		delete(t.want, b.ID)
+
+		queued := false
+		for _, bm := range want {
+			queued = queued || !bm.IsEmpty()
+		}
+
+		// The rows the conversion writes, in the coinbase lane 254 and the conversion lane 255, can sit
+		// on blocks from before shadow; only a row in lanes 0 to 253, which a mined step writes, marks
+		// where shadow's blocks start. Below that, a block without rows is from before shadow.
 		switch {
-		case len(rows) > 0:
+		case hasRows && (seenRows || !t.ConversionWrites || holdsSharedLane(rows)):
 			seenRows = true
 			t.Counts[BlocksWithRows]++
+		case hasRows:
+			t.Counts[BlocksReservedOnly]++
 		case !seenRows && t.chain.FromHeight > 0:
 			// A block below the walk may have rows, so these may be gaps; the report says so.
 			t.Counts[BlocksBeforeWalk]++
 		case !seenRows:
 			t.Counts[BlocksBefore]++
+		case t.ConversionWrites && b.MinedSet && !queued:
+			// Its mined step ran and wrote no row, since none of its transactions held a lane 0 to 253
+			// position (a block of only a coinbase, before coinbases took lane 254). The store holds no
+			// position in it, so, as below the first with rows, the conversion numbers what it holds.
+			t.Counts[BlocksGapNothingQueued]++
 		default:
 			t.Counts[BlocksGap]++
 
@@ -149,9 +198,6 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 				sample(Sample{Height: b.Height, BlockID: b.ID, What: BlocksGapMined})
 			}
 		}
-
-		want := t.want[b.ID]
-		delete(t.want, b.ID)
 
 		for l, bm := range want {
 			taken, err := takenBy(rows, l)
@@ -181,6 +227,17 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 	}
 
 	return samples, nil
+}
+
+// holdsSharedLane reports whether rows hold a row in lanes 0 to 253, the lanes leases grant.
+func holdsSharedLane(rows []lane.MapRow) bool {
+	for _, r := range rows {
+		if r.Lane < lane.CoinbaseLane {
+			return true
+		}
+	}
+
+	return false
 }
 
 // takenBy returns whether the rows of lane l list a position.

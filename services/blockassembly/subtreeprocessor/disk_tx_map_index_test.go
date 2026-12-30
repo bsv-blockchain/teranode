@@ -172,6 +172,8 @@ func TestDiskTxMap_LostWriteReadsAsError(t *testing.T) {
 // Reads are served from the unwritten buffer and from the file alike, for
 // payloads of every size, including ones larger than a single read.
 func TestDiskTxMap_GetAcrossBufferAndFile(t *testing.T) {
+	t.Parallel()
+
 	m := newErrTestDiskTxMap(t)
 	defer m.Close()
 
@@ -235,6 +237,8 @@ func TestDiskTxMap_SetOverwritesAndDeleteForgets(t *testing.T) {
 // Concurrent moves of the same hashes insert each exactly once, and every
 // entry reads back its own payload, whichever mover won.
 func TestDiskTxMap_MoveFromConcurrentSameHashes(t *testing.T) {
+	t.Parallel()
+
 	src := newErrTestDiskTxMap(t)
 	defer src.Close()
 
@@ -312,6 +316,8 @@ func (f *blockingLogFile) WriteAt(p []byte, off int64) (int, error) {
 // appends to the same segment don't wait for it, and the records being
 // written stay readable.
 func TestDiskTxMap_AppendAndReadDuringSegmentWrite(t *testing.T) {
+	t.Parallel()
+
 	m := newErrTestDiskTxMap(t)
 	defer m.Close()
 
@@ -643,6 +649,8 @@ func TestDiskTxMap_ClearReleasesIndexMemory(t *testing.T) {
 // buffered or written, hashes already in dst are reported as not set, and
 // every set hash is inserted exactly once.
 func TestDiskTxMap_MoveFrom(t *testing.T) {
+	t.Parallel()
+
 	for _, dirs := range []int{1, 2} {
 		t.Run(fmt.Sprintf("%ddir", dirs), func(t *testing.T) {
 			paths := func() []string {
