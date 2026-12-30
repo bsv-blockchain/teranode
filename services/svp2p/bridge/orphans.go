@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 // orphanValidateFunc validates one transaction at block height 0 — the same
@@ -143,6 +144,10 @@ type orphanPool struct {
 	validate orphanValidateFunc
 	logger   ulogger.Logger
 
+	// byLanes is set at utxostore_laneMigration lanes, where the mined write
+	// has stopped and a mined transaction lists no block.
+	byLanes bool
+
 	// ctx/cancel give the eviction worker's validate calls a cancellable
 	// context tied to the pool's own lifetime — legacy's own equivalent is
 	// sm.ctx, passed to its eviction closure's Validate call
@@ -198,6 +203,7 @@ func newOrphanPool(tSettings *settings.Settings, logger ulogger.Logger, validate
 	p := &orphanPool{
 		validate:  validate,
 		logger:    logger,
+		byLanes:   tSettings.UtxoStore.LaneMigration.StopsMinedWrites(),
 		ctx:       ctx,
 		cancel:    cancel,
 		evictions: make(chan *orphanEntry, orphanEvictionQueueSize),
@@ -538,7 +544,9 @@ func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool
 			// A transaction the validator reports already mined was in the
 			// block just accepted: peers must not be told about it as new.
 			// It still leaves the pool and its children are still tried.
-			if len(txMeta.BlockIDs) > 0 {
+			// A lane position the index cannot judge is announced: a
+			// repeated inv is harmless, a missing one is not.
+			if len(txMeta.BlockIDs) > 0 || (p.byLanes && lanereader.Current().PlaceOnMain(txMeta.LanePosition).Mined) {
 				queue = append(queue, hash)
 
 				continue

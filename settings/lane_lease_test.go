@@ -244,6 +244,7 @@ const (
 	shadowOnly    = "not run at lanes: a shadow comparison, or a repair of the old mined write"
 	existenceOnly = "reads the field only to learn whether the record exists"
 	verdictLabel  = "reads the block list only to word a refusal"
+	blockIDHint   = "reads the block list only for a candidate block ID, used when its committed block has the wanted hash; without one the blockchain service assigns the ID"
 	requestField  = "a field of a gRPC request, not of a record"
 	laterChange   = "block assembly, reorg repair or the creating sweep, whose uses of the old fields at lanes have their own change"
 )
@@ -324,6 +325,9 @@ var oldMinedStateReaders = map[string]string{
 	"services/subtreevalidation/SubtreeValidation.go: Server.blessMissing":                    legacyRecords,
 	"services/subtreevalidation/check_counter_conflicting_batch.go: Server.firstMinedOnChain": branched,
 	"services/subtreevalidation/processTxMetaUsingStore.go: (package level)":                  legacyRecords,
+
+	"services/svp2p/bridge/handle_block.go: svp2pBridge.reuseBlockIDFromUTXO": blockIDHint,
+	"services/svp2p/bridge/orphans.go: orphanPool.walk":                       branched,
 
 	"services/validator/Validator.go: Validator.dahEvictedParentGrace":       branched,
 	"services/validator/Validator.go: Validator.lockedUnmined":               branched,
