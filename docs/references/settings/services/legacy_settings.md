@@ -115,6 +115,15 @@ svp2p also honours `excessiveblocksize` at the wire: it is the receive cap for a
 (blocks over 4 GiB use the SVNode extended message header), and a value of 0 — documented as
 "unlimited" for validation — is mapped to the 4 GiB default at the wire, with a warning at start.
 
+On a network with hardcoded checkpoints, svp2p takes the blocks below the highest one only by
+quick validation, and it produces no header proof. The service therefore refuses to start, with a
+configuration error, in two cases:
+
+- `blockvalidation_quick_validate_below_checkpoint` is false.
+- The UTXO store nets the blocks below the checkpoint (utxoset).
+
+Run the legacy service in either case.
+
 ### Compact blocks (svp2p)
 
 `legacy_compactBlocks` turns on the BIP152 compact-block RECEIVE path, and nothing else. svp2p
@@ -126,14 +135,10 @@ the FIRST of `sendcmpct`'s two fields and the version is the second
 (`net_processing.cpp:2390-2394`; go-wire's `MsgSendcmpct` is `{SendCmpct bool, Version uint64}`),
 and it IS BIP152 high-bandwidth mode. There is no separate flag for it.
 
-svp2p also answers NOTHING when a peer asks it for a compact block. A `getdata` for
-`MSG_CMPCT_BLOCK` is not a recognised inv type (`services/svp2p/protocol/serving.go:495-505`,
-`:336-339`), so the entry draws a warning log and no reply — not even a `notfound`
-(`services/svp2p/protocol/getdata.go:246-248`). An inbound `getblocktxn` is refused the same way
-(`services/svp2p/protocol/peer.go:843-849`). SVNode falls back to the full block in that case
-(`net_processing.cpp:1310-1312`); this port does not. Turning the flag on makes such a request
-possible, because SVNode reads our `sendcmpct` as a willingness to provide compact blocks
-(`net_processing.cpp:1942-1946`).
+svp2p answers a `getdata` for `MSG_CMPCT_BLOCK` with the full block, which BIP152 allows
+(`Serving.OnGetData` in `services/svp2p/protocol/serving.go`). Turning the flag on makes such a
+request possible, because SVNode reads our `sendcmpct` as a willingness to provide compact blocks
+(`net_processing.cpp:1942-1946`). An inbound `getblocktxn` draws no reply.
 
 Every reconstruction failure falls back to an ordinary `getdata` for the whole block, so the flag
 costs bandwidth rather than correctness. It is not free of consequence for the announcing peer: a

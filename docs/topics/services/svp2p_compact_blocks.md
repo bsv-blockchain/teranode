@@ -23,15 +23,12 @@ Three things are deliberately absent:
   version second (`net_processing.cpp:2390-2394`; go-wire's `MsgSendcmpct` is
   `{SendCmpct bool, Version uint64}`). That announce bool IS BIP152
   high-bandwidth mode. There is no separate flag for it.
-- **svp2p never serves a compact block, and it answers nothing when asked for
-  one.** A `getdata` for `MSG_CMPCT_BLOCK` is not recognised: `OnGetData` maps
-  only `InvTypeTx`, `InvTypeBlock` and `InvTypeFilteredBlock`
-  (`services/svp2p/protocol/serving.go:495-505`), and everything else becomes
-  `getDataUnsupported` (`serving.go:336-339`). That entry draws a warning log
-  and no reply at all — not even a `notfound` (`getdata.go:246-248`) — and it
-  does not end the serving pass, because `blockType()` is false for it
-  (`serving.go:342-345`). SVNode instead falls back to the full block
-  (`net_processing.cpp:1310-1312`). This port does not.
+- **svp2p never serves a compact block. It answers a request for one with the
+  full block**, which BIP152 allows. `OnGetData`
+  (`services/svp2p/protocol/serving.go`) classifies `MSG_CMPCT_BLOCK` as an
+  ordinary block request, so it also ends the serving pass as `MSG_BLOCK` does.
+  SVNode falls back to the full block in the same way for a block too deep to
+  serve compact (`net_processing.cpp:1310-1312`).
 - **svp2p records what it never acts on.** An inbound `sendcmpct` sets
   `fPreferHeaderAndIDs` from the peer's announce bool
   (`services/svp2p/protocol/syncstate.go:538-552`). Nothing reads it, because
@@ -223,20 +220,19 @@ Three further points of the fallback:
    plain `headers` message (`:3913-3921`). svp2p's scheduler re-offers the block
    on its own tick, and svp2p's header accept runs ahead of every guard. The end
    state is the same.
-6. **svp2p never serves a compact block, and a peer that asks gets silence.**
-   `MAX_CMPCTBLOCK_DEPTH` and `MAX_BLOCKTXN_DEPTH` have no counterpart here.
+6. **svp2p never serves a compact block, and a peer that asks gets the full
+   block.** `MAX_CMPCTBLOCK_DEPTH` and `MAX_BLOCKTXN_DEPTH` have no counterpart here.
    Section 1 gives the mechanism. Note the consequence of turning the flag on:
    SVNode reads our `sendcmpct` as "we are willing to provide version 1 or 2
    cmpctblocks ... they may wish to request compact blocks from us"
    (`net_processing.cpp:1942-1946`), so a peer MAY now send a `getdata` for
-   `MSG_CMPCT_BLOCK`. svp2p answers that entry with nothing. An inbound
-   `getblocktxn` is refused with nothing for the same reason
-   (`services/svp2p/protocol/peer.go:843-849`).
+   `MSG_CMPCT_BLOCK`. svp2p answers that entry with the full block. An inbound
+   `getblocktxn` draws no reply, because svp2p never sent the compact block it
+   would belong to.
 7. **svp2p never requests a compact block either.** In low-bandwidth mode SVNode
    asks for one by rewriting a single-block direct fetch to `getdata
    MSG_CMPCT_BLOCK` (`net_processing.cpp:3553-3560`). BIP152 makes that request
-   optional, and the decision for this port is not to support `MSG_CMPCT_BLOCK`
-   in either direction. So a stock SVNode peer, which announces in low-bandwidth
+   optional, and the decision for this port is not to send it. So a stock SVNode peer, which announces in low-bandwidth
    mode by default, sends this node full blocks. The receive path in this page
    is exercised only by a peer that pushes `cmpctblock` unasked.
 
