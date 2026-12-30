@@ -207,7 +207,7 @@ Why so late? Near the tip, the chain can change: a block can lose a reorg, and t
 
 Below the checkpoint the identity table is almost empty (section 3), so a partition costs one scan for losers and a probe for each page: about 1.3 seconds for each 288-block partition during sync.
 
-The rewind tool (`cmd/rewindblockchain`) refuses to go below a stamped height, because a stamped block is permanent.
+The rewind tool (`cmd/rewindblockchain`) refuses to go below a stamped height, because a stamped block is permanent. At lanes it refuses to run at all.
 
 ## 10. The pruner: dropping partitions
 

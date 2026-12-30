@@ -76,8 +76,7 @@ func (r stampDrainReport) rearm() bool {
 // when the store has nothing to stamp. That answer is a partition width of zero, which pruner.NoStamp
 // gives: the worker then never starts and no wake is ever forwarded, so a store without a stamp
 // costs no chain read, no database call and no stamp metric. It also returns nil at
-// utxostore_laneMigration=lanes, and logs that. The store still hands out its stamp there, for
-// callers that read its floors. Asked once, at Init.
+// utxostore_laneMigration=lanes, and logs that. Asked once, at Init.
 func (s *Server) findStamper() pruner.Stamper {
 	if s.utxoStore == nil {
 		return nil
