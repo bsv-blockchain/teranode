@@ -344,9 +344,9 @@ func (c *Conn) maxBufferedPayload(cmd string) uint64 {
 	return maxPayload
 }
 
-// maxTxPayload is the largest transaction this connection delivers, or the
+// MaxTxPayload is the largest transaction this connection delivers, or the
 // advertised receive limit when the connection did not set one.
-func (c *Conn) maxTxPayload() uint64 {
+func (c *Conn) MaxTxPayload() uint64 {
 	if c.cfg.MaxTxPayload != 0 {
 		return c.cfg.MaxTxPayload
 	}
@@ -380,8 +380,8 @@ func (c *Conn) readBuffered(hdr wireHeader) (wire.Message, error) {
 	// transaction it would never ingest is read off the socket and dropped.
 	// An exttx payload also carries its parent outputs, so its length does not
 	// measure the transaction. Unsupported large exttx frames were rejected above.
-	if hdr.command == wire.CmdTx && hdr.length > c.maxTxPayload() {
-		c.debugf("[svp2p] skipping a %d byte %s from %s: above the %d byte transaction limit", hdr.length, hdr.command, c.RemoteAddr(), c.maxTxPayload())
+	if hdr.command == wire.CmdTx && hdr.length > c.MaxTxPayload() {
+		c.debugf("[svp2p] skipping a %d byte %s from %s: above the %d byte transaction limit", hdr.length, hdr.command, c.RemoteAddr(), c.MaxTxPayload())
 
 		return nil, c.copyPayload(io.Discard, hdr)
 	}

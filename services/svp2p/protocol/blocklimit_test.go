@@ -59,12 +59,16 @@ func TestTxPayloadLimit(t *testing.T) {
 }
 
 // The cap must reach the socket, not just the process-wide go-wire default:
-// every stream the manager builds carries the node's excessiveblocksize.
+// every stream the manager builds carries the node's excessiveblocksize, and its
+// maxtxsizepolicy as the transaction limit.
 func TestInbound_StreamsCarryTheConfiguredBlockPayloadCap(t *testing.T) {
-	const excessive = 6_000_000_000
+	const (
+		excessive = 6_000_000_000
+		maxTx     = 12_345_678
+	)
 
 	m := startedManagerWith(t, func(s *settings.Settings) {
-		s.Policy = &settings.PolicySettings{ExcessiveBlockSize: excessive}
+		s.Policy = &settings.PolicySettings{ExcessiveBlockSize: excessive, MaxTxSizePolicy: maxTx}
 	}, nil)
 
 	id := testAssociationID(3)
@@ -87,6 +91,10 @@ func TestInbound_StreamsCarryTheConfiguredBlockPayloadCap(t *testing.T) {
 		limit, held := a.MaxBlockPayload(streamType)
 		require.True(t, held, "the association must hold stream %d", streamType)
 		require.Equal(t, uint64(excessive), limit, "stream %d must carry the configured cap", streamType)
+
+		txLimit, held := a.MaxTxPayload(streamType)
+		require.True(t, held)
+		require.Equal(t, uint64(maxTx), txLimit, "stream %d must carry maxtxsizepolicy", streamType)
 	}
 }
 
@@ -94,12 +102,15 @@ func TestInbound_StreamsCarryTheConfiguredBlockPayloadCap(t *testing.T) {
 // transport config (streams.go openNewStreamConnection), so it needs the cap
 // as much as the general stream does.
 func TestOutbound_Data1CarriesTheConfiguredBlockPayloadCap(t *testing.T) {
-	const excessive = 6_000_000_000
+	const (
+		excessive = 6_000_000_000
+		maxTx     = 12_345_678
+	)
 
 	peer := scriptedListener(t, svp2ptest.Script{})
 
 	m := outboundManager(t, peer.Addr, func(s *settings.Settings) {
-		s.Policy = &settings.PolicySettings{ExcessiveBlockSize: excessive}
+		s.Policy = &settings.PolicySettings{ExcessiveBlockSize: excessive, MaxTxSizePolicy: maxTx}
 	})
 
 	require.Eventually(t, func() bool { return peer.Connections() == 2 }, 10*time.Second, 50*time.Millisecond,
@@ -121,5 +132,9 @@ func TestOutbound_Data1CarriesTheConfiguredBlockPayloadCap(t *testing.T) {
 		limit, held := a.MaxBlockPayload(streamType)
 		require.True(t, held, "the association must hold stream %d", streamType)
 		require.Equal(t, uint64(excessive), limit, "stream %d must carry the configured cap", streamType)
+
+		txLimit, held := a.MaxTxPayload(streamType)
+		require.True(t, held)
+		require.Equal(t, uint64(maxTx), txLimit, "stream %d must carry maxtxsizepolicy", streamType)
 	}
 }
