@@ -453,9 +453,10 @@ func TestHandleTxMetaMessage_FeedsTheRecentTxIndex(t *testing.T) {
 
 	var relayed []chainhash.Hash
 
-	err := handleTxMetaMessage(ulogger.TestLogger{}, &kafka.KafkaMessage{Value: data}, idx, func(hash chainhash.Hash, _, _ uint64) {
+	err := handleTxMetaMessage(ulogger.TestLogger{}, &settings.Settings{}, &kafka.KafkaMessage{Value: data}, idx, func(hash chainhash.Hash, _, _ uint64) {
 		relayed = append(relayed, hash)
 	})
+
 	require.NoError(t, err)
 
 	require.Equal(t, []chainhash.Hash{plainHash}, relayed)
@@ -478,9 +479,10 @@ func TestHandleTxMetaMessage_NilIndexStillRelays(t *testing.T) {
 
 	var relayed []chainhash.Hash
 
-	err := handleTxMetaMessage(ulogger.TestLogger{}, &kafka.KafkaMessage{Value: data}, nil, func(hash chainhash.Hash, _, _ uint64) {
+	err := handleTxMetaMessage(ulogger.TestLogger{}, &settings.Settings{}, &kafka.KafkaMessage{Value: data}, nil, func(hash chainhash.Hash, _, _ uint64) {
 		relayed = append(relayed, hash)
 	})
+
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{plainHash}, relayed)
 }

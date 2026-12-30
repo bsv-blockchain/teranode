@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -254,7 +255,7 @@ func StartTxMetaConsumer(ctx context.Context, logger ulogger.Logger, tSettings *
 	go kafka.StartKafkaControlledListener(ctx, logger, groupID, controlCh, configURL,
 		func(lctx context.Context, kafkaURL *url.URL, lGroupID string) {
 			kafka.StartKafkaListener(lctx, logger, kafkaURL, lGroupID, true, func(msg *kafka.KafkaMessage) error {
-				return handleTxMetaMessage(logger, msg, index, onTx)
+				return handleTxMetaMessage(logger, tSettings, msg, index, onTx)
 			}, &tSettings.Kafka)
 		})
 }
@@ -300,6 +301,10 @@ func pollTxRunningGate(ctx context.Context, blockchainClient blockchain.ClientI,
 	}
 }
 
+// laneTxMetaReceived counts the txmeta entries relay receives, by whether they
+// carry lane positions.
+var laneTxMetaReceived = txmetacache.NewLaneTxMetaReceived("svp2p")
+
 // handleTxMetaMessage decodes one txmeta batch message and calls onTx for
 // every entry that should be relayed. Every such entry also enters the
 // recent-transaction index (recenttx.go), which is what compact-block
@@ -312,20 +317,72 @@ func pollTxRunningGate(ctx context.Context, blockchainClient blockchain.ClientI,
 // never-going-to-become-parseable discipline as handleBlocksFinalMessage
 // and legacy's own processTXmetaBatchMessage (netsync/manager.go:3519-3520,
 // "truncated message", ":3562, "truncated content").
-func handleTxMetaMessage(logger ulogger.Logger, msg *kafka.KafkaMessage, index *RecentTxIndex, onTx TxMetaHandler) error {
+func handleTxMetaMessage(logger ulogger.Logger, tSettings *settings.Settings, msg *kafka.KafkaMessage, index *RecentTxIndex, onTx TxMetaHandler) error {
 	entries, err := decodeTxMetaBatch(msg.Value)
 	if err != nil {
 		logger.Errorf("[svp2p] failed to decode txmeta batch message, skipping: %v", err)
 		return nil
 	}
 
+	stamps := tSettings.UtxoStore.LaneMigration.Stamps()
+	strict := tSettings.UtxoStore.LaneStrict()
+
+	var refused lane.TxMetaRefusals
+	defer refused.Report(logger, "svp2p")
+
 	for _, e := range entries {
-		if e.action != txmetacache.WireActionADD {
+		content := e.content
+
+		// From utxostore_laneMigration shadow on, the validator sends a lane
+		// encoding in place of the plain one. Relay needs no position, so each
+		// is reduced to the plain form, except that strict lane input refuses
+		// every entry without the full lane encoding, as legacy does
+		// (netsync/manager.go processTXmetaBatchMessage).
+		switch e.action {
+		case txmetacache.WireActionADD:
+			if stamps {
+				laneTxMetaReceived.Count(false)
+			}
+
+			if strict {
+				refused.Add(lane.StrictReasonPlain)
+				continue
+			}
+		case txmetacache.WireActionADDOwn:
+			laneTxMetaReceived.CountOwn()
+
+			if strict {
+				refused.Add(lane.StrictReasonOwnOnly)
+				continue
+			}
+
+			if content, err = txmetacache.OwnCacheContent(e.content); err != nil {
+				logger.Errorf("[svp2p][%s] failed to decode own-position tx meta data, skipping entry: %v", e.hash, err)
+				continue
+			}
+		case txmetacache.WireActionADDLane:
+			laneTxMetaReceived.Count(true)
+
+			decode := txmetacache.LaneMetaContent
+			if strict {
+				decode = txmetacache.StrictLaneMetaContent
+			}
+
+			if content, err = decode(e.content); err != nil {
+				if strict {
+					refused.Add(lane.StrictReasonMalformed)
+				} else {
+					logger.Errorf("[svp2p][%s] failed to decode lane tx meta data, skipping entry: %v", e.hash, err)
+				}
+
+				continue
+			}
+		default:
 			continue
 		}
 
 		var txMeta meta.Data
-		if err := meta.NewMetaDataFromBytes(e.content, &txMeta); err != nil {
+		if err := meta.NewMetaDataFromBytes(content, &txMeta); err != nil {
 			logger.Errorf("[svp2p][%s] failed to decode tx meta data from txmeta message, skipping entry: %v", e.hash, err)
 			continue
 		}
