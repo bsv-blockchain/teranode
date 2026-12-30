@@ -79,7 +79,7 @@ func TestScriptedPeer_AnswersGetBlockTxnWithExactIndexes(t *testing.T) {
 	}
 
 	require.Equal(t, 1, peer.Transcript.Count(In, wire.CmdGetBlockTxn))
-	require.Equal(t, 1, peer.Transcript.Count(Out, wire.CmdBlockTxn))
+	requireSent(t, peer, wire.CmdBlockTxn, 1)
 }
 
 // A getblocktxn cannot ask out of block order: the wire form stores each index
@@ -370,6 +370,7 @@ func TestScriptedPeer_CompactRepliesNameTheirRequest(t *testing.T) {
 	c := dialScripted(t, peer)
 	c.write(getBlockTxnFor(block.BlockHash(), []uint32{1}))
 	c.readUntil(wire.CmdBlockTxn, 5*time.Second)
+	requireSent(t, peer, wire.CmdBlockTxn, 1)
 
 	request, ok := peer.Transcript.FirstOn(In, wire.CmdGetBlockTxn)
 	require.True(t, ok)
@@ -547,5 +548,5 @@ func TestScriptedPeer_AnnounceRacingRepliesOnOneConn(t *testing.T) {
 	wg.Wait()
 
 	require.Equal(t, rounds, peer.Transcript.Count(Out, wire.CmdCmpctBlock))
-	require.Equal(t, rounds, peer.Transcript.Count(Out, wire.CmdBlockTxn))
+	requireSent(t, peer, wire.CmdBlockTxn, rounds)
 }
