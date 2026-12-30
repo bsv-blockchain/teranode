@@ -1,7 +1,9 @@
 package packedsql
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -160,4 +162,68 @@ func TestSpendAndCreateDoubleSpendReportsPerInputErrors(t *testing.T) {
 	require.NoError(t, store.pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM packed_txs WHERE hash = $1`, childB.TxIDChainHash()[:]).Scan(&n))
 	require.Equal(t, 0, n)
+}
+
+// TestSpendAndCreateExistingRecordWithAPrunedParent pins that a call for a record that exists keeps
+// the spend of the parent that is still there, as ErrTxExists promises. A record written create-only
+// is no proof that an earlier call made it.
+func TestSpendAndCreateExistingRecordWithAPrunedParent(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	pruned, live := newExtendedTx(t, 1, 910_000), newExtendedTx(t, 1, 911_000)
+
+	_, err := createTx(ctx, store, live, 100)
+	require.NoError(t, err)
+
+	child := newSpendingTx(t, pruned, 0)
+	child.Inputs = append(child.Inputs, newSpendingTx(t, live, 0).Inputs...)
+
+	_, err = createTx(ctx, store, child, 100)
+	require.NoError(t, err)
+
+	_, _, err = store.SpendAndCreate(ctx, child, 101)
+	require.ErrorIs(t, err, errors.ErrTxExists)
+	require.NotEqual(t, make([]byte, slotSpendSize), slotSpend(t, store, live, 0))
+}
+
+// TestSpendAndCreateRetriesADeadlockAfterARefusal makes the call the deadlock's victim after it has
+// found a parent missing. It must run again and answer with the missing parent, not with the
+// aborted transaction.
+func TestSpendAndCreateRetriesADeadlockAfterARefusal(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	parents := []*bt.Tx{newExtendedTx(t, 1, 920_000), newExtendedTx(t, 1, 921_000), newExtendedTx(t, 1, 922_000)}
+	slices.SortFunc(parents, func(a, b *bt.Tx) int { return bytes.Compare(a.TxIDChainHash()[:], b.TxIDChainHash()[:]) })
+
+	child := newSpendingTx(t, parents[0], 0)
+
+	for _, parent := range parents[1:] {
+		_, err := createTx(ctx, store, parent, 100)
+		require.NoError(t, err)
+
+		child.Inputs = append(child.Inputs, newSpendingTx(t, parent, 0).Inputs...)
+	}
+
+	holder, err := store.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(ctx) }()
+
+	_, err = holder.Exec(ctx, `SET LOCAL deadlock_timeout = '1h'`)
+	require.NoError(t, err)
+	require.NoError(t, lockMasters(ctx, holder, [][]byte{parents[2].TxIDChainHash()[:]}))
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, _, spendErr := store.SpendAndCreate(ctx, child, 101)
+		done <- spendErr
+	}()
+
+	waitForLockWait(t, store, "packed_txs")
+	require.NoError(t, lockMasters(ctx, holder, [][]byte{parents[1].TxIDChainHash()[:]}))
+	require.NoError(t, holder.Commit(ctx))
+	require.ErrorIs(t, awaitErr(t, done), errors.ErrTxNotFound)
 }

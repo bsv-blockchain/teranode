@@ -43,11 +43,13 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	err = s.inTx(ctx, "SpendAndCreate", func(dbTx pgx.Tx) error {
 		md, existsErr, createFailed = nil, nil, false
 
-		if spendErr := s.spendInputs(ctx, dbTx, tx, spends, blockHeight, options); spendErr != nil {
+		var spendErr error
+
+		if existsErr, spendErr = s.spendInputs(ctx, dbTx, tx, spends, blockHeight, options); spendErr != nil {
 			return spendErr
 		}
 
-		if options.SpendOnly {
+		if existsErr != nil || options.SpendOnly {
 			return nil
 		}
 
@@ -83,34 +85,41 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return md, spends, nil
 }
 
-func (s *Store) spendInputs(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, spends []*utxo.Spend, blockHeight uint32, options *utxo.CreateOptions) error {
+// spendInputs spends the inputs. existsErr is set when the record exists and every input that could
+// not be spent names a parent with no record: the call then answers ErrTxExists, and the other
+// spends stay, as for any record that exists.
+func (s *Store) spendInputs(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, spends []*utxo.Spend, blockHeight uint32, options *utxo.CreateOptions) (existsErr, err error) {
 	if len(spends) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	err := s.spendOnQuerier(ctx, dbTx, spends, blockHeight, options.IgnoreFlags)
-	if err == nil {
-		return nil
+	refused, err := s.spendAll(ctx, dbTx, spends, blockHeight, options.IgnoreFlags)
+	if err != nil {
+		return nil, err
+	}
+
+	if refused == nil {
+		return nil, nil
 	}
 
 	if options.SpendOnly || !s.onlyMissingParents(spends) {
-		return err
+		return nil, refused
 	}
 
-	exists, existsErr := s.recordExists(ctx, dbTx, recordHash(tx, options))
-	if existsErr != nil {
-		return existsErr
+	exists, err := s.recordExists(ctx, dbTx, recordHash(tx, options))
+	if err != nil {
+		return nil, err
 	}
 
 	if !exists {
-		return err
+		return nil, refused
 	}
 
 	for _, sp := range spends {
 		sp.Err = nil
 	}
 
-	return errors.NewTxExistsError("packedsql: transaction %s already exists, its spends were made by an earlier call", recordHash(tx, options))
+	return errors.NewTxExistsError("packedsql: transaction %s already exists", recordHash(tx, options)), nil
 }
 
 // SpendAndCreateMulti writes each dependency level of the list concurrently through the atomic
@@ -140,9 +149,8 @@ func (s *Store) onlyMissingParents(spends []*utxo.Spend) bool {
 	return failed
 }
 
-// recordExists reports whether the transaction already has a record. SpendAndCreate spends and
-// creates in one database transaction, so a record written by it proves its spends were made,
-// even when a parent has since been pruned.
+// recordExists reports whether the transaction already has a record. It is no proof that the spends
+// of the transaction were made: a create-only call writes a record and spends nothing.
 func (s *Store) recordExists(ctx context.Context, q pgxQuerier, hash *chainhash.Hash) (bool, error) {
 	var exists bool
 
