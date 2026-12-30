@@ -44,7 +44,9 @@ const (
 // breaker tripping as a consequence of those rejections. Both are safe to
 // re-issue: a DEVICE_OVERLOAD write was rejected before being applied and a
 // MAX_ERROR_RATE call was never sent. TIMEOUT is deliberately excluded —
-// timed-out writes may have been applied (in-doubt).
+// timed-out writes may have been applied (in-doubt). A write refused with one of
+// these codes is still held back when an earlier attempt may have reached the
+// server (see neverApplied).
 var overloadResultCodes = []types.ResultCode{types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE}
 
 // overloadRetryConfig holds the bounded-backoff parameters for overload
@@ -117,7 +119,9 @@ func isOverloadError(err aerospike.Error) bool {
 // retryOnOverload runs do, retrying with capped exponential backoff while it
 // keeps failing with an overload result code, until the configured maxElapsed
 // budget is spent. Any other outcome — success or a non-overload error — is
-// returned immediately. The connection-semaphore permit is released during
+// returned immediately, and so is a write that may have reached the server in an
+// earlier attempt (see writeMayHaveApplied), since resending it could apply it
+// twice. The connection-semaphore permit is released during
 // each backoff sleep and re-acquired before the retry: the server isn't
 // seeing the op while we sleep, so holding the slot would only starve other
 // callers (see the loop body and reacquirePermit).
@@ -134,9 +138,9 @@ func (c *Client) sleepOrAbort(d time.Duration) bool {
 	}
 }
 
-func (c *Client) retryOnOverload(do func() aerospike.Error) aerospike.Error {
+func (c *Client) retryOnOverload(write bool, do func() aerospike.Error) aerospike.Error {
 	err := do()
-	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() {
+	if err == nil || !isOverloadError(err) || !c.overloadRetry.enabled() || (write && writeMayHaveApplied(err)) {
 		return err
 	}
 
@@ -183,7 +187,7 @@ func (c *Client) retryOnOverload(do func() aerospike.Error) aerospike.Error {
 
 		c.stats.overloadRetryStat.AddTime(start)
 
-		if err == nil || !isOverloadError(err) {
+		if err == nil || !isOverloadError(err) || (write && writeMayHaveApplied(err)) {
 			return err
 		}
 	}
@@ -197,7 +201,9 @@ func (c *Client) retryOnOverload(do func() aerospike.Error) aerospike.Error {
 // Contract: only overload failures are converted into successes. Non-overload
 // per-record errors (KEY_NOT_FOUND_ERROR etc.) are never resubmitted and stay
 // on their records exactly as the underlying client set them; non-overload
-// top-level errors are returned unchanged.
+// top-level errors are returned unchanged. An overloaded write that may have been
+// applied is not resubmitted either; when it is unfinished it gets an in-doubt
+// NO_RESPONSE error (see overloadedRecords).
 func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do func([]aerospike.BatchRecordIfc) aerospike.Error) aerospike.Error {
 	err := do(records)
 	if !c.overloadRetry.enabled() {
@@ -216,7 +222,7 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 	// non-overload failure outlives the retries (see the success exit below).
 	firstErr := err
 
-	failed := overloadedRecords(records, isOverloadError(err))
+	failed := overloadedRecords(records, err)
 	if len(failed) == 0 {
 		return err
 	}
@@ -272,21 +278,22 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 			return err
 		}
 
-		failed = overloadedRecords(failed, isOverloadError(err))
+		failed = overloadedRecords(failed, err)
 		if len(failed) == 0 {
-			// No overloaded records remain. A residual BATCH_FAILED from the
-			// last attempt means a non-overload record failure surfaced
-			// inside the retried subset — return it for the caller to handle.
-			if err != nil && !isOverloadError(err) {
+			// Nothing is left to resend. An error from the last attempt still
+			// stands: a BATCH_FAILED for a record failure inside the retried
+			// subset, or an overload whose records were held back because
+			// their writes may have been applied.
+			if err != nil {
 				return err
 			}
 
 			// The retried subset is clean, but if the initial call reported
-			// BATCH_FAILED and a non-overload per-record failure still remains
-			// — on a record that was never part of the overloaded subset — that
-			// top-level signal must be preserved, or callers that check only the
-			// top-level error would read the partial success as a full success.
-			if firstErr != nil && firstErr.Matches(types.BATCH_FAILED) && hasResidualNonOverloadFailure(records) {
+			// BATCH_FAILED and a per-record failure still remains — on a record
+			// that was never resent, held-back writes included — that top-level
+			// signal must be preserved, or callers that check only the top-level
+			// error would read the partial success as a full success.
+			if firstErr != nil && firstErr.Matches(types.BATCH_FAILED) && hasResidualFailure(records) {
 				return firstErr
 			}
 
@@ -296,18 +303,52 @@ func (c *Client) retryBatchOnOverload(records []aerospike.BatchRecordIfc, do fun
 }
 
 // overloadedRecords returns the subset of records that must be resubmitted.
-// includeUnfinished covers client-side rejections (e.g. the MAX_ERROR_RATE
-// breaker) where the call failed as a whole and unprocessed records still
-// carry their initial NO_RESPONSE result code.
-func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished bool) []aerospike.BatchRecordIfc {
+// When the call failed as a whole with an overload code (for example the MAX_ERROR_RATE
+// breaker), unprocessed records still carry their initial NO_RESPONSE result code and are
+// included. A record sent on its own to its node carries the error of a single command, where
+// the overload code can sit under MAX_RETRIES_EXCEEDED, so its error chain is checked too. No
+// record is resent when its write may have been applied by an earlier attempt: resending a write
+// that is not idempotent could apply it twice. The client's InDoubt flag alone cannot decide this,
+// because it also marks writes the breaker refused before sending, so a write flagged in doubt is
+// still resent when its error chain shows that no attempt reached the server (see neverApplied).
+// An unfinished record has no error of its own; the call's error stands for it. A batch read is
+// always resent, as Get is.
+func overloadedRecords(records []aerospike.BatchRecordIfc, callErr aerospike.Error) []aerospike.BatchRecordIfc {
+	includeUnfinished := isOverloadError(callErr)
+
 	var failed []aerospike.BatchRecordIfc
 
 	for _, rec := range records {
-		switch rec.BatchRec().ResultCode {
+		br := rec.BatchRec()
+
+		switch br.ResultCode {
 		case types.DEVICE_OVERLOAD, types.MAX_ERROR_RATE:
-			failed = append(failed, rec)
+			if !mayHaveApplied(rec, callErr) {
+				failed = append(failed, rec)
+			}
 		case types.NO_RESPONSE:
-			if includeUnfinished {
+			if !includeUnfinished {
+				continue
+			}
+
+			if !mayHaveApplied(rec, callErr) {
+				failed = append(failed, rec)
+				continue
+			}
+
+			// The client leaves an unfinished write with no error of its own; once the
+			// retries can make the call succeed, the record must still read as undecided.
+			if br.Err == nil {
+				br.InDoubt = true
+				br.Err = &aerospike.AerospikeError{ResultCode: types.NO_RESPONSE, InDoubt: true}
+			}
+		default:
+			// Only a client code (negative, such as MAX_RETRIES_EXCEEDED) can carry an overload that
+			// is still resent. A server code on top (FILTERED_OUT, KEY_NOT_FOUND_ERROR) is the server's
+			// answer to a later attempt, so there is nothing to retry, even over an earlier breaker
+			// refusal; a TIMEOUT on top is held back anyway. Server codes are common on the hot paths
+			// and are skipped before Matches, which allocates when the code is not in its list.
+			if br.ResultCode < 0 && br.Err != nil && isOverloadError(br.Err) && !mayHaveApplied(rec, callErr) {
 				failed = append(failed, rec)
 			}
 		}
@@ -316,13 +357,107 @@ func overloadedRecords(records []aerospike.BatchRecordIfc, includeUnfinished boo
 	return failed
 }
 
-// hasResidualNonOverloadFailure reports whether any record still carries a
-// non-overload error. Used at the batch success exit to detect a genuine
-// per-record failure that outlived the overload retries (it was never part of
-// the retried overloaded subset).
-func hasResidualNonOverloadFailure(records []aerospike.BatchRecordIfc) bool {
+// timeoutResultCodes is passed to Matches as a slice, so the call allocates nothing.
+var timeoutResultCodes = []types.ResultCode{types.TIMEOUT}
+
+// writeMayHaveApplied reports whether a single command's write may have reached the server in an
+// earlier attempt: the client flagged it in doubt or it timed out, and its error chain does not show
+// every attempt refused. It asks the same as mayHaveApplied does of a batch record, so an attempt
+// the client never sent (an empty connection pool) does not hold back a write the server refused.
+func writeMayHaveApplied(err aerospike.Error) bool {
+	if !err.IsInDoubt() && !err.Matches(timeoutResultCodes...) {
+		return false
+	}
+
+	return !neverApplied(err)
+}
+
+// mayHaveApplied reports whether an earlier attempt of the record's write may have reached the
+// server: the client flagged it in doubt or it timed out, and its error chain (the call's, when the
+// record has none) does not show every attempt refused. The timeout is looked for in the call's error
+// too, because the client leaves a node's unfinished writes unflagged when the last record of its
+// batch is a read. It is only asked of overloaded records, so the many records that fail for other
+// reasons pay nothing for it.
+func mayHaveApplied(rec aerospike.BatchRecordIfc, callErr aerospike.Error) bool {
+	if _, read := rec.(*aerospike.BatchRead); read {
+		return false
+	}
+
+	br := rec.BatchRec()
+
+	chain := br.Err
+	if chain == nil {
+		chain = callErr
+	}
+
+	if !br.InDoubt && (chain == nil || !chain.Matches(timeoutResultCodes...)) {
+		return false
+	}
+
+	return !neverApplied(chain)
+}
+
+// neverApplied reports whether err's chain shows that no attempt can have applied the write.
+// Every link must be a refusal that leaves the write unapplied: DEVICE_OVERLOAD (the server
+// refused it), MAX_ERROR_RATE (the breaker refused it before sending) or MAX_RETRIES_EXCEEDED
+// (the client stopped after such refusals). The links of each node must also cover every attempt
+// from the first, because a failed batch keeps only the last error of all but one node, and an
+// attempt missing from the chain may have timed out after sending. Anything else, including a
+// timeout, a network error or an error that is not the client's, counts as may have applied.
+// One gap remains: when the client splits a batch retry onto a replica, it keeps only the top link
+// of the replica's error, so a MAX_RETRIES_EXCEEDED there can hide a timeout on the replica.
+func neverApplied(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	attempts := map[*aerospike.Node]map[int]bool{}
+
+	for link := err; link != nil; {
+		ae, ok := link.(*aerospike.AerospikeError)
+		if !ok {
+			return false
+		}
+
+		switch ae.ResultCode {
+		case types.DEVICE_OVERLOAD:
+			// A batch record's server answer is one link, flagged in doubt when an earlier attempt
+			// was sent; that attempt is not in the chain, so the link cannot vouch for it.
+			if ae.InDoubt && ae.Unwrap() == nil {
+				return false
+			}
+		case types.MAX_ERROR_RATE, types.MAX_RETRIES_EXCEEDED:
+		default:
+			return false
+		}
+
+		if attempts[ae.Node] == nil {
+			attempts[ae.Node] = map[int]bool{}
+		}
+
+		attempts[ae.Node][ae.Iteration] = true
+
+		link = ae.Unwrap()
+	}
+
+	for _, seen := range attempts {
+		for i := 0; i < len(seen); i++ {
+			if !seen[i] {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// hasResidualFailure reports whether any record still carries an error. Used at
+// the batch success exit to detect a per-record failure that outlived the
+// overload retries: the client clears a record's error when it is resent, so it
+// is on a record that was not resent, or that failed again for another reason.
+func hasResidualFailure(records []aerospike.BatchRecordIfc) bool {
 	for _, rec := range records {
-		if recErr := rec.BatchRec().Err; recErr != nil && !isOverloadError(recErr) {
+		if rec.BatchRec().Err != nil {
 			return true
 		}
 	}

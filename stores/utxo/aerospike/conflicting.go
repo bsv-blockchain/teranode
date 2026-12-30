@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
@@ -95,14 +96,52 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 	}
 
-	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
-	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
+	// The spends and spending children of each transaction are kept apart, so the spends of a
+	// transaction whose parent update failed, or whose flag write the server refused, can be left out
+	// while its children are still returned.
+	var (
+		txSpends         [][]*utxo.Spend
+		txChildren       [][]chainhash.Hash
+		unmarkedChildren []chainhash.Hash
+		recordErrs       []error
+	)
 
 	for _, tx := range txs {
-		// first make sure the parents have been updated that this transaction is conflicting
-		// if this fails, the transaction will not be marked as conflicting and the function will return an error
-		if err := s.updateParentConflictingChildren(tx); err != nil {
-			return nil, nil, err
+		if tx == nil {
+			continue
+		}
+
+		// The parent updates are one batch per transaction and do not watch ctx.
+		if err := ctx.Err(); err != nil {
+			stopErr := errors.NewContextCanceledError("[SetConflicting] stopped before marking the rest of the batch", err)
+
+			return nil, nil, errors.JoinCapped(10, append([]error{stopErr}, recordErrs...)...)
+		}
+
+		// The parents record this transaction before it is marked. A parent update that fails
+		// leaves the transaction unmarked: it is reported and the rest of the batch goes on. A
+		// parent that will always refuse is counted and does not block the mark on its own.
+		// A batch that failed as a whole (a timeout, a node down) stops the call, as later ones
+		// would most likely fail the same way. The error that stops the call is joined first, here and
+		// above, so the cap drops refusals and never the reason for stopping.
+		recordErr, batchErr := s.updateParentConflictingChildren(tx)
+		if batchErr != nil {
+			return nil, nil, errors.JoinCapped(10, append([]error{batchErr}, recordErrs...)...)
+		}
+
+		if recordErr != nil {
+			recordErrs = append(recordErrs, recordErr)
+
+			// The transaction stays unmarked, but its children are returned, so a cascade still
+			// marks its descendants.
+			children, childErr := s.spendingChildren(ctx, tx)
+			if childErr != nil {
+				return nil, nil, childErr
+			}
+
+			unmarkedChildren = append(unmarkedChildren, children...)
+
+			continue
 		}
 
 		key, err := aerospike.NewKey(s.namespace, s.setName, tx.TxIDChainHash().CloneBytes())
@@ -122,60 +161,109 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			)...,
 		))
 
+		spends := make([]*utxo.Spend, 0, len(tx.Inputs))
+
 		for i, input := range tx.Inputs {
 			utxoHash, err := util.UTXOHashFromInput(input)
 			if err != nil {
 				return nil, nil, err
 			}
 
-			spend := &utxo.Spend{
+			spends = append(spends, &utxo.Spend{
 				TxID:         input.PreviousTxIDChainHash(),
 				Vout:         input.PreviousTxOutIndex,
 				UTXOHash:     utxoHash,
 				SpendingData: spendpkg.NewSpendingData(tx.TxIDChainHash(), i),
-			}
-
-			affectedParentSpends = append(affectedParentSpends, spend)
+			})
 		}
 
-		for vOut, output := range tx.Outputs {
-			vOutUint32, err := safeconversion.IntToUint32(vOut)
-			if err != nil {
-				return nil, nil, err
-			}
+		children, childErr := s.spendingChildren(ctx, tx)
+		if childErr != nil {
+			return nil, nil, childErr
+		}
 
-			utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), output, vOutUint32)
-			if err != nil {
-				return nil, nil, err
-			}
+		txSpends = append(txSpends, spends)
+		txChildren = append(txChildren, children)
+	}
 
-			spend := &utxo.Spend{
-				TxID:     tx.TxIDChainHash(),
-				Vout:     vOutUint32,
-				UTXOHash: utxoHash,
-			}
-
-			// optimize to get all in 1 query
-			spendResponse, err := s.GetSpend(ctx, spend)
-			if err != nil {
-				return nil, nil, err
-			}
-
-			if spendResponse.SpendingData != nil && spendResponse.SpendingData.TxID != nil {
-				spendingTxHashes = append(spendingTxHashes, *spendResponse.SpendingData.TxID)
-			}
+	if len(batchRecords) > 0 {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+			return nil, nil, errors.NewProcessingError("could not batch write conflicting flag", err)
 		}
 	}
 
-	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return nil, nil, errors.NewProcessingError("could not batch write conflicting flag", err)
+	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
+	spendingTxHashes := append(make([]chainhash.Hash, 0, len(txHashes)), unmarkedChildren...)
+
+	// The client reports a record the server rejected on the record, not in the batch error.
+	// A missing record is not a refusal: its spends and children, read before the write, are kept,
+	// as the Lua path's TX_NOT_FOUND status is below. A refused record keeps only its children, so
+	// a cascade still marks its descendants; its spends are left out, as its own flag was not written.
+	for i, record := range batchRecords {
+		if recErr := record.BatchRec().Err; recErr != nil {
+			s.demoteNativeOnUnsupported(recErr)
+
+			if !isKeyNotFound(recErr) {
+				recordErrs = append(recordErrs, errors.NewStorageError("could not write the conflicting flag of %s", batchTxHashes[i].String(), recErr))
+				spendingTxHashes = append(spendingTxHashes, txChildren[i]...)
+
+				continue
+			}
+		}
+
+		affectedParentSpends = append(affectedParentSpends, txSpends[i]...)
+		spendingTxHashes = append(spendingTxHashes, txChildren[i]...)
 	}
 
 	if err := s.propagateConflictingDAHSignals(batchRecords, batchTxHashes, s.GetBlockHeight()); err != nil {
-		return nil, nil, err
+		recordErrs = append(recordErrs, err)
+	}
+
+	// With the error, every transaction still returns its children, and its spends too when its
+	// parents were updated and its flag write was not refused, so a cascade can go on past a refused record
+	// (utxo.MarkConflictingRecursively). errors.Join
+	// keeps the first error's code only when that error is not nil, so the errors are joined once,
+	// and capped, since a wide level can refuse many records.
+	if len(recordErrs) > 0 {
+		return affectedParentSpends, spendingTxHashes, errors.JoinCapped(10, recordErrs...)
 	}
 
 	return affectedParentSpends, spendingTxHashes, nil
+}
+
+// spendingChildren returns the transactions that spend an output of tx.
+func (s *Store) spendingChildren(ctx context.Context, tx *bt.Tx) ([]chainhash.Hash, error) {
+	var children []chainhash.Hash
+
+	for vOut, output := range tx.Outputs {
+		vOutUint32, err := safeconversion.IntToUint32(vOut)
+		if err != nil {
+			return nil, err
+		}
+
+		utxoHash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), output, vOutUint32)
+		if err != nil {
+			return nil, err
+		}
+
+		spend := &utxo.Spend{
+			TxID:     tx.TxIDChainHash(),
+			Vout:     vOutUint32,
+			UTXOHash: utxoHash,
+		}
+
+		// optimize to get all in 1 query
+		spendResponse, err := s.GetSpend(ctx, spend)
+		if err != nil {
+			return nil, err
+		}
+
+		if spendResponse.SpendingData != nil && spendResponse.SpendingData.TxID != nil {
+			children = append(children, *spendResponse.SpendingData.TxID)
+		}
+	}
+
+	return children, nil
 }
 
 // propagateConflictingDAHSignals brings the child pages of each record in line with the master's
@@ -183,7 +271,8 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 // repairs pages whose write failed or whose response was lost after the master already committed.
 // See reconcileChildDAH.
 func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRecordIfc, txHashes []*chainhash.Hash, blockHeight uint32) error {
-	var aggErr error
+	// Collected and joined once: errors.Join drops the error code when its first argument is nil.
+	var errs []error
 
 	for i, record := range batchRecords {
 		batchRec := record.BatchRec()
@@ -202,14 +291,16 @@ func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRec
 		}
 
 		if err := s.reconcileChildDAH(txHashes[i], res, blockHeight); err != nil {
-			aggErr = errors.Join(aggErr, err)
+			errs = append(errs, err)
 		}
 	}
 
-	return aggErr
+	return errors.JoinCapped(10, errs...)
 }
 
-func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
+// updateParentConflictingChildren adds tx to the conflictingChildren list of each of its parents.
+// recordErr is a parent that refused the append; batchErr is a batch that failed as a whole.
+func (s *Store) updateParentConflictingChildren(tx *bt.Tx) (recordErr, batchErr error) {
 	updateParentTxHashes := make(map[chainhash.Hash]struct{})
 	for _, input := range tx.Inputs {
 		updateParentTxHashes[*input.PreviousTxIDChainHash()] = struct{}{}
@@ -218,6 +309,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	var (
 		batchWritePolicy = aerospike.NewBatchWritePolicy()
 		batchRecords     = make([]aerospike.BatchRecordIfc, 0, len(updateParentTxHashes))
+		parentHashes     = make([]chainhash.Hash, 0, len(updateParentTxHashes))
 		listPolicy       = aerospike.NewListPolicy(aerospike.ListOrderUnordered, aerospike.ListWriteFlagsAddUnique|aerospike.ListWriteFlagsNoFail)
 	)
 
@@ -228,20 +320,63 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		// create the aerospike key on the main records
 		key, err := aerospike.NewKey(s.namespace, s.setName, parentTxHash.CloneBytes())
 		if err != nil {
-			return errors.NewProcessingError("could not create aerospike key", err)
+			return nil, errors.NewProcessingError("could not create aerospike key", err)
 		}
 
 		// update the conflictingChildren bin with the tx ID of this parent making sure it is unique in the list
 		op := aerospike.ListAppendWithPolicyOp(listPolicy, fields.ConflictingChildren.String(), tx.TxIDChainHash().CloneBytes())
 
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
+		parentHashes = append(parentHashes, parentTxHash)
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
-		return errors.NewStorageError("could not update parent conflicting children", err)
+	// A parent that will refuse the append on every retry is reported and left without the edge,
+	// so it cannot block the mark. Every record's result is read for these, also when the batch
+	// failed as a whole, so none goes unreported behind another failure.
+	reportPermanent := func(i int, recErr error) bool {
+		if !isPermanentListRefusal(recErr) {
+			return false
+		}
+
+		prometheusTxMetaAerospikeConflictingChildrenRefused.Inc()
+		s.logger.Warnf("[updateParentConflictingChildren] parent %s refused child %s in its conflicting children; this refusal alone does not stop the mark: %v", parentHashes[i].String(), tx.TxIDChainHash().String(), recErr)
+
+		return true
 	}
 
-	return nil
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+		for i, record := range batchRecords {
+			if recErr := record.BatchRec().Err; recErr != nil {
+				reportPermanent(i, recErr)
+			}
+		}
+
+		return nil, errors.NewStorageError("could not update parent conflicting children", err)
+	}
+
+	// The client reports a record the server rejected on the record, not in the batch error.
+	// A parent that is gone (UPDATE_ONLY) has no list to update.
+	var refusalErr error
+
+	for i, record := range batchRecords {
+		recErr := record.BatchRec().Err
+		if recErr == nil || isKeyNotFound(recErr) || reportPermanent(i, recErr) {
+			continue
+		}
+
+		if refusalErr == nil {
+			refusalErr = errors.NewStorageError("could not update the conflicting children of parent %s", parentHashes[i].String(), recErr)
+		}
+	}
+
+	return refusalErr, nil
+}
+
+// isPermanentListRefusal reports a refusal of the conflictingChildren append that a retry gets
+// again: the record is at the server's size limit (RECORD_TOO_BIG), or the bin holds something
+// other than a list (BIN_TYPE_ERROR).
+func isPermanentListRefusal(err error) bool {
+	return hasResultCode(err, types.RECORD_TOO_BIG) || hasResultCode(err, types.BIN_TYPE_ERROR)
 }
 
 // SpendsMadeBy returns the coins this transaction consumed, as records Unspend can restore.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -239,6 +240,7 @@ type forwardingStore struct {
 	*nullstore.NullStore
 	spendsToReturn   []*utxo.Spend
 	childrenToReturn []chainhash.Hash
+	errToReturn      error
 	lastInput        []chainhash.Hash
 }
 
@@ -256,7 +258,7 @@ func newForwardingStore(t testing.TB, spends []*utxo.Spend, children []chainhash
 
 func (s *forwardingStore) SetConflicting(_ context.Context, txHashes []chainhash.Hash, _ bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	s.lastInput = append([]chainhash.Hash(nil), txHashes...)
-	return s.spendsToReturn, s.childrenToReturn, nil
+	return s.spendsToReturn, s.childrenToReturn, s.errToReturn
 }
 
 // TestSetConflicting_ForwardsReturnValues proves that TxMetaCache.SetConflicting
@@ -292,6 +294,19 @@ func TestSetConflicting_ForwardsReturnValues(t *testing.T) {
 		"wrapper must forward spending-children from underlying store, not echo the input")
 	require.Equal(t, []chainhash.Hash{parentHash}, store.lastInput,
 		"underlying store should have received exactly the input hashes")
+
+	// A call that failed part-way still forwards what it marked, and evicts the inputs, since some
+	// of them may be conflicting in the store by now.
+	store.errToReturn = errors.NewStorageError("one record refused")
+	require.NoError(t, cache.SetCache(&parentHash, testMeta()))
+
+	spends, children, err = cache.SetConflicting(ctx, []chainhash.Hash{parentHash}, true)
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.Equal(t, expectedSpends, spends)
+	require.Equal(t, expectedChildren, children)
+
+	_, found := cache.GetMetaCached(ctx, parentHash)
+	require.False(t, found, "a failed SetConflicting must still evict its inputs")
 }
 
 // TestTxMetaCache_SupportsOutpointOnlySpend_Delegates verifies the cache decorator forwards

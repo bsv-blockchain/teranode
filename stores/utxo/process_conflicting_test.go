@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -156,27 +157,37 @@ func TestMarkConflictingRecursively_SetConflictingError(t *testing.T) {
 	mockStore.AssertExpectations(t)
 }
 
-// TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped pins that a failure
-// below the first level still reports every hash the call may have flipped: the
-// levels already written plus the level whose write failed. Callers evict these
-// from subtree validation's txmeta cache, and a retry may never re-flip them.
+// TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped pins that a level that fails but
+// returns its children does not stop the walk, that every hash it reached is reported with the error
+// (callers evict these from the txmeta cache), and that the error that ended the walk is kept.
 func TestMarkConflictingRecursively_LaterLevelErrorReturnsFlipped(t *testing.T) {
 	ctx := context.Background()
 	mockStore := &MockUtxostore{}
 
-	parentHash := createTestHash("partial-parent")
-	childHash := createTestHash("partial-child")
+	const refusedLevels = 10
 
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{parentHash}, true).
-		Return([]*Spend{{TxID: &parentHash, Vout: 0}}, []chainhash.Hash{childHash}, nil)
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{childHash}, true).
-		Return([]*Spend(nil), []chainhash.Hash(nil), errors.NewStorageError("child write failed"))
+	chain := make([]chainhash.Hash, refusedLevels+2)
+	for i := range chain {
+		chain[i] = createTestHash(fmt.Sprintf("partial-level-%d", i))
+	}
 
-	result, markedHashes, err := MarkConflictingRecursively(ctx, mockStore, []chainhash.Hash{parentHash})
+	mockStore.On("SetConflicting", mock.Anything, chain[:1], true).
+		Return([]*Spend{{TxID: &chain[0], Vout: 0}}, []chainhash.Hash{chain[1]}, nil)
 
-	require.Error(t, err)
+	for i := 1; i <= refusedLevels; i++ {
+		mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{chain[i]}, true).
+			Return([]*Spend(nil), []chainhash.Hash{chain[i+1]}, errors.NewStorageError("child write failed"))
+	}
+
+	mockStore.On("SetConflicting", mock.Anything, chain[refusedLevels+1:], true).
+		Return([]*Spend(nil), []chainhash.Hash(nil), errors.NewContextCanceledError("stopped"))
+
+	result, markedHashes, err := MarkConflictingRecursively(ctx, mockStore, chain[:1])
+
+	require.ErrorIs(t, err, errors.ErrContextCanceled)
+	require.ErrorContains(t, err, "child write failed")
 	require.Nil(t, result)
-	require.Equal(t, []chainhash.Hash{parentHash, childHash}, markedHashes)
+	require.Equal(t, chain, markedHashes)
 	mockStore.AssertExpectations(t)
 }
 

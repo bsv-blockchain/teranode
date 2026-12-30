@@ -5971,7 +5971,11 @@ func (b *BlockAssembler) markAsConflicting(ctx context.Context, txHash chainhash
 
 // markConflictingCascade is markAsConflicting without the drop-filter stash, so
 // it is safe to call from several goroutines at once. It returns every hash it
-// marked, txHash first, or nil when the store write failed.
+// may have marked, txHash first, even when the cascade failed: a failed write can
+// still have committed (utxo.MarkConflictingRecursively), and every hash here is
+// one block assembly must not mine, as txHash failed input validation and the
+// rest spend from it. So they are removed and returned whether or not the store
+// recorded them all.
 func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chainhash.Hash) []chainhash.Hash {
 	_, cascadedHashes, err := utxo.MarkConflictingRecursively(ctx, b.utxoStore, []chainhash.Hash{txHash})
 
@@ -5980,7 +5984,6 @@ func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chai
 
 	if err != nil {
 		b.logger.Errorf("[validateUnminedTxInputs][%s] failed to mark as conflicting: %v", txHash.String(), err)
-		return nil
 	}
 
 	for _, h := range cascadedHashes {
@@ -5994,8 +5997,9 @@ func (b *BlockAssembler) markConflictingCascade(ctx context.Context, txHash chai
 
 // applyDeferredConflictMarks writes the conflicting marks input validation
 // collected during an unmined load and returns every hash those marks covered:
-// the roots and their spending descendants. What was marked is also added to
-// b.unminedDropHashes for the post-load queue drain.
+// the roots and their spending descendants. Every hash a cascade returned is also
+// added to b.unminedDropHashes for the post-load queue drain, including one whose
+// flag write failed: the root failed input validation, and the rest spend from it.
 //
 // It runs after the unmined iterator is closed, so no mark is written while
 // the SQL store's read cursor is open. The cost of deferring is that the
@@ -6052,7 +6056,7 @@ func (b *BlockAssembler) applyDeferredConflictMarks(ctx context.Context, roots [
 	for idx, root := range roots {
 		marked[root] = struct{}{}
 
-		// Only what was actually marked goes to the queue drain, as before.
+		// Every hash the cascade returned goes to the queue drain, flag written or not.
 		for _, h := range cascades[idx] {
 			marked[h] = struct{}{}
 

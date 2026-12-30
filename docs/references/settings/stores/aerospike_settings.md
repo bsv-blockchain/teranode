@@ -104,7 +104,7 @@ For the consistency mode of the UTXO namespace, see [UTXO Store](../../../topics
 - When `UseDefaultBasePolicies = true`:
 
     - The policy URLs, and the connection settings in the Aerospike store URL, are not parsed
-    - The connection settings use the Aerospike client defaults
+    - The connection settings use the Aerospike client defaults, except MaxErrorRate, which stays 0 (the client's error-rate breaker off)
     - Unless `UseDefaultPolicies` is also true, the read, write, batch and query policies are built from values that were never set: every operation runs with `TotalTimeout=0` (no timeout), `SocketTimeout=0` and `MaxRetries=0`. Do not use it; use `UseDefaultPolicies` instead.
 
 ### Connection Pool Warm-Up

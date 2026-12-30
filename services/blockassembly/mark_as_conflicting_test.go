@@ -12,83 +12,88 @@ import (
 	utxoStore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
-// TestMarkAsConflicting_EvictsCascadedDescendants verifies that when a parent is
-// marked conflicting via the reload-time validateUnminedTxInputs path, every
-// cascaded descendant is also removed from the in-memory subtree processor.
-//
-// Before the cascade fix (and even with the cascade alone, without eviction),
-// a parallel worker could admit a child to the subtree processor's in-memory
-// template before the cascade flipped its conflicting flag in the store; the
-// stale child would then appear in the next mining candidate even though its
-// parent is now marked conflicting.
-//
-// This test exercises a 3-level chain (parent → child → grandchild) to show that
-// the eviction walks the full cascade, not just the initial hash.
-func TestMarkAsConflicting_EvictsCascadedDescendants(t *testing.T) {
-	ctx := context.Background()
-
-	parentHash := chainhash.HashH([]byte("parent"))
-	childHash := chainhash.HashH([]byte("child"))
-	grandchildHash := chainhash.HashH([]byte("grandchild"))
-
-	mockStore := new(utxoStore.MockUtxostore)
-	// Level 1: parent → child
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{parentHash}, true).
-		Return([]*utxoStore.Spend{{TxID: &parentHash, Vout: 0}}, []chainhash.Hash{childHash}, nil)
-	// Level 2: child → grandchild
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{childHash}, true).
-		Return([]*utxoStore.Spend{{TxID: &childHash, Vout: 0}}, []chainhash.Hash{grandchildHash}, nil)
-	// Level 3: grandchild has no children — BFS terminates
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{grandchildHash}, true).
-		Return([]*utxoStore.Spend{{TxID: &grandchildHash, Vout: 0}}, []chainhash.Hash{}, nil)
-
-	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
-	mockStp.On("Remove", mock.Anything, parentHash).Return(nil).Once()
-	mockStp.On("Remove", mock.Anything, childHash).Return(nil).Once()
-	mockStp.On("Remove", mock.Anything, grandchildHash).Return(nil).Once()
-
-	ba := &BlockAssembler{
-		utxoStore:        mockStore,
-		subtreeProcessor: mockStp,
-		settings:         &settings.Settings{},
-		logger:           ulogger.TestLogger{},
+// TestMarkAsConflicting_EvictsCascade pins that every hash a conflicting cascade reached leaves the
+// subtree processor and goes to the post-load queue drain, also when the cascade fails part-way or
+// at once: the root failed input validation, and the rest spend from it.
+func TestMarkAsConflicting_EvictsCascade(t *testing.T) {
+	type level struct {
+		in       []chainhash.Hash
+		children []chainhash.Hash
+		err      error
 	}
 
-	ba.markAsConflicting(ctx, parentHash)
+	parent := chainhash.HashH([]byte("parent"))
+	child := chainhash.HashH([]byte("child"))
+	grandchild := chainhash.HashH([]byte("grandchild"))
+	refused := chainhash.HashH([]byte("refused"))
 
-	mockStore.AssertExpectations(t)
-	mockStp.AssertExpectations(t)
-	mockStp.AssertNumberOfCalls(t, "Remove", 3)
-}
+	for _, tc := range []struct {
+		name    string
+		levels  []level
+		evicted []chainhash.Hash
+	}{
+		{
+			// a 3-level chain shows the eviction walks the whole cascade, not just the root
+			name: "a full cascade",
+			levels: []level{
+				{in: []chainhash.Hash{parent}, children: []chainhash.Hash{child}},
+				{in: []chainhash.Hash{child}, children: []chainhash.Hash{grandchild}},
+				{in: []chainhash.Hash{grandchild}, children: []chainhash.Hash{}},
+			},
+			evicted: []chainhash.Hash{parent, child, grandchild},
+		},
+		{
+			// the failed write may have committed the root's flag anyway
+			name: "a cascade that fails at the root",
+			levels: []level{
+				{in: []chainhash.Hash{parent}, err: errors.NewProcessingError("aerospike unavailable")},
+			},
+			evicted: []chainhash.Hash{parent},
+		},
+		{
+			name: "a cascade refused part-way",
+			levels: []level{
+				{in: []chainhash.Hash{parent}, children: []chainhash.Hash{child, refused}},
+				{in: []chainhash.Hash{child, refused}, children: []chainhash.Hash{}, err: errors.NewStorageError("refused")},
+			},
+			evicted: []chainhash.Hash{parent, child, refused},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockStore := new(utxoStore.MockUtxostore)
+			for _, l := range tc.levels {
+				mockStore.On("SetConflicting", mock.Anything, l.in, true).Return([]*utxoStore.Spend(nil), l.children, l.err).Once()
+			}
 
-// TestMarkAsConflicting_CascadeErrorDoesNotEvict verifies that when the cascade
-// itself fails (underlying SetConflicting returns an error), markAsConflicting
-// does not attempt any evictions. This avoids partial eviction of children that
-// remain non-conflicting in the store — a reload would simply re-admit them.
-func TestMarkAsConflicting_CascadeErrorDoesNotEvict(t *testing.T) {
-	ctx := context.Background()
+			mockStp := &subtreeprocessor.MockSubtreeProcessor{}
+			for _, h := range tc.evicted {
+				mockStp.On("Remove", mock.Anything, h).Return(nil).Once()
+			}
 
-	parentHash := chainhash.HashH([]byte("parent-fail"))
+			ba := &BlockAssembler{
+				utxoStore:        mockStore,
+				subtreeProcessor: mockStp,
+				settings:         &settings.Settings{},
+				logger:           ulogger.TestLogger{},
+				// set as during an unmined load, when markAsConflicting stashes for the queue drain
+				unminedDropHashes: map[chainhash.Hash]struct{}{},
+			}
 
-	mockStore := new(utxoStore.MockUtxostore)
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{parentHash}, true).
-		Return([]*utxoStore.Spend(nil), []chainhash.Hash(nil),
-			errors.NewProcessingError("aerospike unavailable"))
+			ba.markAsConflicting(context.Background(), parent)
 
-	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
-	// Deliberately no Remove expectations — must not be called.
+			mockStore.AssertExpectations(t)
+			mockStp.AssertExpectations(t)
+			mockStp.AssertNumberOfCalls(t, "Remove", len(tc.evicted))
 
-	ba := &BlockAssembler{
-		utxoStore:        mockStore,
-		subtreeProcessor: mockStp,
-		settings:         &settings.Settings{},
-		logger:           ulogger.TestLogger{},
+			drained := make([]chainhash.Hash, 0, len(ba.unminedDropHashes))
+			for h := range ba.unminedDropHashes {
+				drained = append(drained, h)
+			}
+
+			require.ElementsMatch(t, tc.evicted, drained, "queued copies are dropped too")
+		})
 	}
-
-	ba.markAsConflicting(ctx, parentHash)
-
-	mockStore.AssertExpectations(t)
-	mockStp.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything)
 }

@@ -361,6 +361,44 @@ func TestGetQueryFloat64(t *testing.T) {
 	}
 }
 
+// The breaker is off unless the store URL turns it on: since client v8.10.0 it trips under a
+// timeout storm and refuses every command to the node.
+func TestNewClientPolicy_ErrorRateBreakerOffUnlessSet(t *testing.T) {
+	logger := ulogger.New("test")
+
+	policy := newClientPolicy()
+	require.Equal(t, 0, policy.MaxErrorRate)
+
+	unset, err := url.Parse("aerospike://localhost:3000/test")
+	require.NoError(t, err)
+
+	got, err := getQueryInt(unset, "MaxErrorRate", policy.MaxErrorRate, logger)
+	require.NoError(t, err)
+	require.Equal(t, 0, got)
+
+	set, err := url.Parse("aerospike://localhost:3000/test?MaxErrorRate=50")
+	require.NoError(t, err)
+
+	got, err = getQueryInt(set, "MaxErrorRate", policy.MaxErrorRate, logger)
+	require.NoError(t, err)
+	require.Equal(t, 50, got)
+
+	// The client getAerospikeClient connects with carries the breaker off.
+	var connected *aerospike.ClientPolicy
+
+	orig := newAerospikeClientFn
+	newAerospikeClientFn = func(p *aerospike.ClientPolicy, _ []*aerospike.Host, _ []uaerospike.ClientOption) (*uaerospike.Client, aerospike.Error) {
+		connected = p
+		return nil, aerospike.ErrTimeout // no server in this test
+	}
+	t.Cleanup(func() { newAerospikeClientFn = orig })
+
+	_, err = getAerospikeClient(logger, unset, &settings.Settings{Aerospike: settings.AerospikeSettings{UseDefaultBasePolicies: true}})
+	require.Error(t, err)
+	require.NotNil(t, connected)
+	require.Equal(t, 0, connected.MaxErrorRate)
+}
+
 func TestGetAerospikeClient_CachedConnections(t *testing.T) {
 	logger := ulogger.New("test")
 

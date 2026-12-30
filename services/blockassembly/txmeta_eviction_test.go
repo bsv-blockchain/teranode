@@ -435,7 +435,10 @@ func TestMarkAsConflicting_CascadeErrorEvictsFlippedFromTxMetaCache(t *testing.T
 	parentHash := chainhash.HashH([]byte("mark-fail-parent"))
 	childHash := chainhash.HashH([]byte("mark-fail-child"))
 
+	// The parent was marked before the child's level failed, so both leave block assembly too.
 	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
+	mockStp.On("Remove", mock.Anything, parentHash).Return(nil).Once()
+	mockStp.On("Remove", mock.Anything, childHash).Return(nil).Once()
 
 	producer, collector := newInMemoryTxMetaTopic(t)
 
@@ -451,7 +454,7 @@ func TestMarkAsConflicting_CascadeErrorEvictsFlippedFromTxMetaCache(t *testing.T
 
 	require.Eventually(t, func() bool { return collector.has(parentHash, childHash) }, 5*time.Second, 10*time.Millisecond,
 		"a cascade that failed partway must still evict what it may have flipped")
-	mockStp.AssertNotCalled(t, "Remove", mock.Anything, mock.Anything)
+	mockStp.AssertExpectations(t)
 }
 
 func TestValidateParentChain_CascadeErrorEvictsFlippedFromTxMetaCache(t *testing.T) {

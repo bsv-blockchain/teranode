@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -222,8 +223,12 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 	cases := []struct {
 		name          string
 		txCount       int
-		failCall      int // 1-based preserve BatchOperate that fails without writing; 0 for none
-		cancelCall    int // 1-based preserve BatchOperate after which the context is cancelled; 0 for none
+		failCall      int    // 1-based preserve BatchOperate that fails without writing; 0 for none
+		refuseCall    int    // 1-based preserve BatchOperate whose last record the server refuses, unwritten; 0 for none
+		cancelCall    int    // 1-based preserve BatchOperate after which the context is cancelled; 0 for none
+		refuseAll     bool   // the refused call refuses every record, not only its last
+		chunk         int    // chunk size; 0 for chunkSize
+		wantErr       string // a substring the error must hold
 		wantSizes     []int
 		wantPreserved int // the first wantPreserved txs are preserved, the rest untouched
 	}{
@@ -232,6 +237,10 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 		{name: "partial last chunk", txCount: 7, wantSizes: []int{3, 3, 1}, wantPreserved: 7},
 		{name: "a failed chunk stops the rest", txCount: 7, failCall: 2, wantSizes: []int{3, 3}, wantPreserved: 3},
 		{name: "a cancelled context stops the rest", txCount: 7, cancelCall: 1, wantSizes: []int{3}, wantPreserved: 3},
+		// A refused record fails the preserve as a failed batch does, so the pruner skips deleting.
+		{name: "a record refused alone fails the preserve", txCount: 1, refuseCall: 1, wantSizes: []int{1}, wantPreserved: 0},
+		{name: "a record refused in a chunk fails the preserve", txCount: 3, refuseCall: 1, wantSizes: []int{3}, wantPreserved: 2},
+		{name: "a chunk's refusals are reported up to ten", txCount: 12, chunk: 12, refuseCall: 1, refuseAll: true, wantErr: "... and 2 more errors", wantSizes: []int{12}, wantPreserved: 0},
 	}
 
 	for _, useExpressions := range []bool{false, true} {
@@ -250,6 +259,11 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
+					if tc.chunk > 0 {
+						tSettings.Pruner.UTXOChunkSize = tc.chunk
+						defer func() { tSettings.Pruner.UTXOChunkSize = chunkSize }()
+					}
+
 					txIDs := make([]chainhash.Hash, 0, tc.txCount)
 					keys := make([]*aerospike.Key, 0, tc.txCount)
 
@@ -287,6 +301,7 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 								mu.Lock()
 								sizes = append(sizes, len(records))
 								failNow := len(sizes) == tc.failCall
+								refuseNow := len(sizes) == tc.refuseCall
 								if len(sizes) == tc.cancelCall {
 									cancel()
 								}
@@ -294,6 +309,25 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 
 								if failNow {
 									return aerospike.ErrTimeout
+								}
+
+								if refuseNow {
+									written := len(records) - 1
+									if tc.refuseAll {
+										written = 0
+									}
+
+									var err aerospike.Error
+									if written > 0 {
+										err = client.BatchOperate(policy, records[:written])
+									}
+
+									for _, refused := range records[written:] {
+										refused.BatchRec().ResultCode = types.UDF_BAD_RESPONSE
+										refused.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.UDF_BAD_RESPONSE}
+									}
+
+									return err
 								}
 							}
 						}
@@ -303,8 +337,23 @@ func TestPreserveTransactions_ChunkedBatches(t *testing.T) {
 					defer store.SetBatchOperateFn(nil)
 
 					err := store.PreserveTransactions(callCtx, txIDs, 999)
-					if tc.failCall > 0 || tc.cancelCall > 0 {
+					if tc.failCall > 0 || tc.cancelCall > 0 || tc.refuseCall > 0 {
 						require.Error(t, err)
+
+						if tc.wantErr != "" {
+							// Error() stops printing at 20 links, so read the end of the chain itself
+							last := error(err)
+							for {
+								u, ok := last.(interface{ Unwrap() error })
+								if !ok || u.Unwrap() == nil {
+									break
+								}
+
+								last = u.Unwrap()
+							}
+
+							require.Contains(t, last.Error(), tc.wantErr)
+						}
 					} else {
 						require.NoError(t, err)
 					}
