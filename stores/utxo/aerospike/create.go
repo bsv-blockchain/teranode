@@ -2412,19 +2412,20 @@ func (s *Store) masterRollingBack(txHash *chainhash.Hash) bool {
 
 // recoveryMasterState reads the master record of txHash for the recovery of a duplicate create,
 // which completes whatever attempt wrote the records it finds: it clears under that attempt's
-// token, nil when the record is absent or carries none. The state is zero when the read fails.
+// token, nil when the record carries none. The state is zero when the read fails, and when no
+// replica holds the record, which is a storage error.
 func (s *Store) recoveryMasterState(txHash *chainhash.Hash) (creatingState, error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, txHash[:])
 	if err != nil {
 		return creatingState{}, err
 	}
 
-	get := s.client.Get
-	if s.masterReadFn != nil {
-		get = s.masterReadFn
+	state, getErr := s.readCreatingStateWith(s.getMaster, key)
+	if getErr == nil && state.absent {
+		return creatingState{}, errors.NewStorageError("the master of tx %s was not found on any replica", txHash.String())
 	}
 
-	return s.readCreatingStateWith(get, key)
+	return state, getErr
 }
 
 // refuseForeignMaster returns ErrTxNotFound when the master record of txHash is rolling back or

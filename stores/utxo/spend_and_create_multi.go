@@ -515,6 +515,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 
 	// Under strict lane input a stored transaction whose position could not be read is not spent
 	// for, as its spends would record none in its parents' slots. A repeat of the list reads again.
+	// Only a transaction with a parent in the list is held here: any other has already spent.
 	if len(unread) > 0 && ctx.Err() == nil {
 		if strict, ok := findIn[LaneStrictStore](s); ok && strict.LaneStrict() {
 			for _, i := range unread {

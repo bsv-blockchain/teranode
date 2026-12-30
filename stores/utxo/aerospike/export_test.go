@@ -154,7 +154,26 @@ func (s *Store) FailMasterRead() {
 	}
 }
 
-// RestoreMasterRead removes the override that FailMasterRead installed.
+// MissMasterRead makes the master reads of the default read mode answer not found, as one replica
+// can for a record that exists while the cluster migrates. RestoreMasterRead undoes it.
+func (s *Store) MissMasterRead() {
+	s.masterReadFn = func(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+		if policy.ReadModeAP == aerospike.ReadModeAPAll {
+			return s.client.Get(policy, key, bins...)
+		}
+
+		return nil, aerospike.ErrKeyNotFound
+	}
+}
+
+// LoseMasterRead makes every master read answer not found. RestoreMasterRead undoes it.
+func (s *Store) LoseMasterRead() {
+	s.masterReadFn = func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error) {
+		return nil, aerospike.ErrKeyNotFound
+	}
+}
+
+// RestoreMasterRead removes the override of the master reads.
 func (s *Store) RestoreMasterRead() {
 	s.masterReadFn = nil
 }

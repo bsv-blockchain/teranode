@@ -157,12 +157,31 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 	return (n + s.utxoBatchSize - 1) / s.utxoBatchSize
 }
 
+// getMaster reads a master record, asking every replica before it answers not found: one replica
+// can miss a record that exists while the cluster migrates, and pages cleared on a miss get no
+// lane position later.
+func (s *Store) getMaster(policy *aerospike.BasePolicy, key *aerospike.Key, bins ...string) (*aerospike.Record, aerospike.Error) {
+	get := s.client.Get
+	if s.masterReadFn != nil {
+		get = s.masterReadFn
+	}
+
+	rec, err := get(policy, key, bins...)
+	if err != nil && isKeyNotFound(err) {
+		policy.ReadModeAP = aerospike.ReadModeAPAll
+
+		return get(policy, key, bins...)
+	}
+
+	return rec, err
+}
+
 // masterLanePosition is the lane position of the master record of txHash, lane.None when the
-// record has none or does not exist. The finalize of a paginated record writes it onto the pages it
-// clears, so a page holds the position of its master before it can be spent. A read that fails for
-// any other reason is returned, so the finalize clears nothing and a repeat of it finishes the
-// record: a clear of a record that is already final is filtered out, so no later finalize would
-// give its pages the position.
+// record has none. A record that no replica holds is ErrTxNotFound. The finalize of a paginated
+// record writes the position onto the pages it clears, so a page holds the position of its master
+// before it can be spent. A read that fails is returned, so the finalize clears nothing and a
+// repeat of it finishes the record: a clear of a record that is already final is filtered out, so
+// no later finalize would give its pages the position.
 //
 // It reads nothing with the migration off and no lane position source, so the finalize of a
 // paginated record costs what it did before lane positions. The source alone does not decide it: a
@@ -189,15 +208,10 @@ func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) 
 		}
 	}
 
-	get := s.client.Get
-	if s.masterReadFn != nil {
-		get = s.masterReadFn
-	}
-
-	rec, err := get(policy, key, fields.LanePosition.String())
+	rec, err := s.getMaster(policy, key, fields.LanePosition.String())
 	if err != nil {
 		if isKeyNotFound(err) {
-			return lane.None, nil
+			return lane.None, errors.NewTxNotFoundError("[FinalizeTransaction][%s] the master record was not found on any replica", txHash.String())
 		}
 
 		return lane.None, errors.NewStorageError("[FinalizeTransaction][%s] the lane position of the master could not be read, its records are left creating", txHash.String(), err)

@@ -2736,6 +2736,37 @@ func TestPagesTakeTheMastersLanePosition(t *testing.T) {
 		})
 	}
 
+	t.Run("a finalize whose first master read misses", func(t *testing.T) {
+		tx := laneParent(t, 45, 10)
+		md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		store.MissMasterRead()
+		t.Cleanup(store.RestoreMasterRead)
+
+		require.NoError(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt))
+		requireCleared(t, tx)
+	})
+
+	t.Run("a finalize whose master record is gone", func(t *testing.T) {
+		tx := laneParent(t, 47, 10)
+		md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
+		require.NoError(t, err)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), 0))
+		require.NoError(t, err)
+		existed, err := client.Delete(nil, key)
+		require.NoError(t, err)
+		require.True(t, existed)
+
+		require.ErrorIs(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt), errors.ErrTxNotFound)
+
+		for idx := uint32(1); idx < 3; idx++ {
+			_, creating := recordBin(t, client, store, tx, idx, fields.Creating)
+			require.True(t, creating, "record %d stays creating", idx)
+		}
+	})
+
 	// half stores a transaction of three records whose clear failed, so all keep creating: the
 	// state a duplicate create finishes. It takes position from the source.
 	half := func(t *testing.T, seed uint32) *bt.Tx {
@@ -2787,37 +2818,60 @@ func TestPagesTakeTheMastersLanePosition(t *testing.T) {
 		requireSpendAnswersPosition(t, tx)
 	})
 
-	t.Run("a duplicate create whose master read fails", func(t *testing.T) {
-		tx := half(t, 43)
+	t.Run("a duplicate create whose first master read misses", func(t *testing.T) {
+		tx := half(t, 46)
 
-		store.FailMasterRead()
+		store.MissMasterRead()
 		t.Cleanup(store.RestoreMasterRead)
 
-		for range 2 {
-			_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
-			require.ErrorIs(t, err, errors.ErrTxExists)
-			requireCreating(t, tx)
-		}
-
-		// A create that carries mined block info is not told the transaction is there to be used.
-		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 101}))
-		require.ErrorIs(t, err, errors.ErrStorageError)
-		require.NotErrorIs(t, err, errors.ErrTxExists)
-		requireCreating(t, tx)
-
-		// A create that spends goes on to finalize the record, which cannot read the position either.
-		_, _, err = store.SpendAndCreate(ctx, tx, 101)
-		require.ErrorIs(t, err, errors.ErrStorageError)
-		requireCreating(t, tx)
-
-		store.RestoreMasterRead()
-
-		_, _, err = store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+		_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
 		require.ErrorIs(t, err, errors.ErrTxExists)
 
 		requireCleared(t, tx)
 		requireSpendAnswersPosition(t, tx)
 	})
+
+	for _, read := range []struct {
+		name     string
+		seed     uint32
+		install  func()
+		spendErr error // what a create that spends returns, from the finalize it goes on to
+	}{
+		{"fails", 43, store.FailMasterRead, errors.ErrStorageError},
+		{"answers not found", 48, store.LoseMasterRead, errors.ErrTxNotFound},
+	} {
+		t.Run("a duplicate create whose master read "+read.name, func(t *testing.T) {
+			tx := half(t, read.seed)
+
+			read.install()
+			t.Cleanup(store.RestoreMasterRead)
+
+			for range 2 {
+				_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+				require.ErrorIs(t, err, errors.ErrTxExists)
+				requireCreating(t, tx)
+			}
+
+			// A create that carries mined block info is not told the transaction is there to be used.
+			_, _, err := store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 5, BlockHeight: 101}))
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.NotErrorIs(t, err, errors.ErrTxExists)
+			requireCreating(t, tx)
+
+			// A create that spends goes on to finalize the record, which cannot read the position either.
+			_, _, err = store.SpendAndCreate(ctx, tx, 101)
+			require.ErrorIs(t, err, read.spendErr)
+			requireCreating(t, tx)
+
+			store.RestoreMasterRead()
+
+			_, _, err = store.SpendAndCreate(ctx, tx, 101, utxo.WithCreateOnly())
+			require.ErrorIs(t, err, errors.ErrTxExists)
+
+			requireCleared(t, tx)
+			requireSpendAnswersPosition(t, tx)
+		})
+	}
 
 	t.Run("at off a duplicate create whose master read fails still clears", func(t *testing.T) {
 		tx := half(t, 44)
