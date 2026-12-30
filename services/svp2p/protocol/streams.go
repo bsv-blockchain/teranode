@@ -36,7 +36,8 @@ const defaultFirstMessageTimeout = 60 * time.Second
 const extLengthMarker = uint32(0xffffffff)
 
 // misbehavingBanDuration is the bantime SVNode gives BanReasonNodeMisbehaving
-// (net.cpp:3225 Ban(fromAddr, BanReasonNodeMisbehaving), DEFAULT_MISBEHAVING_BANTIME).
+// (net.cpp:3225 Ban(fromAddr, BanReasonNodeMisbehaving), DEFAULT_MISBEHAVING_BANTIME),
+// and legacy's defaultBanDuration.
 const misbehavingBanDuration = 24 * time.Hour
 
 var (
@@ -326,8 +327,10 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 	if !sameHost(nc.RemoteAddr(), a.RemoteAddr()) {
 		to := hostOf(a.RemoteAddr())
 
-		if err := m.banList.Add(from, time.Now().Add(misbehavingBanDuration)); err != nil {
-			m.logger.Errorf("[svp2p] cannot ban %s: %v", from, err)
+		if !m.isWhitelisted(nc.RemoteAddr()) {
+			if err := m.banList.Add(from, time.Now().Add(misbehavingBanDuration)); err != nil {
+				m.logger.Errorf("[svp2p] cannot ban %s: %v", from, err)
+			}
 		}
 
 		return streamSetupFailure(reasonOtherAddress,

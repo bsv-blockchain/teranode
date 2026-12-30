@@ -342,7 +342,14 @@ type PeerConfig struct {
 	// SVNode has no equivalent — Misbehaving (net_processing.cpp:609) is
 	// unconditional and only `-banscore` is tunable — so this is a Teranode
 	// behavior carried from legacy, cited by file rather than by C++ line.
+	//
+	// The manager sets it for a whitelisted peer too: legacy addBanScore
+	// returns before the counter for one as well.
 	DisableBanning bool
+
+	// OnBanThreshold runs when the score reaches BanThreshold, before the
+	// connection closes, so the host is banned by the time it can redial.
+	OnBanThreshold func()
 
 	// Sync is the manager's sync dispatch, or nil when block sync is not
 	// wired (the Phase 1 shape: handshake and ping only).
@@ -700,8 +707,8 @@ func (p *Peer) Run(ctx context.Context) error {
 				// the ban decision follows from the counter
 				// (net/block_download_tracker.cpp:113-127,
 				// net_processing.cpp:609-633). A disconnect that skipped the
-				// score would lose the evidence the ban threshold is counting,
-				// and the peer would reconnect with a clean record.
+				// score would skip the ban with it, and the peer could
+				// reconnect at once: the score itself dies with the connection.
 				if scoreErr := p.scoreMisbehavior(delta); scoreErr != nil && err == nil {
 					return p.disconnect(scoreErr)
 				}
@@ -1250,6 +1257,10 @@ func (p *Peer) scoreMisbehavior(delta int) error {
 
 func (p *Peer) checkBanThreshold(score int) error {
 	if p.cfg.BanThreshold > 0 && score >= p.cfg.BanThreshold {
+		if p.cfg.OnBanThreshold != nil {
+			p.cfg.OnBanThreshold()
+		}
+
 		return errors.New(errors.ERR_NETWORK_PEER_MALICIOUS, "svp2p: misbehavior threshold reached (score %d)", score)
 	}
 

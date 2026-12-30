@@ -79,6 +79,23 @@ func TestDisableBanning_NewKeyWinsOverLegacyConfigKey(t *testing.T) {
 	require.NotContains(t, out, "legacy_config_DisableBanning", "no deprecation warning when the new key is set")
 }
 
+// legacy_whitelists names the hosts svp2p never bans; the legacy service
+// spells it legacy_config_Whitelists.
+func TestWhitelists_LoaderReadsKeyAndFallback(t *testing.T) {
+	require.Empty(t, NewSettings().Legacy.Whitelists)
+
+	setForTest(t, "legacy_config_Whitelists", "10.0.0.0/8|::1")
+
+	var s *Settings
+
+	out := captureStderr(t, func() { s = NewSettings() })
+	require.Equal(t, []string{"10.0.0.0/8", "::1"}, s.Legacy.Whitelists)
+	require.Contains(t, out, "legacy_whitelists")
+
+	setForTest(t, "legacy_whitelists", "192.0.2.1")
+	require.Equal(t, []string{"192.0.2.1"}, NewSettings().Legacy.Whitelists, "the new key wins")
+}
+
 // `legacy_config_MinSyncPeerNetworkSpeed` steers the legacy service's floor
 // only; `legacy_minSyncPeerNetworkSpeed` steers svp2p's only. Until cutover
 // reconciles them, svp2p must honour an operator who set only the old key.

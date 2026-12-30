@@ -76,6 +76,7 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 | BlockDownloadMaxParallelFetch | int | 3 | not set | legacy_blockDownloadMaxParallelFetch | svp2p: maximum peers a single block is fetched from at once |
 | MinSyncPeerNetworkSpeed | uint64 | 51200 | not set | legacy_minSyncPeerNetworkSpeed | svp2p: bytes/s below which the sync peer is rotated (0 disables). Falls back to `legacy_config_MinSyncPeerNetworkSpeed` with a deprecation warning |
 | DisableBanning | bool | false | not set | legacy_disableBanning | svp2p: the bsvd `--nobanning` switch. Falls back to `legacy_config_DisableBanning` with a deprecation warning |
+| Whitelists | []string | [] | not set | legacy_whitelists | svp2p: pipe-separated IP addresses and CIDR networks that are never scored or banned for misbehavior (the SVNode `-whitelist` rule). Falls back to `legacy_config_Whitelists` with a deprecation warning |
 | DisableDNSSeed | bool | false | not set | legacy_disableDNSSeed | svp2p: the bsvd `--nodnsseed` switch; with it off the fixed-seed list still applies after 60 s. Falls back to `legacy_config_DisableDNSSeed` with a deprecation warning |
 | CompactBlocks | bool | false | not set | legacy_compactBlocks | svp2p: send `sendcmpct(0,1)` after verack and accept `cmpctblock` (the BIP152 receive path). Every failure falls back to a full `getdata` |
 | CompactBlocksRecentTxs | int | 5000000 | not set | legacy_compactBlocksRecentTxs | svp2p: capacity of the recent-transaction hash ring that compact-block reconstruction matches short IDs against. About 105 bytes per hash (~504 MiB at the default), allocated only when `legacy_compactBlocks` is on |
@@ -104,9 +105,9 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 ### svp2p and the `legacy_config_*` namespace
 
 The svp2p service (`-svp2p=1`, mutually exclusive with `-legacy=1`) reuses the `legacy_*` keys
-above so a cutover changes no settings. Three keys the legacy service reads through its
+above so a cutover changes no settings. Four keys the legacy service reads through its
 reflective `legacy_config_<Field>` loader have svp2p-owned names: `legacy_disableBanning`,
-`legacy_disableDNSSeed` and `legacy_minSyncPeerNetworkSpeed`. svp2p reads the old spelling as
+`legacy_disableDNSSeed`, `legacy_minSyncPeerNetworkSpeed` and `legacy_whitelists`. svp2p reads the old spelling as
 a fallback when the new key is unset and prints
 `WARN: setting legacy_config_X is deprecated ... set legacy_Y instead` at startup. The
 `legacy_config_*` namespace is removed with the legacy service.
@@ -114,6 +115,15 @@ a fallback when the new key is unset and prints
 svp2p also honours `excessiveblocksize` at the wire: it is the receive cap for a single block
 (blocks over 4 GiB use the SVNode extended message header), and a value of 0 — documented as
 "unlimited" for validation — is mapped to the 4 GiB default at the wire, with a warning at start.
+
+svp2p disconnects a peer whose misbehavior score reaches 100, bans its IP address for 24 hours, and
+drops every other connection from that address. The ban is saved in `banlist.json` in
+`legacy_workingDir`. Three kinds of peer are exempt:
+
+- A local address, such as 127.0.0.1, is disconnected but not banned.
+- A `legacy_connect_peers` peer is disconnected but not banned, and svp2p dials it again.
+- An address in `legacy_whitelists` gets no score. The service refuses to start when an entry is not
+  a valid IP address or CIDR network.
 
 On a network with hardcoded checkpoints, svp2p takes the blocks below the highest one only by
 quick validation, and it produces no header proof. The service therefore refuses to start, with a

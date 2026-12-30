@@ -41,6 +41,13 @@ func TestBanListRemoveUnknown(t *testing.T) {
 	require.ErrorIs(t, bl.Remove("9.9.9.9"), ErrNotBanned)
 }
 
+// An operator's typing error must not silently leave a trusted host exposed.
+func TestSetWhitelist_RefusesAnInvalidEntry(t *testing.T) {
+	m := newTestManager(t, nil)
+
+	require.Error(t, m.SetWhitelist([]string{"10.0.0.0/8", "not-an-address"}))
+}
+
 func TestBanListPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "banlist.json")
 

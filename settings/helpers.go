@@ -321,6 +321,21 @@ func getIntWithFallback(newKey, oldKey string, defaultValue int, alternativeCont
 	return defaultValue
 }
 
+// getMultiStringWithFallback is getBoolWithFallback for a list key.
+func getMultiStringWithFallback(newKey, oldKey, sep string, defaultValues []string, alternativeContext ...string) []string {
+	if v, ok := gocore.Config(alternativeContext...).Get(newKey); ok && v != "" {
+		return getMultiString(newKey, sep, defaultValues, alternativeContext...)
+	}
+
+	if v, ok := gocore.Config(alternativeContext...).Get(oldKey); ok && v != "" {
+		warnDeprecatedKey(oldKey, newKey)
+
+		return getMultiString(oldKey, sep, defaultValues, alternativeContext...)
+	}
+
+	return defaultValues
+}
+
 // getUint64WithFallback is getBoolWithFallback for a uint64 key.
 func getUint64WithFallback(newKey, oldKey string, defaultValue uint64, alternativeContext ...string) uint64 {
 	if v, ok := gocore.Config(alternativeContext...).Get(newKey); ok && v != "" {

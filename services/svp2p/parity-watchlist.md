@@ -122,6 +122,12 @@ Sites and their ported values:
   `nMisbehavior` for the identical input.
 - **Pass:** totals match SVNode's, and no honest peer accumulates anything.
 
+At the threshold svp2p bans the host for 24 hours and drops all its connections,
+as SVNode does (`SendRejectsAndCheckIfBanned`, `CConnman::Ban`). A local address
+and a `legacy_connect_peers` peer are disconnected but not banned. A host in
+`legacy_whitelists` is not scored. The scripted peers of this harness are local,
+so no row here can end in a ban.
+
 Note two known structural differences, neither a defect:
 
 - **No score decay.** SVNode's `nMisbehavior` is per-connection and dies with the
@@ -217,7 +223,7 @@ them. Each is a deliberate, documented choice.
 SVNode disconnects a non-whitelisted peer whose queued getheaders replies pass a
 limit (`net_processing.cpp:2974-2988`, `CNode::MonitoredPendingResponses`). It
 measures send-queue depth per request type, which this port's transport does not
-expose, and there is no whitelist notion either. One peer can ask for 2000
+expose. One peer can ask for 2000
 headers per message as fast as we serve them.
 
 - **Script:** a peer issuing continuous `getheaders` at maximum rate.

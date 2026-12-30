@@ -302,6 +302,10 @@ func (s *Server) Init(_ context.Context) error {
 	s.banList = banList
 	s.manager = protocol.NewPeerManager(s.logger, s.settings, banList)
 
+	if err := s.manager.SetWhitelist(s.settings.Legacy.Whitelists); err != nil {
+		return err
+	}
+
 	// The address table. Persistence is behind legacy_savePeers, which
 	// defaults to false ("by default we do not save the peers",
 	// settings/settings.go:674); an empty path is that disabled state

@@ -17,9 +17,9 @@ type BanEntry struct {
 	Until time.Time `json:"until"`
 }
 
-// BanList holds manual bans by IP or CIDR subnet, persisted as JSON when a
-// path is configured. Automatic misbehavior-driven bans arrive in a later
-// phase; this is the peer_api Ban/Unban surface.
+// BanList holds bans by IP or CIDR subnet, persisted as JSON when a path is
+// configured: the operator's, from the peer_api Ban/Unban surface, and the
+// automatic ones of misbehaving peers.
 type BanList struct {
 	mu      sync.Mutex
 	path    string
@@ -30,6 +30,14 @@ type banEntry struct {
 	until time.Time
 	ipnet *net.IPNet // nil for single-IP entries
 	ip    net.IP     // nil for CIDR entries
+}
+
+func (e banEntry) matches(ip net.IP) bool {
+	if e.ipnet != nil {
+		return e.ipnet.Contains(ip)
+	}
+
+	return e.ip != nil && e.ip.Equal(ip)
 }
 
 func NewBanList(path string) (*BanList, error) {
@@ -129,11 +137,7 @@ func (b *BanList) IsBanned(ipPort string) bool {
 			continue
 		}
 
-		if e.ipnet != nil && e.ipnet.Contains(ip) {
-			return true
-		}
-
-		if e.ip != nil && e.ip.Equal(ip) {
+		if e.matches(ip) {
 			return true
 		}
 	}
