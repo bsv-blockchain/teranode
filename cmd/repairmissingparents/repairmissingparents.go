@@ -237,6 +237,10 @@ func Run(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewConfigurationError("a peer asset URL is required (--peer)")
 	}
 
+	if err := validatePeerURL(opts.PeerURL); err != nil {
+		return nil, err
+	}
+
 	if err := requireLaneMigrationOff(tSettings); err != nil {
 		return nil, err
 	}

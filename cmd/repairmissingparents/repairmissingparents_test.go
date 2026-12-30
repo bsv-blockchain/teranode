@@ -1080,6 +1080,43 @@ func TestPeerSpendingVinMustMatchSpenderInput(t *testing.T) {
 	assertNoWrites(t, store)
 }
 
+// A password with an unescaped reserved character makes the URL invalid. Neither the
+// run's error nor the client's may print any part of it.
+func TestInvalidPeerURLIsRefusedWithoutPrintingIt(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{"bad percent escape", "http://user:pa%zzss@host:8090"},
+		{"slash in password", "http://user:pa/zzss@host:8090"},
+		{"slash after a numeric password prefix", "http://user:12/zzss@host:8090"},
+		{"hash in password", "http://user:pa#zzss@host:8090"},
+		{"hash after a numeric password prefix", "http://user:12#zzss@host:8090"},
+		{"question mark after a numeric password prefix", "http://user:12?zzss@host:8090"},
+		{"no scheme", "user:pazzss@host:8090"},
+		{"wrong scheme", "ftp://user:pazzss@host:8090"},
+		{"no host", "http://"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Run(context.Background(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), Options{PeerURL: tt.url})
+			require.ErrorContains(t, err, "--peer is not a valid URL")
+			require.NotContains(t, err.Error(), "user")
+			require.NotContains(t, err.Error(), "host:8090")
+			require.NotContains(t, err.Error(), "zz")
+		})
+	}
+
+	for _, ok := range []string{"http://peer:8090", "https://user:p%25ss@peer:8090/", "http://proxy/teranode"} {
+		require.NoError(t, validatePeerURL(ok), ok)
+	}
+
+	_, err := NewHTTPPeer("http://user:pa%zzss@host:8090", nil).GetTx(context.Background(), &chainhash.Hash{})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "zzss")
+}
+
 func TestHTTPPeerRetriesTransientNotFound(t *testing.T) {
 	var calls atomic.Int32
 

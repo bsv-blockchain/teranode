@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -76,6 +77,19 @@ type HTTPPeer struct {
 	reqTimeout time.Duration
 }
 
+// validatePeerURL refuses a base URL that does not parse or that has a part a base URL
+// cannot have. A reserved character left unescaped in the password causes both, so the
+// error never quotes the URL or the parser's own error, which does.
+func validatePeerURL(baseURL string) error {
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.RawQuery != "" || u.Fragment != "" || strings.Contains(u.Path, "@") {
+		return errors.NewConfigurationError("--peer is not a valid URL; use http(s)://host[:port] and percent-encode reserved characters in any credentials")
+	}
+
+	return nil
+}
+
 // NewHTTPPeer returns a Peer for the asset service at baseURL (scheme://host[:port],
 // without the /api/v1 prefix). A nil client waits 30 seconds for headers and has no
 // total timeout of its own: each request is bounded by peerRequestTimeout instead.
@@ -135,7 +149,8 @@ func (p *HTTPPeer) getOnce(ctx context.Context, path string) ([]byte, bool, erro
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+path, nil)
 	if err != nil {
-		return nil, false, errors.NewProcessingError("build request %s", path, err)
+		// The error is not wrapped: it quotes the URL, credentials included.
+		return nil, false, errors.NewProcessingError("build request %s: the peer URL is not valid", path)
 	}
 
 	resp, err := p.client.Do(req)
