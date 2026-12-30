@@ -387,7 +387,9 @@ The rebuilt record follows what this node knows, not only what the peer reports:
 
 Limits:
 
-- The tool does not prove everything it reads from the peer. It checks that the block is on our chain and that the block has the subtree the peer names. It does not check a Merkle proof that the transaction is in that subtree. It also does not check the input values and locking scripts in the parent's extended transaction, which the transaction ID does not cover. Use a peer that you operate or trust.
+- The tool does not prove everything it reads from the peer. It checks that the block is on our chain and that our copy of the block has the subtree the peer names. A block that the seeder stored has no subtree list, so only the first check applies to it. It does not check a Merkle proof that the transaction is in that subtree. It also does not check the input values and locking scripts in the parent's extended transaction, which the transaction ID does not cover. Use a peer that you operate or trust.
+- The subtree check needs the same subtree layout at both nodes. If a node built its subtrees for the block with a different `maximum_merkle_items_per_subtree`, the tool refuses the parent as `failed`, with a detail that names the subtree. Use a peer with the same layout.
+- Every run walks all unmined transactions, also with `--txids` only. If this node cannot read the inputs of an unmined record (its external file is missing) and the peer does not have that transaction, the whole run stops and nothing is written. The error names the transaction. Use a peer that has it.
 - An output that the peer reports as unspent, and that no local unmined child spends, is rebuilt unspent. The peer holds our tip, so no block on our chain spends that output. An unmined spend that this node has since lost is not detected.
 - The tool cannot repair a parent when a local unmined child and a transaction mined above our tip spend the same output. The peer names the mined transaction, and the node cannot yet tell which spend is right. The outcome is `contradicts a local unmined spend`. Do not delete the local child by hand to force the repair. Keep the node in IDLE and escalate with the report line, which names both transactions.
 
@@ -429,7 +431,7 @@ The scan cannot see a hole whose only child is already mined; that hole surfaces
 
 An interrupt (Ctrl-C) stops the run between parents. A parent that is being written is rolled back, which can take up to the store batcher wait. A second interrupt kills the tool and can leave that parent half written. If a rollback fails, the detail column says `ROLLBACK FAILED`. A record left like that is not found by `--scan`, because the parent is present. Run the parent again with `--txids`: the tool compares it with the peer and reports `present but differs from peer`. The tool never changes a record that is already present, so such a record needs an operator decision before the parent can be repaired.
 
-A parent that has local unmined children is kept from pruning after the rebuild, for `utxostore_parentPreservationBlocks` blocks, so it does not go back into the race with the pruner.
+A parent that has local unmined children is kept from pruning after the rebuild, for `utxostore_parentPreservationBlocks` blocks, so it does not go back into the race with the pruner. Any other repaired parent whose outputs are all spent can be pruned again in the normal way. A later `--txids` run then treats it as missing.
 
 A run that is killed (not interrupted) after the last spend is replayed, but before the deleted-child marker or the preservation is written, leaves a record whose blocks and spenders match the peer. A rerun with `--txids` reports it as `already present`, and the marker or the preservation is missing. The tool checks neither on a present record. After a kill during a write, check the parent by hand before you start the node.
 
