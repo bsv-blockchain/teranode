@@ -1031,6 +1031,126 @@ func TestSpenderWithAnotherMissingParentIsQueued(t *testing.T) {
 	require.Equal(t, OutcomePeerPruned, outcomes[parent2Hash])
 }
 
+// Two named parents each queue a further parent, which an unmined child spends at an
+// output the peer reports unspent. One more walk finds both children, so neither further
+// parent is planned with its child's spend missing.
+func TestFurtherParentsAreReconciledInOneMoreWalk(t *testing.T) {
+	f := newFixture(t)
+	g := newFixture(t, &bt.Output{Satoshis: 1, LockingScript: f.parent.Outputs[0].LockingScript})
+
+	f2 := secondParent(t, f.unminedChild)
+	g2 := bt.NewTx()
+	require.NoError(t, g2.From(chainhash.HashH([]byte("grandparent-3")).String(), 0, "51", 5000))
+	require.NoError(t, g2.PayToAddress(payAddress, 4000))
+	require.NoError(t, g.unminedChild.From(g2.TxID(), 0, g2.Outputs[0].LockingScript.String(), g2.Outputs[0].Satoshis))
+
+	p := f.peer(f.spentItems())
+	gp := g.peer(append(g.spentItems(), peerUTXO{Vout: 2, Status: statusOK}))
+
+	for id, b := range gp.txs {
+		p.txs[id] = b
+	}
+
+	p.metas[g.parent.TxID()] = g.meta()
+	p.utxos[g.parent.TxID()] = gp.utxos[g.parent.TxID()]
+
+	store := new(utxo.MockUtxostore)
+	store.On("SetBlockHeight", mock.Anything).Return(nil)
+	store.On("GetUnminedTxIterator").Return(unminedIterator(f.unminedChild, g.unminedChild), nil).Once()
+	store.On("GetUnminedTxIterator").Return(unminedIterator(f.unminedChild, g.unminedChild), nil).Once()
+	holdSpenders(store, f)
+	holdSpenders(store, g)
+
+	for _, further := range []*bt.Tx{f2, g2} {
+		p.txs[further.TxID()] = further.ExtendedBytes()
+		p.metas[further.TxID()] = f.meta()
+		p.utxos[further.TxID()] = []peerUTXO{{Vout: 0, Status: statusOK}}
+	}
+
+	store.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+
+	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash(), *g.parent.TxIDChainHash()}, DryRun: true})
+
+	report, err := r.Run(context.Background())
+	require.NoError(t, err)
+	require.Len(t, report.Results, 4)
+
+	for _, res := range report.Results {
+		want := OutcomePlanned
+		if res.Parent.IsEqual(f2.TxIDChainHash()) || res.Parent.IsEqual(g2.TxIDChainHash()) {
+			want = OutcomeLocalSpendConflict
+		}
+
+		require.Equal(t, want, res.Outcome, res.Detail)
+	}
+
+	store.AssertNumberOfCalls(t, "GetUnminedTxIterator", 2)
+}
+
+// countingPeer counts the transactions fetched from the peer.
+type countingPeer struct {
+	Peer
+	txs map[chainhash.Hash]int
+}
+
+func (p *countingPeer) GetTx(ctx context.Context, hash *chainhash.Hash) (*bt.Tx, error) {
+	p.txs[*hash]++
+	return p.Peer.GetTx(ctx, hash)
+}
+
+// A consolidation can spend many missing parents. It is fetched once, not once per parent.
+func TestSharedSpenderIsFetchedOnce(t *testing.T) {
+	f := newFixture(t)
+	parent2 := secondParent(t, f.unminedChild)
+
+	p := f.peer(f.spentItems())
+	p.txs[parent2.TxID()] = parent2.ExtendedBytes()
+	p.metas[parent2.TxID()] = f.meta()
+	p.utxos[parent2.TxID()] = []peerUTXO{{Vout: 0, Status: statusSpent, SpendingData: spend.NewSpendingData(f.unminedChild.TxIDChainHash(), 1)}}
+
+	store := holdSpenders(baseStore(), f)
+	store.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+
+	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash(), *parent2.TxIDChainHash()}, DryRun: true})
+	counting := &countingPeer{Peer: r.peer, txs: map[chainhash.Hash]int{}}
+	r.peer = counting
+
+	report, err := r.Run(context.Background())
+	require.NoError(t, err)
+	require.False(t, report.Failed(), report.Results)
+	require.Equal(t, 1, counting.txs[*f.unminedChild.TxIDChainHash()])
+}
+
+// The peer has pruned a spender that this node still holds. The local copy is replayed.
+func TestSpenderPrunedAtThePeerIsReadFromTheLocalStore(t *testing.T) {
+	f := newFixture(t)
+
+	p := f.peer(f.spentItems())
+	delete(p.txs, f.minedChild.TxID())
+
+	local := f.minedChildMeta()
+	local.Tx = f.minedChild
+
+	store := baseStore()
+	store.On("Get", mock.Anything, hashPtr(*f.minedChild.TxIDChainHash()), mock.Anything).Return(local, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.unminedChild.TxIDChainHash()), mock.Anything).Return(&meta.Data{}, nil)
+	store.On("Get", mock.Anything, hashPtr(*f.parent.TxIDChainHash()), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+
+	opts := Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}, DryRun: true}
+
+	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, opts)
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomePlanned, res.Outcome, res.Detail)
+
+	// Without the transaction in the local record either, the parent fails.
+	r, _ = newRepairer(t, missingParentStore(f), idleChain(t, f), p.serve(t).URL, opts)
+
+	res = runOne(t, r)
+	require.Equal(t, OutcomeFailed, res.Outcome)
+	require.Contains(t, res.Detail, f.minedChild.TxID())
+}
+
 // A mined spender's other parent is absent because it was pruned by design; it is not a hole.
 func TestMinedSpenderAbsentOtherParentIsNotQueued(t *testing.T) {
 	f := newFixture(t)

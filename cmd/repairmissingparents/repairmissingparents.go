@@ -186,6 +186,9 @@ type Repairer struct {
 	// localSpends maps each absent parent to the local unmined children that spend
 	// its outputs: parent -> vout -> children. A rebuild must agree with them.
 	localSpends map[chainhash.Hash]map[uint32][]chainhash.Hash
+	// spenderTxs keeps the spenders already loaded, because one transaction can spend
+	// outputs of many missing parents. The plans hold the same transactions.
+	spenderTxs map[chainhash.Hash]*bt.Tx
 	// settleWait bounds how long a create whose outcome is unknown is given to finish
 	// before the tool gives up and deletes nothing. It matches the store's own batcher
 	// wait, the longest the store can hold a queued write before committing it.
@@ -226,6 +229,7 @@ func NewRepairer(logger ulogger.Logger, tSettings *settings.Settings, store utxo
 	return &Repairer{
 		logger:        logger,
 		settings:      tSettings,
+		spenderTxs:    make(map[chainhash.Hash]*bt.Tx),
 		store:         store,
 		chain:         chain,
 		peer:          peer,
@@ -401,7 +405,7 @@ func (r *Repairer) planAll(ctx context.Context) ([]*plan, int, error) {
 	// The unmined set is always walked: without it a --txids run cannot see the local
 	// children whose spends the rebuilt record must keep. A --scan run looks up every
 	// parent and queues the absent ones. A --txids run looks up only the named
-	// parents, and walks again for each further parent that planning queues.
+	// parents, and walks again for the further parents that a round of planning queues.
 	r.localSpends = make(map[chainhash.Hash]map[uint32][]chainhash.Hash)
 
 	var only map[chainhash.Hash]struct{}
@@ -430,21 +434,24 @@ func (r *Repairer) planAll(ctx context.Context) ([]*plan, int, error) {
 
 	plans := make([]*plan, 0, len(queue))
 
+	// Parents are planned in rounds, so all the parents one round queues share one walk.
 	for len(queue) > 0 {
-		parent := queue[0]
-		queue = queue[1:]
-
-		p, more := r.planOne(ctx, parent)
-		plans = append(plans, p)
+		round := queue
+		queue = nil
 
 		fresh := make(map[chainhash.Hash]struct{})
 
-		for _, h := range more {
-			enqueue(h)
+		for _, parent := range round {
+			p, more := r.planOne(ctx, parent)
+			plans = append(plans, p)
 
-			if _, done := walked[h]; !done && !r.opts.Scan {
-				walked[h] = struct{}{}
-				fresh[h] = struct{}{}
+			for _, h := range more {
+				enqueue(h)
+
+				if _, done := walked[h]; !done && !r.opts.Scan {
+					walked[h] = struct{}{}
+					fresh[h] = struct{}{}
+				}
 			}
 		}
 
@@ -1375,7 +1382,35 @@ type spenderPlan struct {
 	more            []chainhash.Hash
 }
 
-// checkSpenders loads each distinct spender from the peer and proves that replaying it
+// spenderTx returns a spender from the peer, or from the local store when the peer has
+// pruned a spender that this node still holds.
+func (r *Repairer) spenderTx(ctx context.Context, spender chainhash.Hash) (*bt.Tx, error) {
+	if tx, ok := r.spenderTxs[spender]; ok {
+		return tx, nil
+	}
+
+	tx, err := r.peer.GetTx(ctx, &spender)
+	if errors.Is(err, errors.ErrNotFound) {
+		local, lookupErr := r.lookup(ctx, spender, fields.Tx)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+
+		if local != nil && local.Tx != nil && local.Tx.TxIDChainHash().IsEqual(&spender) {
+			tx, err = local.Tx, nil
+		}
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	r.spenderTxs[spender] = tx
+
+	return tx, nil
+}
+
+// checkSpenders loads each distinct spender and proves that replaying it
 // changes nothing outside this parent. Each spender input on this parent must match the
 // plan. Every other input must already be recorded here as spent by this spender at
 // that vin, or belong to an absent parent of a spender we hold, which the store's
@@ -1412,13 +1447,13 @@ func (r *Repairer) checkSpenders(ctx context.Context, parentTx *bt.Tx, spends []
 
 		spenderHash := s.Spender
 
-		tx, err := r.peer.GetTx(ctx, &spenderHash)
+		tx, err := r.spenderTx(ctx, spenderHash)
 		if err != nil {
 			return sp, OutcomeFailed, errors.NewProcessingError("spender %s of output %d", spenderHash.String(), s.Vout, err)
 		}
 
 		if !tx.IsExtended() {
-			return sp, OutcomeFailed, errors.NewProcessingError("spender %s from peer is not extended; cannot compute utxo hashes", spenderHash.String())
+			return sp, OutcomeFailed, errors.NewProcessingError("spender %s is not extended; cannot compute utxo hashes", spenderHash.String())
 		}
 
 		local, err := r.lookup(ctx, spenderHash, fields.BlockIDs, fields.BlockHeights, fields.Conflicting)
