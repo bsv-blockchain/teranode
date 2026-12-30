@@ -100,6 +100,41 @@ func TestDropUnminedRecords(t *testing.T) {
 	}
 }
 
+// The page-master read asks for unminedSince and conflicting, and at lanes, where unminedSince is
+// stale, for conflicting alone.
+func TestReadMastersAsksForUnminedSinceBelowLanes(t *testing.T) {
+	for _, tc := range []struct {
+		stale bool
+		want  []string
+	}{
+		{stale: false, want: []string{"unminedSince", "conflicting"}},
+		{stale: true, want: []string{"conflicting"}},
+	} {
+		svc := newTestService(t)
+		svc.fieldConflicting = "conflicting"
+		svc.unminedSinceStale = tc.stale
+
+		var asked [][]string
+
+		svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+			for _, r := range records {
+				asked = append(asked, r.(*aerospike.BatchRead).BinNames)
+			}
+
+			return nil
+		}
+
+		txID := chainhash.HashH([]byte("master"))
+		key, keyErr := aerospike.NewKey(svc.namespace, svc.set, uaerospike.CalculateKeySourceInternal(&txID, 0))
+		require.NoError(t, keyErr)
+
+		reads, err := svc.readMasters([]*aerospike.Key{key, key})
+		require.NoError(t, err)
+		require.Len(t, reads, 2)
+		require.Equal(t, [][]string{tc.want, tc.want}, asked, "stale=%t", tc.stale)
+	}
+}
+
 // TestDropUnminedRecords_Clears verifies which records are handed back for DAH clearing: only those
 // protected on positive evidence, with the pagination keys of a master, never uncertain keeps.
 func TestDropUnminedRecords_Clears(t *testing.T) {
