@@ -738,7 +738,7 @@ func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 
 	t.Cleanup(func() { laneFloorCallTimeout = time.Minute })
 
-	b := boundedFloorClient{stallingClient{}}
+	b := newBoundedFloorClient(stallingClient{})
 	hash := &chainhash.Hash{}
 
 	for name, call := range map[string]func(ctx context.Context) error{
