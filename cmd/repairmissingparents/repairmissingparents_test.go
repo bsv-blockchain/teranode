@@ -1104,7 +1104,12 @@ func TestSpenderWithAnotherMissingParentIsQueued(t *testing.T) {
 // parent is planned with its child's spend missing.
 func TestFurtherParentsAreReconciledInOneMoreWalk(t *testing.T) {
 	f := newFixture(t)
-	g := newFixture(t, &bt.Output{Satoshis: 1, LockingScript: f.parent.Outputs[0].LockingScript})
+
+	// The data output, which is never stored, only makes the second fixture distinct.
+	dataScript, err := bscript.NewFromASM("OP_FALSE OP_RETURN 68656c6c6f")
+	require.NoError(t, err)
+
+	g := newFixture(t, &bt.Output{LockingScript: dataScript})
 
 	f2 := secondParent(t, f.unminedChild)
 	g2 := bt.NewTx()
@@ -1466,8 +1471,8 @@ func TestHTTPPeerOversizedResponseIsAnExplicitError(t *testing.T) {
 	require.Contains(t, err.Error(), "exceeds 10 bytes")
 }
 
-// The spender also spends an output the peer reports unspent. Replaying it would spend
-// that output too, so the parent is refused before any write.
+// The spender also spends an output the peer reports unspent, so the peer contradicts
+// itself. The unspent output alone refuses the parent before any write.
 func TestSpenderSpendingAnUnplannedParentOutputIsRefused(t *testing.T) {
 	f := newFixture(t)
 	parentHash := *f.parent.TxIDChainHash()
@@ -1489,8 +1494,8 @@ func TestSpenderSpendingAnUnplannedParentOutputIsRefused(t *testing.T) {
 	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
 
 	res := runOne(t, r)
-	require.Equal(t, OutcomeUnsafeSpender, res.Outcome)
-	require.Contains(t, res.Detail, "input 1 spends output 1")
+	require.Equal(t, OutcomeUnexplainedSpender, res.Outcome)
+	require.Contains(t, res.Detail, "output 1 is unspent at the peer")
 	assertNoWrites(t, store)
 }
 
@@ -1541,22 +1546,6 @@ func TestSpenderDoubleSpendingAnotherPlannedOutputIsRefused(t *testing.T) {
 	require.Equal(t, OutcomeUnsafeSpender, res.Outcome)
 	require.Contains(t, res.Detail, "input 1 spends output 1")
 	assertNoWrites(t, store)
-}
-
-func TestImmatureOutputIsUnspent(t *testing.T) {
-	f := newFixture(t)
-	parentHash := *f.parent.TxIDChainHash()
-
-	items := f.spentItems()
-	items[1] = peerUTXO{Vout: 1, Status: statusImmature}
-
-	store := missingParentStore(f)
-
-	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, items).URL, Options{TxIDs: []chainhash.Hash{parentHash}, DryRun: true})
-
-	res := runOne(t, r)
-	require.Equal(t, OutcomePlanned, res.Outcome, res.Detail)
-	require.Len(t, res.Spends, 1)
 }
 
 // localChildStore holds the fixture's unmined child in the unmined set, with the
@@ -2086,17 +2075,22 @@ func unheldUnminedChildStore(f *fixture) *utxo.MockUtxostore {
 }
 
 // A pruned parent had every output spent here. When the peer names a spender this node
-// never had, and no local child spends the output, the real owner is unknown. Rebuilding
-// the output unspent would let it be spent again, so the parent is refused.
+// never had, or reports the output unspent, and no local child spends it, the real owner
+// is unknown. An output rebuilt unspent could be spent again, so the parent is refused.
 func TestUnexplainedSpenderIsRefused(t *testing.T) {
 	ahead := chainhash.HashH([]byte("block-above-our-tip"))
 
+	const unspentDetail = "output 1 is unspent at the peer, and no local unmined transaction spends it"
+
 	tests := []struct {
-		name string
-		meta map[string]any
+		name   string
+		meta   map[string]any
+		status string
 	}{
-		{"not mined", unminedMeta()},
-		{"mined in a block unknown here", minedMeta(ahead, 9_999_999)},
+		{name: "spender not mined", meta: unminedMeta()},
+		{name: "spender mined in a block unknown here", meta: minedMeta(ahead, 9_999_999)},
+		{name: "unspent", status: statusOK},
+		{name: "immature", status: statusImmature},
 	}
 
 	for _, tt := range tests {
@@ -2107,8 +2101,18 @@ func TestUnexplainedSpenderIsRefused(t *testing.T) {
 				chain := idleChain(t, f)
 				chain.On("GetBlockHeader", mock.Anything, hashPtr(ahead)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
 
-				p := f.peer(f.spentItems())
-				p.metas[f.unminedChild.TxID()] = tt.meta
+				items := f.spentItems()
+				detail := "output 1 is spent by " + f.unminedChild.TxID() + " at the peer"
+
+				if tt.status != "" {
+					items[1] = peerUTXO{Vout: 1, Status: tt.status}
+					detail = unspentDetail
+				}
+
+				p := f.peer(items)
+				if tt.meta != nil {
+					p.metas[f.unminedChild.TxID()] = tt.meta
+				}
 
 				store := unheldUnminedChildStore(f)
 
@@ -2119,7 +2123,7 @@ func TestUnexplainedSpenderIsRefused(t *testing.T) {
 				require.Len(t, report.Results, 1)
 				require.True(t, report.Failed())
 				require.Equal(t, OutcomeUnexplainedSpender, report.Results[0].Outcome, report.Results[0].Detail)
-				require.Contains(t, report.Results[0].Detail, "output 1 is spent by "+f.unminedChild.TxID()+" at the peer")
+				require.Contains(t, report.Results[0].Detail, detail)
 				require.NotContains(t, report.Results[0].Detail, "output 0")
 				require.Contains(t, out.String(), "spender unknown here")
 				assertNoWrites(t, store)
@@ -2939,10 +2943,10 @@ func TestIntegration_RepairRestoresPrunedParentExactly(t *testing.T) {
 	require.ErrorIs(t, err, errors.ErrTxNotFound, "the pruned child must not come back")
 }
 
-// The store's own preserve skips a parent that is not fully spent, and returns no error.
-// Such a parent gets a delete-at-height once its last output is spent, so it must be
-// preserved here too.
-func TestIntegration_ParentWithAnUnspentOutputIsPreserved(t *testing.T) {
+// The peer reports an output unspent that no local child spends, so the parent is not
+// rebuilt. The store's own preserve skips such a record without an error; preserve must
+// write the bin itself.
+func TestIntegration_ParentWithAnUnspentOutputIsRefused(t *testing.T) {
 	client, store := startAerospike(t)
 	ctx := context.Background()
 
@@ -2965,20 +2969,28 @@ func TestIntegration_ParentWithAnUnspentOutputIsPreserved(t *testing.T) {
 
 	items := peerItemsFromStore(t, store, f.parent)
 	require.Equal(t, statusOK, items[2].Status)
-	require.NoError(t, store.Delete(ctx, f.parent.TxIDChainHash()))
 
 	r, out := newIntegrationRepairer(t, store, idleChain(t, f), f.peerServer(t, items).URL, Options{Scan: true})
 
-	report, err := r.Run(ctx)
-	require.NoError(t, err, out.String())
-	require.Equal(t, OutcomeRepaired, report.Results[0].Outcome, report.Results[0].Detail)
-
 	until := f.blockHeight + tipAbove + r.preserveBlocks
-	require.Contains(t, report.Results[0].Detail, fmt.Sprintf("preserved until height %d", until))
+	note, err := r.preserve(ctx, *f.parent.TxIDChainHash(), until)
+	require.NoError(t, err)
+	require.Contains(t, note, fmt.Sprintf("preserved until height %d", until))
 
 	bins := readBins(t, client, store, f.parent.TxIDChainHash())
 	require.EqualValues(t, until, bins[fields.PreserveUntil.String()])
 	require.Nil(t, bins[fields.DeleteAtHeight.String()])
+
+	require.NoError(t, store.Delete(ctx, f.parent.TxIDChainHash()))
+
+	report, err := r.Run(ctx)
+	require.NoError(t, err, out.String())
+	require.Len(t, report.Results, 1)
+	require.Equal(t, OutcomeUnexplainedSpender, report.Results[0].Outcome, report.Results[0].Detail)
+	require.Contains(t, report.Results[0].Detail, "output 2 is unspent at the peer")
+
+	_, err = store.Get(ctx, f.parent.TxIDChainHash(), fields.BlockIDs)
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "the parent must stay absent")
 }
 
 // spendHeights decodes the spendHeights bin: four little-endian bytes per output.
@@ -3028,9 +3040,9 @@ func TestIntegration_RepairRestoresPaginatedParent(t *testing.T) {
 	}))
 	require.NoError(t, err)
 
-	// Spend outputs 1 and 4 (one in the master record, one in the last extra record).
+	// Spend every stored output, over the master record and both extra records.
 	spenders := map[uint32]*bt.Tx{}
-	for _, vout := range []uint32{1, 4} {
+	for vout := range uint32(5) {
 		child := bt.NewTx()
 		require.NoError(t, child.From(parent.TxID(), vout, parent.Outputs[vout].LockingScript.String(), parent.Outputs[vout].Satoshis))
 		require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 9000))
@@ -3084,7 +3096,7 @@ func TestIntegration_RepairRestoresPaginatedParent(t *testing.T) {
 }
 
 // paginatedParent stores a mined five-output parent over three records (batch size 2)
-// with outputs 1 and 4 spent, then deletes only its master, as a master-only prune does.
+// with every output spent, then deletes only its master, as a master-only prune does.
 func paginatedParent(t *testing.T, store *teranode_aerospike.Store, seed string, height, blockID uint32) (*bt.Tx, []*bt.Tx, []peerUTXO) {
 	t.Helper()
 
@@ -3102,9 +3114,9 @@ func paginatedParent(t *testing.T, store *teranode_aerospike.Store, seed string,
 	}))
 	require.NoError(t, err)
 
-	spenders := make([]*bt.Tx, 0, 2)
+	spenders := make([]*bt.Tx, 0, 5)
 
-	for _, vout := range []uint32{1, 4} {
+	for vout := range uint32(5) {
 		child := bt.NewTx()
 		require.NoError(t, child.From(parent.TxID(), vout, parent.Outputs[vout].LockingScript.String(), parent.Outputs[vout].Satoshis))
 		require.NoError(t, child.PayToAddress(payAddress, 9000))
@@ -3286,7 +3298,6 @@ func TestIntegration_PrunedSpenderIsRecordedAsDeletedChild(t *testing.T) {
 	p := bt.NewTx()
 	require.NoError(t, p.From(chainhash.HashH([]byte("gp-pruned-spender")).String(), 0, "51", 10000))
 	require.NoError(t, p.PayToAddress(payAddress, 9000))
-	require.NoError(t, p.PayToAddress(payAddress, 500))
 	_, _, err := store.SpendAndCreate(ctx, p, height, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: height, OnLongestChain: true}))
 	require.NoError(t, err)
 
@@ -3353,9 +3364,16 @@ func TestIntegration_SpenderRebuiltInTheSameRunIsNotADeletedChild(t *testing.T) 
 		require.NoError(t, s.PayToAddress(payAddress, 8000))
 	}
 
-	pr := peerFor([]*bt.Tx{p, s}, p, blockHash, height, []peerUTXO{{Vout: 0, Status: statusSpent, SpendingData: spend.NewSpendingData(s.TxIDChainHash(), 0)}})
+	// S was pruned, so its output is spent too: by an unmined child that is held here.
+	child := bt.NewTx()
+	require.NoError(t, child.From(s.TxID(), 0, s.Outputs[0].LockingScript.String(), s.Outputs[0].Satoshis))
+	require.NoError(t, child.PayToAddress(payAddress, 7000))
+	_, _, err := store.SpendAndCreate(ctx, child, height+1, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	pr := peerFor([]*bt.Tx{p, s, child}, p, blockHash, height, []peerUTXO{{Vout: 0, Status: statusSpent, SpendingData: spend.NewSpendingData(s.TxIDChainHash(), 0)}})
 	pr.metas[s.TxID()] = minedMeta(blockHash, height)
-	pr.utxos[s.TxID()] = []peerUTXO{{Vout: 0, Status: statusOK}}
+	pr.utxos[s.TxID()] = []peerUTXO{{Vout: 0, Status: statusSpent, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0)}}
 
 	r, out := newIntegrationRepairer(t, store, idleChainFor(blockHash, blockID, height), pr.serve(t).URL, Options{TxIDs: []chainhash.Hash{*p.TxIDChainHash(), *s.TxIDChainHash()}})
 
@@ -3367,7 +3385,7 @@ func TestIntegration_SpenderRebuiltInTheSameRunIsNotADeletedChild(t *testing.T) 
 
 	require.Nil(t, readBins(t, client, store, p.TxIDChainHash())[fields.DeletedChildren.String()])
 	require.Equal(t, statusSpent, peerItemsFromStore(t, store, p)[0].Status)
-	require.Equal(t, statusOK, peerItemsFromStore(t, store, s)[0].Status)
+	require.Equal(t, statusSpent, peerItemsFromStore(t, store, s)[0].Status)
 }
 
 // A pruned spender that also spent another parent Q cannot be replayed: on the
@@ -3389,7 +3407,6 @@ func TestIntegration_PrunedSpenderWithOtherParentIsRefused(t *testing.T) {
 		tx := bt.NewTx()
 		require.NoError(t, tx.From(chainhash.HashH([]byte(seed)).String(), 0, "51", 10000))
 		require.NoError(t, tx.PayToAddress(payAddress, 9000))
-		require.NoError(t, tx.PayToAddress(payAddress, 500))
 		_, _, err := store.SpendAndCreate(ctx, tx, height, utxo.WithCreateOnly(), mined)
 		require.NoError(t, err)
 
@@ -3508,19 +3525,27 @@ func TestIntegration_RepairRestoresCoinbaseParent(t *testing.T) {
 	}))
 	require.NoError(t, err)
 
-	require.NoError(t, store.SetBlockHeight(height+1))
+	// The coinbase is spent once it is mature, as every output of a pruned parent is.
+	const matureHeight = height + 200
+
+	require.NoError(t, store.SetBlockHeight(matureHeight))
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(coinbase.TxID(), 0, coinbase.Outputs[0].LockingScript.String(), coinbase.Outputs[0].Satoshis))
+	require.NoError(t, child.PayToAddress(payAddress, 9000))
+	_, _, err = store.SpendAndCreate(ctx, child, matureHeight)
+	require.NoError(t, err)
 
 	before := readBins(t, client, store, coinbase.TxIDChainHash())
 	require.Equal(t, true, before[fields.IsCoinbase.String()])
 	require.NotNil(t, before[fields.SpendingHeight.String()], "a coinbase record carries its maturity height")
 
 	items := peerItemsFromStore(t, store, coinbase)
-	// Maturity is enforced through the SpendingHeight bin; GetSpend reports OK here.
-	require.Contains(t, []string{statusOK, statusImmature}, items[0].Status)
+	require.Equal(t, statusSpent, items[0].Status)
 
 	require.NoError(t, store.Delete(ctx, coinbase.TxIDChainHash()))
 
-	peer := servePeer(t, []*bt.Tx{coinbase}, coinbase, blockHash, height, items)
+	peer := servePeer(t, []*bt.Tx{coinbase, child}, coinbase, blockHash, height, items)
 
 	r, out := newIntegrationRepairer(t, store, idleChainFor(blockHash, blockID, height), peer.URL, Options{TxIDs: []chainhash.Hash{*coinbase.TxIDChainHash()}})
 

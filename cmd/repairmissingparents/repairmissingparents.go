@@ -17,8 +17,9 @@
 // of the parent, and every spender's other inputs are already recorded locally, so the
 // replay changes nothing outside the rebuilt record. An output is never rebuilt as
 // unspent when our chain records it as spent. A parent is refused when the peer names a
-// spender that is neither held here nor mined on our chain, because the output was spent
-// here and nothing shows by which transaction. A spender that the pruner deleted here is recorded as a deleted child, so a re-broadcast
+// spender that is neither held here nor mined on our chain, or reports as unspent an
+// output that no local child spends, because the output was spent here and nothing shows
+// by which transaction. A spender that the pruner deleted here is recorded as a deleted child, so a re-broadcast
 // of it is refused. A record whose create, replay or read-back fails is deleted again.
 // A record that is already present is compared with the peer and reported when it
 // differs.
@@ -739,6 +740,8 @@ type peerView struct {
 	tx           *bt.Tx
 	minedInfos   []utxo.MinedBlockInfo
 	createHeight uint32
+	// unspent lists the stored outputs that the peer reports as unspent.
+	unspent []uint32
 }
 
 // readPeer fetches the parent from the peer and fills res with the blocks and spends
@@ -794,7 +797,7 @@ func (r *Repairer) readPeer(ctx context.Context, parent chainhash.Hash, res *Res
 
 	res.Detail = strings.Join(notes, "; ")
 
-	spends, err := r.plannedSpends(tx, utxos, createHeight)
+	spends, unspent, err := r.plannedSpends(tx, utxos, createHeight)
 	if err != nil {
 		res.Detail = err.Error()
 		return nil, OutcomePeerStateUnusable
@@ -802,7 +805,7 @@ func (r *Repairer) readPeer(ctx context.Context, parent chainhash.Hash, res *Res
 
 	res.Spends = spends
 
-	return &peerView{tx: tx, minedInfos: minedInfos, createHeight: createHeight}, ""
+	return &peerView{tx: tx, minedInfos: minedInfos, createHeight: createHeight, unspent: unspent}, ""
 }
 
 // planOne decides what to do with one parent without writing anything. It returns the
@@ -840,12 +843,18 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 		return p, nil
 	}
 
-	// A local child that spends such an output was refused above by checkLocalSpends.
-	if !present && len(unknown) > 0 {
+	// A pruned parent had every output spent here. When the peer does not show by which
+	// transaction, an output rebuilt unspent could be spent again. A local child that
+	// spends such an output was refused above by checkLocalSpends.
+	if !present && len(unknown)+len(view.unspent) > 0 {
 		p.res.Outcome = OutcomeUnexplainedSpender
 
 		for _, s := range unknown {
 			p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("output %d is spent by %s at the peer, which is not held here and not on our chain, and no local unmined transaction spends it", s.Vout, s.Spender.String()))
+		}
+
+		for _, vout := range view.unspent {
+			p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("output %d is unspent at the peer, and no local unmined transaction spends it", vout))
 		}
 
 		return p, nil
@@ -1025,9 +1034,9 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 
 // preserve keeps the parent from pruning until the given height and returns the report
 // note. The store's preserve writes only to a record that already has a delete-at-height,
-// which a parent with an unspent output does not, and reports no error when it skips one.
-// On Aerospike the bin is therefore read back, set directly when it is missing, and read
-// back again. Any other store offers no way to check, so the note claims only the request.
+// which the last replayed spend sets, and reports no error when it skips one. On Aerospike
+// the bin is therefore read back, set directly when it is missing, and read back again.
+// Any other store offers no way to check, so the note claims only the request.
 func (r *Repairer) preserve(ctx context.Context, parent chainhash.Hash, until uint32) (string, error) {
 	if err := r.store.PreserveTransactions(ctx, []chainhash.Hash{parent}, until); err != nil {
 		return "", err
@@ -1383,14 +1392,14 @@ func (r *Repairer) resolveBlock(ctx context.Context, hashStr string, height uint
 }
 
 // plannedSpends checks the peer's per-output state and returns the outputs it records
-// as spent. Every output must appear exactly once. A stored output is accepted as
-// unspent only on OK or IMMATURE and as spent only on SPENT with spending data; any
-// other state (FROZEN, CONFLICTING, LOCKED, or NOT_FOUND, which the asset service also
-// reports when its own lookup fails) aborts the parent. An output the store never keeps
-// as a UTXO (provably unspendable) may be OK or NOT_FOUND.
-func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint32) ([]PlannedSpend, error) {
+// as spent and the stored outputs it reports as unspent. Every output must appear exactly
+// once. A stored output is accepted as unspent only on OK or IMMATURE and as spent only on
+// SPENT with spending data; any other state (FROZEN, CONFLICTING, LOCKED, or NOT_FOUND,
+// which the asset service also reports when its own lookup fails) aborts the parent. An
+// output the store never keeps as a UTXO (provably unspendable) may be OK or NOT_FOUND.
+func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint32) ([]PlannedSpend, []uint32, error) {
 	if len(utxos) != len(tx.Outputs) {
-		return nil, errors.NewProcessingError("peer returned state for %d outputs, transaction has %d", len(utxos), len(tx.Outputs))
+		return nil, nil, errors.NewProcessingError("peer returned state for %d outputs, transaction has %d", len(utxos), len(tx.Outputs))
 	}
 
 	byVout := make([]*peerUTXO, len(tx.Outputs))
@@ -1399,7 +1408,7 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 		u := &utxos[i]
 
 		if int(u.Vout) >= len(tx.Outputs) || byVout[u.Vout] != nil {
-			return nil, errors.NewProcessingError("peer returned a duplicate or out-of-range output %d", u.Vout)
+			return nil, nil, errors.NewProcessingError("peer returned a duplicate or out-of-range output %d", u.Vout)
 		}
 
 		byVout[u.Vout] = u
@@ -1407,6 +1416,8 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 
 	spends := make([]PlannedSpend, 0)
 	problems := make([]string, 0)
+
+	var unspent []uint32
 
 	for vout, u := range byVout {
 		stored := utxo.ShouldStoreOutputAsUTXO(tx.Outputs[vout], createHeight, r.genesisHeight)
@@ -1416,6 +1427,7 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 		case !stored:
 			problems = append(problems, fmt.Sprintf("output %d is unspendable but peer reports %q", vout, u.Status))
 		case u.Status == statusOK || u.Status == statusImmature:
+			unspent = append(unspent, u.Vout)
 		case u.Status == statusSpent && u.SpendingData != nil && u.SpendingData.TxID != nil:
 			spends = append(spends, PlannedSpend{Vout: u.Vout, Spender: *u.SpendingData.TxID, Vin: u.SpendingData.Vin})
 		case u.Status == statusSpent:
@@ -1426,10 +1438,10 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 	}
 
 	if len(problems) > 0 {
-		return nil, errors.NewProcessingError("peer output state: %s", strings.Join(problems, ", "))
+		return nil, nil, errors.NewProcessingError("peer output state: %s", strings.Join(problems, ", "))
 	}
 
-	return spends, nil
+	return spends, unspent, nil
 }
 
 // dropOffChainSpends removes from res.Spends every spend whose spender is not held here
