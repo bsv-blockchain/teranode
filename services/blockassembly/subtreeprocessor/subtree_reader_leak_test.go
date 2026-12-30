@@ -12,11 +12,13 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -112,62 +114,77 @@ func TestSubtreeProcessor_getConflictingNodes_closesReader(t *testing.T) {
 		opens, closes)
 }
 
-// TestSubtreeProcessor_moveBackBlockGetSubtrees_closesSubtreeMetaReader
-// exercises the moveBackBlock GetSubtrees branch with
-// StoreTxInpointsForSubtreeMeta enabled. The branch opens both a subtree reader
-// (closed via defer) AND a subtree-meta reader. The meta reader was never
-// closed, leaking permits during every reorg.
+// TestSubtreeProcessor_moveBackBlockGetSubtrees_closesSubtreeMetaReader: a move-back closes every
+// reader it opens, the meta's and at utxostore_laneMigration lanes the lane positions' too, or each
+// reorg leaks a read permit.
 func TestSubtreeProcessor_moveBackBlockGetSubtrees_closesSubtreeMetaReader(t *testing.T) {
-	inner := blob_memory.New()
-	counting := newCountingBlobStore(inner)
+	for _, tc := range []struct {
+		name  string
+		step  settings.LaneMigration
+		files int64 // per subtree
+	}{
+		{name: "subtree meta on", step: settings.LaneMigrationOff, files: 2},
+		{name: "lanes", step: settings.LaneMigrationLanes, files: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := blob_memory.New()
+			counting := newCountingBlobStore(inner)
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
-	tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = true
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+			tSettings.UtxoStore.LaneMigration = tc.step
+			tSettings.BlockAssembly.StoreTxInpointsForSubtreeMeta = tc.step == settings.LaneMigrationOff
 
-	utxoStoreURL, err := url.Parse("sqlitememory:///test")
-	require.NoError(t, err)
+			utxoStoreURL, err := url.Parse("sqlitememory:///test")
+			require.NoError(t, err)
 
-	utxoStore, err := sql.New(t.Context(), ulogger.TestLogger{}, tSettings, utxoStoreURL)
-	require.NoError(t, err)
+			utxoStore, err := sql.New(t.Context(), ulogger.TestLogger{}, tSettings, utxoStoreURL)
+			require.NoError(t, err)
 
-	newSubtreeChan := make(chan NewSubtreeRequest, 1)
+			newSubtreeChan := make(chan NewSubtreeRequest, 1)
 
-	stp, err := NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, tSettings, counting, nil, utxoStore, newSubtreeChan)
-	require.NoError(t, err)
+			stp, err := NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, tSettings, counting, nil, utxoStore, newSubtreeChan)
+			require.NoError(t, err)
 
-	s1 := createSubtree(t, 4, true)
-	s1Bytes, err := s1.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, inner.Set(t.Context(), s1.RootHash()[:], fileformat.FileTypeSubtree, s1Bytes))
+			block := &model.Block{Header: prevBlockHeader}
 
-	sm1 := createSubtreeMeta(t, s1)
-	sm1Bytes, err := sm1.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, inner.Set(t.Context(), s1.RootHash()[:], fileformat.FileTypeSubtreeMeta, sm1Bytes))
+			for i, st := range []*subtreepkg.Subtree{createSubtree(t, 4, true), createSubtree(t, 4, false)} {
+				stBytes, err := st.Serialize()
+				require.NoError(t, err)
+				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
 
-	s2 := createSubtree(t, 4, false)
-	s2Bytes, err := s2.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, inner.Set(t.Context(), s2.RootHash()[:], fileformat.FileTypeSubtree, s2Bytes))
+				meta := createSubtreeMeta(t, st)
+				if st.Nodes[0].Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+					require.NoError(t, meta.SetTxInpoints(0, subtreepkg.NewTxInpoints()))
+				}
 
-	sm2 := createSubtreeMeta(t, s2)
-	sm2Bytes, err := sm2.Serialize()
-	require.NoError(t, err)
-	require.NoError(t, inner.Set(t.Context(), s2.RootHash()[:], fileformat.FileTypeSubtreeMeta, sm2Bytes))
+				metaBytes, err := meta.Serialize()
+				require.NoError(t, err)
+				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
 
-	_, _, _, err = stp.moveBackBlockGetSubtrees(t.Context(), &model.Block{
-		Header:   prevBlockHeader,
-		Subtrees: []*chainhash.Hash{s1.RootHash(), s2.RootHash()},
-	})
-	require.NoError(t, err)
+				positions := make([]uint64, st.Length())
+				for n, node := range st.Nodes {
+					if !node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+						positions[n] = lane.Pack(1, uint64(i*4+n+1)) //nolint:gosec // small test values
+					}
+				}
 
-	opens := counting.opens.Load()
-	closes := counting.closes.Load()
+				require.NoError(t, inner.Set(t.Context(), st.RootHash()[:], fileformat.FileTypeSubtreeLanePositions, encodeTestLanes(t, st, positions, meta)))
 
-	require.GreaterOrEqual(t, opens, int64(4), "expected at least 4 opens (2 subtrees × subtree+meta)")
-	require.Equal(t, opens, closes,
-		"read-permit leak in moveBackBlockGetSubtrees: opens=%d closes=%d", opens, closes)
+				block.Subtrees = append(block.Subtrees, st.RootHash())
+			}
+
+			_, _, _, _, err = stp.moveBackBlockGetSubtrees(t.Context(), block)
+			require.NoError(t, err)
+
+			opens := counting.opens.Load()
+			closes := counting.closes.Load()
+
+			require.Equal(t, 2*tc.files, opens, "one reader per file of each subtree")
+			require.Equal(t, opens, closes,
+				"read-permit leak in moveBackBlockGetSubtrees: opens=%d closes=%d", opens, closes)
+		})
+	}
 }
 
 // TestSubtreeProcessor_getSubtreeAndConflictingTransactionsMap_closesReader

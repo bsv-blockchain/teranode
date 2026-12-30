@@ -143,7 +143,7 @@ func TestCheckStoredTxAtHeight(t *testing.T) {
 
 		parent, err := readInputParent(ctx, utxoStore, inLane.TxIDChainHash(), heights)
 		require.NoError(t, err)
-		require.Equal(t, InputParent{IsCoinbase: true, Height: coinbaseHeight}, parent)
+		require.Equal(t, InputParent{IsCoinbase: true, Height: coinbaseHeight, LanePosition: lane.CoinbasePosition(7)}, parent)
 
 		_, err = readInputParent(ctx, utxoStore, inLane.TxIDChainHash(), nil)
 		require.ErrorContains(t, err, "has no block height", "off and shadow keep today's answer")

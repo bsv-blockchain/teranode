@@ -66,6 +66,11 @@ func (s *Store) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint3
 		return nil, nil, errors.NewInvalidArgumentError("[utxoset][SpendAndCreate] no transaction")
 	}
 
+	// A caller's bad list of the parents' positions is refused first, for every call shape.
+	if err = utxo.CheckParentLanePositionList(s.LaneStrict(), tx, options.ParentLanePositions); err != nil {
+		return nil, nil, err
+	}
+
 	// Before the batcher and before any transaction, so a wait for a position holds nothing, and a
 	// call that cannot get one fails having spent and written nothing. A call that creates nothing
 	// takes no position. createIn parses opts again, so the position goes there too.
@@ -377,7 +382,7 @@ func (s *Store) burnUnlessStored(ctx context.Context, tx *bt.Tx, options *utxo.C
 
 	// Read directly, not through the get batcher: queueing on it takes the store's close lock,
 	// which a closing store with a writer stuck on a full queue can hold past any deadline.
-	md, getErr := s.getDirect(probeCtx, &txid, false, false, true)
+	md, getErr := s.getDirect(probeCtx, &txid, false, false, true, false)
 
 	switch {
 	case getErr == nil && md != nil && md.LanePosition == position:

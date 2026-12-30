@@ -4071,3 +4071,46 @@ func TestLaneLookupWaitBeatsOnAWait(t *testing.T) {
 		require.Less(t, ba.heartbeat.Age(), time.Minute, "the judge's wait beat")
 	})
 }
+
+// At lanes the reload's refusal of a tx without a position also refuses one without one position
+// for each of its parents; at shadow, which keeps none, it is admitted.
+func TestRefuseUnpositionedReloadChecksTheParentsAtLanes(t *testing.T) {
+	parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{chainhash.HashH([]byte("parent"))}, []uint32{1, 0})
+
+	for _, tc := range []struct {
+		name    string
+		step    settings.LaneMigration
+		copied  []uint64
+		refused bool
+	}{
+		{name: "lanes, one per parent", step: settings.LaneMigrationLanes, copied: []uint64{lane.Pack(3, 20)}},
+		{name: "lanes, none", step: settings.LaneMigrationLanes, refused: true},
+		{name: "lanes, the checkpoint mark", step: settings.LaneMigrationLanes, copied: []uint64{lane.CheckpointSpender}, refused: true},
+		{name: "shadow, none", step: settings.LaneMigrationShadow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = tc.step
+			tSettings.UtxoStore.SetLaneConversionFinished(true)
+
+			ba := &BlockAssembler{settings: tSettings}
+			before := lane.StrictRefusals(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing)
+
+			err := ba.refuseUnpositionedReload(&utxoStore.UnminedTransaction{
+				Node: &subtreepkg.Node{Hash: chainhash.HashH([]byte("child"))}, TxInpoints: &parents,
+				LanePosition: lane.Pack(3, 21), ParentLanePositions: tc.copied,
+			})
+
+			want := 0.0
+			if tc.refused {
+				want = 1
+
+				require.ErrorContains(t, err, "lane positions for its 1 parents")
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.Equal(t, want, lane.StrictRefusals(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing)-before)
+		})
+	}
+}

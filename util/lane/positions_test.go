@@ -32,6 +32,11 @@ func TestTxPositionsCheck(t *testing.T) {
 	require.Error(t, TxPositions{Own: Pack(3, 9), Parents: []uint64{1, 2}}.Check([]chainhash.Hash{a}))
 	require.Error(t, TxPositions{Own: Pack(3, 9), Parents: []uint64{Pack(1, 0)}}.Check([]chainhash.Hash{a}), "zero parent position")
 	require.Error(t, TxPositions{Own: Pack(3, 9), Parents: []uint64{Pack(1, 1), Pack(1, 2)}}.Check([]chainhash.Hash{a, a}), "duplicate parent")
+
+	require.True(t, TxPositions{}.HasParents(0))
+	require.True(t, TxPositions{Parents: []uint64{Pack(1, 1)}}.HasParents(1))
+	require.False(t, TxPositions{Parents: []uint64{Pack(1, 1)}}.HasParents(2), "one short")
+	require.False(t, TxPositions{Parents: []uint64{Pack(1, 0)}}.HasParents(1), "invalid position")
 }
 
 func TestCheckDistinctParentsLargeList(t *testing.T) {

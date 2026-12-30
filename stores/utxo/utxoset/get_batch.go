@@ -35,7 +35,9 @@ type getItem struct {
 	// wantLane works like wantChildren: the batch reads the column if ANY item asked, and an item
 	// that did not ask is handed a field it ignores.
 	wantLane bool
-	done     chan getResult
+	// wantParents reads the column the same way, but only an item that asked is handed the list.
+	wantParents bool
+	done        chan getResult
 }
 
 // newGetBatcher funnels single reads into one BatchDecorate call, which is what the sql
@@ -123,6 +125,7 @@ func (s *Store) resolveGetItems(batch []*getItem, wantBody bool) {
 	hashes := make([]chainhash.Hash, len(batch))
 	wantChildren := false
 	wantLane := false
+	wantParents := false
 
 	for i, it := range batch {
 		hashes[i] = it.hash
@@ -134,9 +137,13 @@ func (s *Store) resolveGetItems(batch []*getItem, wantBody bool) {
 		if it.wantLane {
 			wantLane = true
 		}
+
+		if it.wantParents {
+			wantParents = true
+		}
 	}
 
-	res, err := s.lookupManyLane(ctx, hashes, wantChildren, !wantBody, wantLane)
+	res, err := s.lookupManyParents(ctx, hashes, wantChildren, !wantBody, wantLane, wantParents)
 	if err != nil {
 		for _, it := range batch {
 			it.done <- getResult{err: err}
@@ -172,6 +179,11 @@ func (s *Store) resolveGetItems(batch []*getItem, wantBody bool) {
 			data = &copied
 		} else {
 			given[it.hash] = struct{}{}
+		}
+
+		data.ParentLanePositions = nil
+		if it.wantParents {
+			data.ParentLanePositions = res.parents[it.hash]
 		}
 
 		it.done <- getResult{data: data}
@@ -258,16 +270,16 @@ func (s *Store) sendLockBatch(batch []*lockItem) {
 
 // getBatched routes one read through the batcher.
 func (s *Store) getBatched(ctx context.Context, hash *chainhash.Hash,
-	wantChildren, wantBody, wantLane bool) (*meta.Data, error) {
+	wantChildren, wantBody, wantLane, wantParents bool) (*meta.Data, error) {
 	done := make(chan getResult, 1)
 
 	// A store that is closing reads directly, so the answer is the pool's closed error and not
 	// a panic on the batcher's closed channel.
 	if !s.enqueue(func() {
 		s.getBatcher.PutCtx(ctx, &getItem{hash: *hash, wantChildren: wantChildren, wantBody: wantBody, wantLane: wantLane,
-			done: done})
+			wantParents: wantParents, done: done})
 	}) {
-		return s.getDirect(ctx, hash, wantChildren, wantBody, wantLane)
+		return s.getDirect(ctx, hash, wantChildren, wantBody, wantLane, wantParents)
 	}
 
 	select {

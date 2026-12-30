@@ -180,7 +180,7 @@ func TestNewClientWithAddress_UnaryModeBuildsNoBatchers(t *testing.T) {
 		mockClient.On("AddTx", mock.Anything, mock.MatchedBy(func(req *blockassembly_api.AddTxRequest) bool { return req.InBlock }), mock.Anything).
 			Return(&blockassembly_api.AddTxResponse{}, nil)
 
-		ok, err := client.Store(ContextWithInBlock(ctx), hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil)
+		ok, err := client.Store(ContextWithInBlock(ctx), hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 		require.NoError(t, err)
 		require.True(t, ok, "a block transaction is stored in unary mode without a batcher")
 		mockClient.AssertExpectations(t)
@@ -292,7 +292,7 @@ func TestClient_Store_NonBatchMode(t *testing.T) {
 			return req.Fee == fee && req.Size == size && req.ValidatedHeight == 943_900
 		}), mock.Anything).Return(&blockassembly_api.AddTxResponse{}, nil)
 
-		success, err := client.Store(ctx, hash, fee, size, txInpoints, 943_900, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, txInpoints, 943_900, 0, nil, nil)
 		assert.True(t, success)
 		assert.NoError(t, err)
 		mockClient.AssertExpectations(t)
@@ -303,7 +303,7 @@ func TestClient_Store_NonBatchMode(t *testing.T) {
 		mockClient.On("AddTx", ctx, mock.Anything, mock.Anything).Return(
 			nil, status.Error(codes.Internal, "internal error"))
 
-		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil, nil)
 		assert.False(t, success)
 		assert.Error(t, err)
 		mockClient.AssertExpectations(t)
@@ -314,7 +314,7 @@ func TestClient_Store_NonBatchMode(t *testing.T) {
 		mockClient.On("AddTx", ctx, mock.Anything, mock.Anything).Return(&blockassembly_api.AddTxResponse{}, nil)
 
 		emptyTxInpoints := subtree.TxInpoints{}
-		success, err := client.Store(ctx, hash, fee, size, emptyTxInpoints, 0, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, emptyTxInpoints, 0, 0, nil, nil)
 		assert.True(t, success)
 		assert.NoError(t, err) // Serialization of empty txInpoints should succeed
 		mockClient.AssertExpectations(t)
@@ -326,7 +326,7 @@ func TestClient_Store_NonBatchMode(t *testing.T) {
 
 		// Create a valid txInpoints structure
 		validTxInpoints := subtree.TxInpoints{}
-		success, err := client.Store(ctx, hash, fee, size, validTxInpoints, 0, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, validTxInpoints, 0, 0, nil, nil)
 		assert.True(t, success)
 		assert.NoError(t, err)
 		mockClient.AssertExpectations(t)
@@ -349,7 +349,7 @@ func TestClient_Store_BatchMode(t *testing.T) {
 			return len(req.TxRequests) == 1
 		}), mock.Anything).Return(&blockassembly_api.AddTxBatchResponse{}, nil)
 
-		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil, nil)
 		assert.True(t, success)
 		assert.NoError(t, err)
 		mockClient.AssertExpectations(t)
@@ -360,7 +360,7 @@ func TestClient_Store_BatchMode(t *testing.T) {
 		mockClient.On("AddTxBatch", mock.Anything, mock.Anything, mock.Anything).Return(
 			nil, status.Error(codes.Internal, "batch error"))
 
-		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil)
+		success, err := client.Store(ctx, hash, fee, size, txInpoints, 0, 0, nil, nil)
 		assert.False(t, success)
 		assert.Error(t, err)
 		mockClient.AssertExpectations(t)
@@ -455,7 +455,7 @@ func storeAsync(ctx context.Context, client *Client, hash *chainhash.Hash) <-cha
 	out := make(chan storeOutcome, 1)
 
 	go func() {
-		success, err := client.Store(ctx, hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil)
+		success, err := client.Store(ctx, hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 		out <- storeOutcome{success: success, err: err}
 	}()
 
@@ -572,7 +572,7 @@ func TestClient_Store_BatchMode_LateCompletionAfterAbandonIsSafe(t *testing.T) {
 
 	// The client is still usable: a fresh hand-off on an uncancelled context waits to
 	// completion and succeeds, exactly as batch mode always did.
-	success, err := h.client.Store(context.Background(), hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil)
+	success, err := h.client.Store(context.Background(), hash, 1000, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 	require.NoError(t, err, "abandoning a wait must not leave the batcher or the completion group broken")
 	require.True(t, success)
 }
@@ -1081,7 +1081,7 @@ func TestClient_Store_BatchMode_MaxConcurrent(t *testing.T) {
 	// Submit enough items to fill multiple batches (6 items = 3 batches of 2)
 	for i := 0; i < 6; i++ {
 		go func() {
-			_, _ = client.Store(ctx, hash, 1000, 250, txInpoints, 0, 0, nil)
+			_, _ = client.Store(ctx, hash, 1000, 250, txInpoints, 0, 0, nil, nil)
 		}()
 	}
 
@@ -1159,11 +1159,11 @@ func TestClient_Store_BothBatchersShareTheMaxConcurrentCap(t *testing.T) {
 
 	for i := 0; i < 6; i++ {
 		go func() {
-			_, _ = client.Store(ctx, hash, 1000, 250, txInpoints, 0, 0, nil)
+			_, _ = client.Store(ctx, hash, 1000, 250, txInpoints, 0, 0, nil, nil)
 		}()
 
 		go func() {
-			_, _ = client.Store(ContextWithInBlock(ctx), hash, 1000, 250, txInpoints, 0, 0, nil)
+			_, _ = client.Store(ContextWithInBlock(ctx), hash, 1000, 250, txInpoints, 0, 0, nil, nil)
 		}()
 	}
 
@@ -1380,11 +1380,11 @@ func TestClient_StoreMarksBlockTransactionsInTheirOwnBatch(t *testing.T) {
 					record(args.Get(1).(*blockassembly_api.AddTxBatchColumnarRequest).GetInBlock())
 				}).Return(&blockassembly_api.AddTxBatchResponse{}, nil)
 
-			ok, err := client.Store(context.Background(), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil)
+			ok, err := client.Store(context.Background(), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 			require.NoError(t, err)
 			require.True(t, ok)
 
-			ok, err = client.Store(ContextWithInBlock(context.Background()), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil)
+			ok, err = client.Store(ContextWithInBlock(context.Background()), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 			require.NoError(t, err)
 			require.True(t, ok)
 
@@ -1409,10 +1409,10 @@ func TestClient_StoreUnaryMarksBlockTransactions(t *testing.T) {
 			seen = append(seen, args.Get(1).(*blockassembly_api.AddTxRequest).GetInBlock())
 		}).Return(&blockassembly_api.AddTxResponse{Ok: true}, nil)
 
-	_, err := client.Store(context.Background(), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil)
+	_, err := client.Store(context.Background(), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 	require.NoError(t, err)
 
-	_, err = client.Store(ContextWithInBlock(context.Background()), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil)
+	_, err = client.Store(ContextWithInBlock(context.Background()), hash, 1, 250, subtree.TxInpoints{}, 0, 0, nil, nil)
 	require.NoError(t, err)
 
 	require.Equal(t, []bool{false, true}, seen)
@@ -1473,7 +1473,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []uint64{0, lane.Pack(4, 9)}, shadowBatch.LanePositions, "one position per tx, 0 for none")
 
-	t.Run("unmined parents' positions go beside their parents, and only when one is set", func(t *testing.T) {
+	t.Run("parents' positions go beside their parents, and only when one is set", func(t *testing.T) {
 		twoParents := inpointsForParents(t, []chainhash.Hash{{0xa1}, {0xa2}}, [][]uint32{{0}, {0}})
 		oneParent := inpointsForParents(t, []chainhash.Hash{{0xa3}}, [][]uint32{{1}})
 
@@ -1481,6 +1481,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 			req := request(i, 0)
 			req.TxInpoints = inpoints
 			req.UnminedParentLanePositions = list
+			req.ParentLanePositions = list
 
 			return &batchItem{req: req}
 		}
@@ -1497,6 +1498,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 			batch, err := c.convertToColumnarFormat([]*batchItem{item(1, twoParents, tc.lists[0]), item(2, oneParent, tc.lists[1])})
 			require.NoError(t, err)
 			require.Equal(t, tc.want, batch.UnminedParentLanePositions, tc.name)
+			require.Equal(t, tc.want, batch.ParentLanePositions, tc.name)
 		}
 
 		mockClient := &mockBlockAssemblyAPIClient{}
@@ -1509,9 +1511,10 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 		}).Return(&blockassembly_api.AddTxResponse{Ok: true}, nil)
 
 		hash := chainhash.Hash{0x0c}
-		_, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, lane.Pack(4, 9), []uint64{lane.Pack(4, 2)})
+		_, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, lane.Pack(4, 9), []uint64{lane.Pack(4, 3)}, []uint64{lane.Pack(4, 2)})
 		require.NoError(t, err)
 		require.Equal(t, []uint64{lane.Pack(4, 2)}, sent.GetUnminedParentLanePositions(), "unary")
+		require.Equal(t, []uint64{lane.Pack(4, 3)}, sent.GetParentLanePositions(), "unary")
 	})
 
 	t.Run("unary", func(t *testing.T) {
@@ -1523,7 +1526,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 		}), mock.Anything).Return(&blockassembly_api.AddTxResponse{Ok: true}, nil)
 
 		hash := chainhash.Hash{0x09}
-		ok, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, lane.Pack(4, 9), nil)
+		ok, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, lane.Pack(4, 9), nil, nil)
 		require.NoError(t, err)
 		require.True(t, ok)
 		mockClient.AssertExpectations(t)
@@ -1543,7 +1546,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 
 		for i, position := range positions {
 			hash := chainhash.Hash{0x0a, byte(i)}
-			_, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, position, nil)
+			_, err := client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, position, nil, nil)
 			require.NoError(t, err)
 		}
 
@@ -1595,7 +1598,7 @@ func TestClient_SendsLanePositionsOnlyWhenATxHasOne(t *testing.T) {
 					defer wg.Done()
 
 					hash := chainhash.Hash{0x0b, byte(i)}
-					_, _ = client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, position, nil)
+					_, _ = client.Store(context.Background(), &hash, 1, 100, subtree.NewTxInpoints(), 0, position, nil, nil)
 				}()
 			}
 

@@ -40,6 +40,8 @@ type improvedCacheBackend struct {
 	// positions is set with lane positions on (shadow or later), when Get reads an entry's own
 	// lane position.
 	positions bool
+	// parents is set at utxostore_laneMigration lanes, when Set also writes the parents' positions.
+	parents bool
 }
 
 // Compile-time check that *improvedCacheBackend satisfies the contract.
@@ -69,10 +71,10 @@ func (b *improvedCacheBackend) SetMultiSequentialWithHashes(keys, values [][]byt
 	return b.cache.SetMultiSequentialWithHashes(keys, values, hashes)
 }
 
-// Set serialises data in the cache form (meta.CacheBytesInto) and forwards to
+// Set serialises data in the cache form (cacheFormInto) and forwards to
 // the underlying byte Set. Bridge cost: one serialization per insert.
 func (b *improvedCacheBackend) Set(hash *chainhash.Hash, data *meta.Data) error {
-	bts, err := data.CacheBytes()
+	bts, err := cacheFormInto(data, b.parents, nil)
 	if err != nil {
 		return err
 	}
@@ -131,10 +133,10 @@ func (b *improvedCacheBackend) GetChecked(hash chainhash.Hash) (*meta.Data, bool
 		return nil, false, err
 	}
 
-	// The cache form carries the own lane position after MetaBytes, which NewMetaDataFromBytes
-	// does not read.
+	// The cache form carries lane positions after MetaBytes, which NewMetaDataFromBytes does not
+	// read.
 	if b.positions {
-		data.LanePosition = meta.CachedPositionOf(scratch)
+		data.LanePosition, data.ParentLanePositions = meta.CachedPositionOf(scratch)
 	}
 
 	return data, true, nil

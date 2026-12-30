@@ -392,8 +392,8 @@ func (v *laneCapView) over(pos uint64) bool {
 	return p < v.firsts[l]
 }
 
-// countOver returns how many of positions are over the cap.
-func (v *laneCapView) countOver(positions []uint64) int {
+// countOver returns how many of positions have their own position over the cap.
+func (v *laneCapView) countOver(positions []lane.TxPositions) int {
 	if v == nil {
 		return 0
 	}
@@ -401,7 +401,7 @@ func (v *laneCapView) countOver(positions []uint64) int {
 	over := 0
 
 	for _, pos := range positions {
-		if v.over(pos) {
+		if v.over(pos.Own) {
 			over++
 		}
 	}
@@ -409,14 +409,14 @@ func (v *laneCapView) countOver(positions []uint64) int {
 	return over
 }
 
-// anyOver reports whether any of positions is over the cap.
-func (v *laneCapView) anyOver(positions []uint64) bool {
+// anyOver reports whether any of positions has its own position over the cap.
+func (v *laneCapView) anyOver(positions []lane.TxPositions) bool {
 	if v == nil {
 		return false
 	}
 
 	for _, pos := range positions {
-		if v.over(pos) {
+		if v.over(pos.Own) {
 			return true
 		}
 	}
@@ -448,9 +448,10 @@ type capDrop struct {
 	// locked is whether its lock has committed. A drop on arrival is kept out first and locked
 	// after (lockPendingCapDrops).
 	locked bool
-	// position is its own lane position, 0 for none: expireCapDrops forgets it only once that is over
-	// the cap.
-	position uint64
+	// positions are its lane positions: its own, 0 for none, which expireCapDrops forgets it only
+	// once over the cap, and at utxostore_laneMigration lanes its parents', which it goes back into
+	// the pool with.
+	positions lane.TxPositions
 	// node and inpoints put it back in the pool once the dropped parents it spends are mined
 	// (readmitCapDrops); one without inpoints, as a root over the cap, is never put back.
 	node     subtreepkg.Node
@@ -682,7 +683,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 
 	descendants, ok := stp.dropPooledDescendants(ctx, roots, roots, height, func() {
 		for _, hash := range roots {
-			stp.recordCapDropLocked(hash, capDrop{height: height, locked: true, position: positions[hash]})
+			stp.recordCapDropLocked(hash, capDrop{height: height, locked: true, positions: lane.TxPositions{Own: positions[hash]}})
 		}
 	})
 	if !ok {
@@ -848,8 +849,12 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop)
 
 		prev.locked = prev.locked || d.locked
 
-		if prev.position == 0 {
-			prev.position = d.position
+		if prev.positions.Own == 0 {
+			prev.positions.Own = d.positions.Own
+		}
+
+		if prev.positions.Parents == nil {
+			prev.positions.Parents = slices.Clone(d.positions.Parents)
 		}
 
 		if prev.inpoints == nil {
@@ -862,6 +867,8 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop)
 	}
 
 	d.inpoints = ownCapInpoints(d.inpoints)
+	// cloned, as the inpoints are, so a kept drop does not hold the column it arrived in
+	d.positions.Parents = slices.Clone(d.positions.Parents)
 	stp.capDropped[hash] = d
 	stp.addCapDroppedLocked(1)
 	stp.capDropSeq.Add(1)
@@ -871,11 +878,11 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop)
 	}
 }
 
-// capAdmitLocked reports whether an arriving transaction at the given lane position may join the
+// capAdmitLocked reports whether an arriving transaction at the given lane positions may join the
 // pool under the running cap. Where the cap acts one over the cap, or spending a dropped hash,
 // is kept as dropped, unlocked until lockPendingCapDrops locks it, and refused. Below it every
 // arrival is admitted (filterTxEra counts those over the cap at shadow). The caller holds droppedMu.
-func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, position uint64) bool {
+func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, node subtreepkg.Node, inpoints *subtreepkg.TxInpoints, positions lane.TxPositions) bool {
 	if mode != capAct {
 		return true
 	}
@@ -883,7 +890,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 	reason := ""
 
 	switch {
-	case view.over(position):
+	case view.over(positions.Own):
 		reason = capArrivalOverCap
 	case stp.capDroppedCount.Load() > 0 && stp.spendsCapDroppedLocked(inpoints):
 		reason = capArrivalLateChild
@@ -897,7 +904,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 		height = view.tip
 	}
 
-	stp.recordCapDropLocked(node.Hash, capDrop{height: height, position: position, node: node, inpoints: inpoints})
+	stp.recordCapDropLocked(node.Hash, capDrop{height: height, positions: positions, node: node, inpoints: inpoints})
 	prometheusRunningCapArrivals.WithLabelValues(reason, capArrivalRefused).Inc()
 
 	return false
@@ -906,7 +913,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 // HoldChildrenOfCappedParents keeps out of the pool, where the cap acts, each arriving
 // transaction with a parent still unmined on the longest chain whose lane position is over the cap.
 // unminedParents holds, per transaction, those parents' positions (zero for its other parents), or
-// nil for none; txInpoints and positions hold each transaction's own parents and position (nil for
+// nil for none; txInpoints and positions hold each transaction's parents and lane positions (nil for
 // none), kept with a held one so it can rejoin the pool (readmitCapDrops). Such a parent is dropped
 // at the next block, or was dropped and has left the dropped set, which a fork block's mine can then
 // have unlocked.
@@ -916,7 +923,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, nod
 // locks it, as capAdmitLocked's arrivals do; a refused batch leaves nothing recorded. It returns
 // what admit returned, or the error that ended a wait for the round lock, having called nothing.
 func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints,
-	positions []uint64, unminedParents [][]uint64, admit func(held []bool) bool) (bool, error) {
+	positions []lane.TxPositions, unminedParents [][]uint64, admit func(held []bool) bool) (bool, error) {
 	if len(unminedParents) != len(nodes) || stp.runningCapMode() != capAct {
 		return admit(nil), nil
 	}
@@ -1009,7 +1016,7 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		if held[i] {
 			d := capDrop{height: view.tip, node: nodes[i]}
 			if len(positions) == len(nodes) {
-				d.position = positions[i]
+				d.positions = positions[i]
 			}
 
 			if len(txInpoints) == len(nodes) {
@@ -1083,7 +1090,7 @@ func (stp *SubtreeProcessor) refuseChildrenOfCapDrops(batches []*TxBatch, seq ui
 				if stp.spendsCapDroppedLocked(b.txInpoints[i]) {
 					d := capDrop{height: height, node: b.nodes[i], inpoints: b.txInpoints[i]}
 					if b.positions != nil {
-						d.position = b.positions[i]
+						d.positions = b.positions[i]
 					}
 
 					stp.recordCapDropLocked(b.nodes[i].Hash, d)
@@ -1204,7 +1211,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		if !d.locked {
 			pending = append(pending, hash)
 			heights[hash] = d.height
-			positions[hash] = d.position
+			positions[hash] = d.positions.Own
 
 			stp.noteCapParentsLeftLocked(d)
 		}
@@ -1332,7 +1339,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 
 		if d.locked && tip >= d.height && tip-d.height >= keep {
 			expired = append(expired, hash)
-			positions[hash] = d.position
+			positions[hash] = d.positions.Own
 		}
 	}
 
@@ -1368,7 +1375,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 		}
 
 		_, unmined := stillUnmined[hash]
-		if unmined && !view.over(d.position) {
+		if unmined && !view.over(d.positions.Own) {
 			d.height = tip
 			stp.capDropped[hash] = d
 
@@ -1541,9 +1548,18 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 			continue
 		}
 
+		// one without a position for each parent stays dropped: the pool stores none without them
+		if stp.keepsParentPositions() && !drops[i].positions.HasParents(len(drops[i].inpoints.ParentTxHashes)) {
+			stp.logger.Warnf("[runningCap] dropped transaction %s has no lane position for each of its parents, it stays dropped", hash)
+
+			refused[hash] = struct{}{}
+
+			continue
+		}
+
 		// One placed in a subtree whose completion then failed is in the pool all the same, and one
 		// the pool already holds is not placed again; neither stays dropped.
-		placed, err := stp.placeNodeAt(drops[i].node, drops[i].inpoints, drops[i].position, false)
+		placed, err := stp.placeNodeAt(drops[i].node, drops[i].inpoints, drops[i].positions, false)
 		if stp.readmitPlaceHook != nil {
 			stp.readmitPlaceHook()
 		}
@@ -1641,7 +1657,7 @@ func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[c
 	children := make(map[chainhash.Hash][]chainhash.Hash)
 
 	for hash, d := range stp.capDropped {
-		if d.inpoints == nil || view.over(d.position) {
+		if d.inpoints == nil || view.over(d.positions.Own) {
 			continue
 		}
 
@@ -1913,8 +1929,8 @@ func (stp *SubtreeProcessor) pooledCapDrops(hashes []chainhash.Hash, height uint
 		at[hash] = i
 		drops[i] = capDrop{height: height, locked: true}
 
-		if inpoints, position, found := stp.getWithLanePosition(hash); found {
-			drops[i].inpoints, drops[i].position = inpoints, position
+		if inpoints, positions, found := stp.getWithLanePosition(hash); found {
+			drops[i].inpoints, drops[i].positions = inpoints, positions
 		}
 	}
 
@@ -2131,12 +2147,12 @@ func (stp *SubtreeProcessor) recordCapMove(forgotten *capForgotten, onto, parent
 	move := capMove{block: *onto, parent: *parent}
 
 	for _, d := range forgotten.drops {
-		if lane.Valid(d.position) {
+		if lane.Valid(d.positions.Own) {
 			if move.positions == nil {
 				move.positions = make(map[uint64]struct{}, len(forgotten.drops))
 			}
 
-			move.positions[d.position] = struct{}{}
+			move.positions[d.positions.Own] = struct{}{}
 		}
 	}
 
@@ -2380,7 +2396,8 @@ func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, dropped ma
 	for hash, tx := range dropped {
 		d := capDrop{height: height, locked: true}
 		if tx != nil {
-			d.position, d.inpoints = tx.LanePosition, tx.TxInpoints
+			d.positions = lane.TxPositions{Own: tx.LanePosition, Parents: tx.ParentLanePositions}
+			d.inpoints = tx.TxInpoints
 
 			if tx.Node != nil {
 				d.node = *tx.Node

@@ -61,7 +61,7 @@ func TestRemoveTxFromSubtrees_RetiresReplacedChainedSubtree(t *testing.T) {
 	require.Equal(t, 1, countSubtree(stp.retiredSubtrees, original), "copied once for both removals")
 
 	for _, hash := range []chainhash.Hash{hashes[70], hashes[72]} {
-		index, _, _ := stp.locateTxInSubtrees(hash)
+		index, _, _, _ := stp.locateTxInSubtrees(hash)
 		require.Equal(t, -1, index)
 		require.False(t, stp.currentTxMap.Exists(hash))
 	}

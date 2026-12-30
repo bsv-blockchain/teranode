@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // normalizeMaxQueueItems validates and normalizes the configured ingest-queue
@@ -217,9 +218,9 @@ func (q *LockFreeQueue) length() int64 {
 //   - nodes: The transaction nodes to add
 //   - txInpoints: Parent transaction references for each node
 //   - validatedHeights: Height each node was validated at, or nil when untagged
-//   - positions: Own lane position of each node (util/lane), or nil for none
+//   - positions: Lane positions of each node (util/lane), or nil for none
 //   - checkedSeq: Newest kept block set the batch was checked against (TxBatch.checkedSeq)
-func (q *LockFreeQueue) publish(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, validatedHeights []uint32, positions []uint64, checkedSeq uint64) {
+func (q *LockFreeQueue) publish(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, validatedHeights []uint32, positions []lane.TxPositions, checkedSeq uint64) {
 	batch := &TxBatch{
 		nodes:            nodes,
 		txInpoints:       txInpoints,
@@ -414,15 +415,15 @@ func (q *LockFreeQueue) enqueueBatchBounded(nodes []subtree.Node, txInpoints []*
 }
 
 // enqueuePositionedBatchBounded is enqueueBatchBounded for a batch that carries each node's own
-// lane position (util/lane), in positions, parallel to nodes, or nil for none.
-func (q *LockFreeQueue) enqueuePositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []uint64) Admission {
+// lane positions (util/lane), in positions, parallel to nodes, or nil for none.
+func (q *LockFreeQueue) enqueuePositionedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []lane.TxPositions) Admission {
 	return q.enqueueCheckedBatchBounded(nodes, txInpoints, exemptHeld, validatedHeights, positions, 0)
 }
 
 // enqueueCheckedBatchBounded is enqueueBatchBounded for a batch already checked against the kept
 // block sets up to checkedSeq (TxBatch.checkedSeq), carrying each node's own lane position in
 // positions, or nil for none.
-func (q *LockFreeQueue) enqueueCheckedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []uint64, checkedSeq uint64) Admission {
+func (q *LockFreeQueue) enqueueCheckedBatchBounded(nodes []subtree.Node, txInpoints []*subtree.TxInpoints, exemptHeld bool, validatedHeights []uint32, positions []lane.TxPositions, checkedSeq uint64) Admission {
 	// One position per node, or none: the drains read positions[i] for nodes[i], so a column of
 	// another length carries no positions, as the gRPC handler treats one.
 	if len(positions) != len(nodes) {

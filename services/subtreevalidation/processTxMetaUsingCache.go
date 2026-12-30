@@ -411,10 +411,11 @@ func probeIndices(ctx context.Context, cache *txmetacache.TxMetaCache, sc *probe
 				coinbase:    txMeta.IsCoinbase,
 				conflicting: txMeta.Conflicting,
 				// Creating entries are rejected above, so a copied entry is never creating.
-				creating:     false,
-				isSet:        true,
-				txInpoints:   txMeta.TxInpoints,
-				lanePosition: txMeta.LanePosition,
+				creating:        false,
+				isSet:           true,
+				txInpoints:      txMeta.TxInpoints,
+				lanePosition:    txMeta.LanePosition,
+				parentPositions: txMeta.ParentLanePositions,
 			}
 
 			continue

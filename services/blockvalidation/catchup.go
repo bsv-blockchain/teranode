@@ -740,6 +740,11 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// three classifiers from reaching opposite verdicts on the same error.
 			errorType = "local_storage_fault"
 			isPeerError = false
+		case model.IsLaneParentUnjudged(*err):
+			// At lanes this node could not judge a parent, from its lane index or its subtree
+			// files. It is matched by its data marker, ahead of the cases that match on text.
+			errorType = "local_lane_parent_unjudged"
+			isPeerError = false
 		case errors.Is(*err, errors.ErrServiceUnavailable):
 			// A local service we depend on was unreachable — ours, not the peer's.
 			// Moved above the consensus and IsNetworkError cases: it was previously

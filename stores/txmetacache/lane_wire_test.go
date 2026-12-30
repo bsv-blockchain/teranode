@@ -101,13 +101,13 @@ func TestLaneMetaContentCountsWhatDoesNotDecode(t *testing.T) {
 		// The cache conversions leave dst as it was, and return it.
 		want := []byte{0xaa}
 
-		for convert, appendCache := range map[string]func(dst, content []byte) ([]byte, error){
+		for convert, appendCache := range map[string]func(dst, content []byte, withParents bool) ([]byte, error){
 			"lenient": AppendLaneCacheContent,
 			"strict":  AppendStrictLaneCacheContent,
 		} {
 			dst := append(make([]byte, 0, 64), want...)
 
-			out, err := appendCache(dst, bad)
+			out, err := appendCache(dst, bad, true)
 			require.Error(t, err, name+", "+convert)
 			require.Equal(t, want, out, name+", "+convert)
 			require.Equal(t, want, dst, name+", "+convert)
@@ -231,7 +231,7 @@ func TestAppendLaneCacheContentDoesNotAllocate(t *testing.T) {
 	dst := make([]byte, 0, len(content))
 
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
-		if _, err := AppendLaneCacheContent(dst[:0], content); err != nil {
+		if _, err := AppendLaneCacheContent(dst[:0], content, true); err != nil {
 			t.Fatal(err)
 		}
 	}))
@@ -247,7 +247,18 @@ func TestAppendLaneCacheContentIsTheCacheForm(t *testing.T) {
 	want, err := d.CacheBytes()
 	require.NoError(t, err)
 
-	got, err := AppendLaneCacheContent(make([]byte, 0, len(content)), content)
+	got, err := AppendLaneCacheContent(make([]byte, 0, len(content)), content, false)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.LessOrEqual(t, len(got), len(content), "the cache form is never longer than the entry")
+
+	// At lanes the parents' positions stay, before the own one.
+	d.ParentLanePositions = []uint64{lane.Pack(3, 1), lane.Pack(4, 2)}
+
+	want, err = d.LaneCacheBytesInto(nil)
+	require.NoError(t, err)
+
+	got, err = AppendLaneCacheContent(make([]byte, 0, len(content)), content, true)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.LessOrEqual(t, len(got), len(content), "the cache form is never longer than the entry")
@@ -255,7 +266,7 @@ func TestAppendLaneCacheContentIsTheCacheForm(t *testing.T) {
 	before := testutil.ToFloat64(prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode))
 
 	dst := []byte{1}
-	got, err = AppendLaneCacheContent(dst, content[:len(content)-1])
+	got, err = AppendLaneCacheContent(dst, content[:len(content)-1], false)
 	require.Error(t, err)
 	require.Equal(t, []byte{1}, got)
 	require.Equal(t, before+1, testutil.ToFloat64(prometheusLaneTxMetaMisses.WithLabelValues(LaneMissDecode)))

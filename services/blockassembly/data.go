@@ -34,6 +34,11 @@ type Data struct {
 	// carry it.
 	LanePosition uint64
 
+	// ParentLanePositions is the lane position of each distinct parent, in TxInpoints parent order.
+	// Only the validator's handoff at utxostore_laneMigration lanes sets it. Bytes and NewFromBytes
+	// do not carry it.
+	ParentLanePositions []uint64
+
 	// UnminedParentLanePositions is the lane position of each distinct parent still unmined on the
 	// longest chain, in TxInpoints parent order, zero for the other parents, or nil when there is
 	// none. Only the validator's handoff under strict lane input sets it, for the running cap.

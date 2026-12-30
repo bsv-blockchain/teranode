@@ -97,6 +97,7 @@ func TestNewHeader_AllFileTypes(t *testing.T) {
 		FileTypeBatchData,
 		FileTypeBatchKeys,
 		FileTypePreserveUntil,
+		FileTypeSubtreeLanePositions,
 	}
 
 	for _, fileType := range allTypes {
@@ -331,6 +332,7 @@ func TestHeader_FileType(t *testing.T) {
 		{FileTypeBatchData, magicBatchData},
 		{FileTypeBatchKeys, magicBatchKeys},
 		{FileTypePreserveUntil, magicPreserveUntil},
+		{FileTypeSubtreeLanePositions, magicSubtreeLanePositions},
 	}
 
 	for _, tc := range testCases {
@@ -379,6 +381,7 @@ func TestFileTypeFromExtension(t *testing.T) {
 		{"batch-data", FileTypeBatchData, false},
 		{"batch-keys", FileTypeBatchKeys, false},
 		{"preserveUntil", FileTypePreserveUntil, false},
+		{"subtreeLanePositions", FileTypeSubtreeLanePositions, false},
 		{"invalid-extension", "", true},
 		{"", "", true},
 	}
@@ -418,6 +421,8 @@ func TestMagicConstants(t *testing.T) {
 		FileTypeBatchData:      magicBatchData,
 		FileTypeBatchKeys:      magicBatchKeys,
 		FileTypePreserveUntil:  magicPreserveUntil,
+
+		FileTypeSubtreeLanePositions: magicSubtreeLanePositions,
 	}
 
 	for fileType, expectedMagic := range expectedMagics {
@@ -455,6 +460,10 @@ func TestFileTypeMagicsAreDistinct(t *testing.T) {
 	require.Equal(t, "subtreeLaneBitmaps", FileTypeSubtreeLaneBitmaps.String())
 	require.Equal(t, [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '}, FileTypeSubtreeLaneBitmaps.ToMagicBytes())
 
+	// The lane positions file's too.
+	require.Equal(t, "subtreeLanePositions", FileTypeSubtreeLanePositions.String())
+	require.Equal(t, [8]byte{'S', 'L', 'P', '-', '1', '.', '0', ' '}, FileTypeSubtreeLanePositions.ToMagicBytes())
+
 	// And the proof file's, beside every block's subtrees.
 	require.Equal(t, "laneProof", FileTypeLaneProof.String())
 	require.Equal(t, [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '}, FileTypeLaneProof.ToMagicBytes())
@@ -491,6 +500,7 @@ func TestHeader_RoundTripAllTypes(t *testing.T) {
 		FileTypeBatchData,
 		FileTypeBatchKeys,
 		FileTypePreserveUntil,
+		FileTypeSubtreeLanePositions,
 	}
 
 	for _, fileType := range allTypes {

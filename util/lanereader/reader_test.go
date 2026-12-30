@@ -1212,11 +1212,10 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		judge := r.ParentJudge(ctx, b2.hash)
 		h := chainhash.Hash{1}
 
-		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9), false))
-		require.Equal(t, model.LaneParentVerdict{OffChain: true, OffChainBlockID: fork.id}, judge.JudgeParent(h, lane.Pack(8, 20), false))
-		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(8, 30), false), "taken by no block")
-		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoPosition}, judge.JudgeParent(h, 0, false))
-		require.Equal(t, model.LaneParentVerdict{ByRecord: true}, judge.JudgeParent(h, lane.Pack(8, 30), true), "a coinbase outside the coinbase lane")
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9)))
+		require.Equal(t, model.LaneParentVerdict{OffChain: true, OffChainBlockID: fork.id}, judge.JudgeParent(h, lane.Pack(8, 20)))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(8, 30)), "taken by no block")
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoPosition}, judge.JudgeParent(h, 0))
 
 		// The duplicate check counts the positions of a block's rows its parent's chain took.
 		taken, unjudged, err := r.BlockRepeats(ctx, b2.hash, takes(t, 8, 10, 11))
@@ -1238,7 +1237,7 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		_, unjudged, err = r.BlockRepeats(ctx, chainhash.Hash{9}, takes(t, 8, 11))
 		require.NoError(t, err)
 		require.NotEmpty(t, unjudged)
-		require.NotEmpty(t, r.ParentJudge(ctx, chainhash.Hash{9}).JudgeParent(h, lane.Pack(8, 9), false).Unjudged)
+		require.NotEmpty(t, r.ParentJudge(ctx, chainhash.Hash{9}).JudgeParent(h, lane.Pack(8, 9)).Unjudged)
 
 		// b3 is loaded before its mined step inserted its rows: an answer that needs them is not
 		// given, a mined one still is.
@@ -1246,8 +1245,8 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		follow(t, r)
 
 		judge = r.ParentJudge(ctx, b3.hash)
-		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, judge.JudgeParent(h, lane.Pack(8, 40), false))
-		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9), false))
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, judge.JudgeParent(h, lane.Pack(8, 40)))
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 9)))
 
 		_, unjudged, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 41))
 		require.NoError(t, err)
@@ -1262,7 +1261,7 @@ func TestReaderAtLanesJudgesParentsAndRepeatsOnTheBlocksChain(t *testing.T) {
 		require.NoError(t, store.SetBlockMinedSet(ctx, &b3.hash, nil))
 
 		judge = r.ParentJudge(ctx, b3.hash)
-		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 40), false))
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(8, 40)))
 
 		taken, unjudged, err = r.BlockRepeats(ctx, b3.hash, takes(t, 8, 40, 41))
 		require.NoError(t, err)
@@ -1332,7 +1331,7 @@ func TestReaderAtLanesJudgesBelowTheAnchorOnTheParentsChain(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, unjudged)
 		require.Zero(t, taken)
-		require.Equal(t, model.LaneParentVerdict{}, r.ParentJudge(ctx, tip.hash).JudgeParent(h, lane.Pack(2, 99), false))
+		require.Equal(t, model.LaneParentVerdict{}, r.ParentJudge(ctx, tip.hash).JudgeParent(h, lane.Pack(2, 99)))
 
 		// From b1, below the anchor, the reader loads b1's own chain: b2, run again there, does not
 		// meet its own folded positions, and b1's position is still taken.
@@ -1347,8 +1346,8 @@ func TestReaderAtLanesJudgesBelowTheAnchorOnTheParentsChain(t *testing.T) {
 		require.Equal(t, uint64(1), taken)
 
 		judge := r.ParentJudge(ctx, b1.hash)
-		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(2, 10), false))
-		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(2, 20), false), "b2 is not on b1's chain")
+		require.Equal(t, model.LaneParentVerdict{Mined: true}, judge.JudgeParent(h, lane.Pack(2, 10)))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(h, lane.Pack(2, 20)), "b2 is not on b1's chain")
 	})
 }
 
@@ -1556,7 +1555,7 @@ func TestReaderCountsMissesOnADisconnectedForkNotLoaded(t *testing.T) {
 
 		judge := &ParentJudge{r: r, view: s}
 		judge.once.Do(func() {})
-		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(2, 99), false))
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(2, 99)))
 	})
 }
 
@@ -2030,8 +2029,8 @@ func TestReaderStartsFromTheStoredFloors(t *testing.T) {
 		// and in a lane the index never saw, which the start proved no block at or below the anchor took.
 		judge := &ParentJudge{r: r, view: v}
 		judge.once.Do(func() {})
-		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(7, 1_101), false))
-		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(9, 1), false))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(7, 1_101)))
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(9, 1)))
 
 		full := newReader(ulogger.TestLogger{}, noStoredFloors{store}, 2)
 		follow(t, full)
@@ -2357,7 +2356,7 @@ func TestReaderFoldsTheLateRowsOfAFoldedBlock(t *testing.T) {
 		require.Equal(t, lane.Answer{}, r.MainView().Lookup(lane.Pack(4, 2)))
 
 		// Until its rows come, the lanes checks give no "not taken" on its chain.
-		verdict := r.ParentJudge(ctx, tip.hash).JudgeParent(chainhash.Hash{1}, lane.Pack(4, 2), false)
+		verdict := r.ParentJudge(ctx, tip.hash).JudgeParent(chainhash.Hash{1}, lane.Pack(4, 2))
 		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, verdict)
 
 		taken, unjudged, err := r.BlockRepeats(ctx, tip.hash, takes(t, 4, 2))

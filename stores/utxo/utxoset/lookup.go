@@ -390,6 +390,12 @@ type lookupResult struct {
 	// batch's COMMIT reported failure, outside any get batch.
 	wantLane bool
 	lanes    map[chainhash.Hash]uint64
+
+	// wantParents sends the reads of tx_ident, tx_mined and preserved_parent to the statements
+	// that also select parent_lane_positions, and parents holds what they found. It turns wantLane
+	// on, because those statements select both columns.
+	wantParents bool
+	parents     map[chainhash.Hash][]uint64
 }
 
 func newLookupResult(n int) lookupResult {
@@ -458,10 +464,19 @@ func (s *Store) lookupMany(ctx context.Context, hashes []chainhash.Hash,
 // lookupResult.wantLane.
 func (s *Store) lookupManyLane(ctx context.Context, hashes []chainhash.Hash,
 	wantChildren, noBody, wantLane bool) (lookupResult, error) {
+	return s.lookupManyParents(ctx, hashes, wantChildren, noBody, wantLane, false)
+}
+
+// lookupManyParents is lookupManyLane with the copy of the parents' lane positions optionally
+// returned. See lookupResult.wantParents.
+func (s *Store) lookupManyParents(ctx context.Context, hashes []chainhash.Hash,
+	wantChildren, noBody, wantLane, wantParents bool) (lookupResult, error) {
 	res := newLookupResult(len(hashes))
 	res.noBody = noBody
-	// With no column there is no position to read, and the lane forms would fail.
-	res.wantLane = wantLane && s.laneColumn
+	// With no column there is nothing to read, and the lane forms would fail. A database with the
+	// parents' column has the lane column too.
+	res.wantParents = wantParents && s.laneParentColumn
+	res.wantLane = (wantLane && s.laneColumn) || res.wantParents
 	if len(hashes) == 0 {
 		return res, nil
 	}
@@ -613,13 +628,54 @@ func (s *Store) laneForm(plain, withLane string) string {
 	return plain
 }
 
-// statement picks the form of a read: the one that also selects lane_position only if asked.
-func (r *lookupResult) statement(plain, withLane string) string {
-	if r.wantLane {
+// statement picks the form of a read of tx_ident, tx_mined or preserved_parent: the ones that also
+// select lane_position, or that and parent_lane_positions, only if asked.
+func (r *lookupResult) statement(plain, withLane, withParents string) string {
+	switch {
+	case r.wantParents:
+		return withParents
+	case r.wantLane:
 		return withLane
+	default:
+		return plain
+	}
+}
+
+// withParentsDest adds a destination for the parents' column when the read selects it, after the
+// lane column's.
+func (r *lookupResult) withParentsDest(dest []any) ([]any, *[]byte) {
+	if !r.wantParents {
+		return dest, nil
 	}
 
-	return plain
+	parents := new([]byte)
+
+	return append(dest, parents), parents
+}
+
+// noteParents keeps the first copy of the parents' positions a read finds for a record, as
+// noteLane does.
+func (r *lookupResult) noteParents(txid []byte, stored *[]byte) {
+	if stored == nil {
+		return
+	}
+
+	positions := meta.ParentLanePositionsFromBytes(*stored)
+	if positions == nil {
+		return
+	}
+
+	var hash chainhash.Hash
+
+	copy(hash[:], txid)
+
+	if r.parents == nil {
+		r.parents = make(map[chainhash.Hash][]uint64)
+	}
+
+	if _, seen := r.parents[hash]; !seen {
+		r.parents[hash] = positions
+	}
 }
 
 // withLaneDest adds a destination for the lane column when the read selects it. The destination is
@@ -655,11 +711,18 @@ func (r *lookupResult) noteLane(txid []byte, position **int64) {
 	}
 }
 
-// applyLanes puts what the reads found on the records they answered.
+// applyLanes puts what the reads found, the parents' positions included, on the records they
+// answered.
 func (r *lookupResult) applyLanes() {
 	for hash, position := range r.lanes {
 		if data, ok := r.found[hash]; ok {
 			data.LanePosition = position
+		}
+	}
+
+	for hash, positions := range r.parents {
+		if data, ok := r.found[hash]; ok {
+			data.ParentLanePositions = positions
 		}
 	}
 }
@@ -696,6 +759,24 @@ var (
 		"m.flags & ~$6::smallint AS flags\n  FROM unnest", "m.flags & ~$6::smallint AS flags,\n       COALESCE(i.lane_position, m.lane_position)\n  FROM unnest",
 		"i.flags, b.raw_tx\n      FROM tx_ident i", "i.flags, b.raw_tx, i.lane_position\n      FROM tx_ident i",
 		"m.created_at, m.flags\n      FROM tx_mined m", "m.created_at, m.flags, m.lane_position\n      FROM tx_mined m")
+
+	// The same reads with parent_lane_positions after lane_position, for a caller naming
+	// fields.ParentLanePositions on a database with the column (Store.laneParentColumn).
+	identByTxidParentsSQL = laneStatement(identByTxidLaneSQL,
+		"i.lane_position\n  FROM tx_ident i", "i.lane_position, i.parent_lane_positions\n  FROM tx_ident i")
+
+	minedByTxidParentsSQL = laneStatement(minedByTxidLaneSQL,
+		"m.lane_position\n  FROM unnest", "m.lane_position, m.parent_lane_positions\n  FROM unnest",
+		"m.lane_position\n     FROM tx_mined m", "m.lane_position, m.parent_lane_positions\n     FROM tx_mined m")
+
+	preservedByTxidParentsSQL = laneStatement(preservedByTxidLaneSQL,
+		"p.lane_position\n  FROM unnest", "p.lane_position, p.parent_lane_positions\n  FROM unnest",
+		"p.lane_position\n     FROM preserved_parent p", "p.lane_position, p.parent_lane_positions\n     FROM preserved_parent p")
+
+	tier2ParentsSQL = laneStatement(tier2LaneSQL,
+		"COALESCE(i.lane_position, m.lane_position)\n  FROM unnest", "COALESCE(i.lane_position, m.lane_position),\n       COALESCE(i.parent_lane_positions, m.parent_lane_positions)\n  FROM unnest",
+		"i.lane_position\n      FROM tx_ident i", "i.lane_position, i.parent_lane_positions\n      FROM tx_ident i",
+		"m.lane_position\n      FROM tx_mined m", "m.lane_position, m.parent_lane_positions\n      FROM tx_mined m")
 )
 
 // without returns hashes with every member of drop removed, order kept.
@@ -979,7 +1060,7 @@ func (s *Store) readIdentRows(ctx context.Context, txids [][]byte, res *lookupRe
 
 // readIdentGroup is one leaf's worth of readIdentRows.
 func (s *Store) readIdentGroup(ctx context.Context, g leafBatch, res *lookupResult) error {
-	rows, err := s.pool.Query(ctx, inline(res.statement(identByTxidSQL, identByTxidLaneSQL), lit{1, int64(g.leaf)}, litBool(3, !res.noBody)), g.txids)
+	rows, err := s.pool.Query(ctx, inline(res.statement(identByTxidSQL, identByTxidLaneSQL, identByTxidParentsSQL), lit{1, int64(g.leaf)}, litBool(3, !res.noBody)), g.txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] identity rows", err)
 	}
@@ -995,12 +1076,14 @@ func (s *Store) readIdentGroup(ctx context.Context, g leafBatch, res *lookupResu
 		dest, lanePosition := res.withLaneDest([]any{&txid, &r.createdHeight, &r.offChainSince,
 			&r.fee, &r.sizeInBytes, &r.txInpoints, &r.locktime, &r.createdAt,
 			&r.flags, &r.rawTx})
+		dest, parentPositions := res.withParentsDest(dest)
 
 		if err := rows.Scan(dest...); err != nil {
 			return errors.NewStorageError("[utxoset][lookup] identity scan", err)
 		}
 
 		res.noteLane(txid, lanePosition)
+		res.noteParents(txid, parentPositions)
 
 		var h chainhash.Hash
 
@@ -1040,7 +1123,7 @@ func (s *Store) readMinedInto(ctx context.Context, hashes []chainhash.Hash,
 		txids = append(txids, hashes[i][:])
 	}
 
-	rows, err := s.pool.Query(ctx, inline(res.statement(minedByTxidSQL, minedByTxidLaneSQL), lit{2, int64(floor)}, litBool(3, !res.noBody)), txids)
+	rows, err := s.pool.Query(ctx, inline(res.statement(minedByTxidSQL, minedByTxidLaneSQL, minedByTxidParentsSQL), lit{2, int64(floor)}, litBool(3, !res.noBody)), txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] membership rows", err)
 	}
@@ -1056,12 +1139,14 @@ func (s *Store) readMinedInto(ctx context.Context, hashes []chainhash.Hash,
 		dest, lanePosition := res.withLaneDest([]any{&txid, &r.minedHeight, &r.blockID, &r.subtreeIdx,
 			&r.sizeInBytes, &r.fee, &r.txInpoints, &r.locktime, &r.createdAt,
 			&r.flags, &r.rawTx})
+		dest, parentPositions := res.withParentsDest(dest)
 
 		if err := rows.Scan(dest...); err != nil {
 			return errors.NewStorageError("[utxoset][lookup] membership scan", err)
 		}
 
 		res.noteLane(txid, lanePosition)
+		res.noteParents(txid, parentPositions)
 
 		var h chainhash.Hash
 
@@ -1214,7 +1299,7 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 		txids = append(txids, hashes[i][:])
 	}
 
-	rows, err := s.pool.Query(ctx, inline(res.statement(preservedByTxidSQL, preservedByTxidLaneSQL), litBool(2, !res.noBody)), txids)
+	rows, err := s.pool.Query(ctx, inline(res.statement(preservedByTxidSQL, preservedByTxidLaneSQL, preservedByTxidParentsSQL), litBool(2, !res.noBody)), txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] preserved parents", err)
 	}
@@ -1230,12 +1315,14 @@ func (s *Store) readPreserved(ctx context.Context, hashes []chainhash.Hash,
 		dest, lanePosition := res.withLaneDest([]any{&txid, &r.minedHeight, &r.blockID, &r.subtreeIdx,
 			&r.sizeInBytes, &r.fee, &r.txInpoints, &r.locktime, &r.createdAt,
 			&r.flags, &r.rawTx})
+		dest, parentPositions := res.withParentsDest(dest)
 
 		if err := rows.Scan(dest...); err != nil {
 			return errors.NewStorageError("[utxoset][lookup] preserved parent scan", err)
 		}
 
 		res.noteLane(txid, lanePosition)
+		res.noteParents(txid, parentPositions)
 
 		var h chainhash.Hash
 
@@ -1623,7 +1710,7 @@ type tier2Row struct {
 func (s *Store) readTier2Group(ctx context.Context, g leafBatch, droppedFloor int32, res *lookupResult) error {
 	_, ids, los, his := liveUTXOArgs(g.txids)
 
-	rows, err := s.pool.Query(ctx, inline(res.statement(tier2SQL, tier2LaneSQL), lit{1, int64(g.leaf)}, lit{5, int64(droppedFloor)}, litBool(7, !res.noBody)), ids, los, his, FlagLocked)
+	rows, err := s.pool.Query(ctx, inline(res.statement(tier2SQL, tier2LaneSQL, tier2ParentsSQL), lit{1, int64(g.leaf)}, lit{5, int64(droppedFloor)}, litBool(7, !res.noBody)), ids, los, his, FlagLocked)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][lookup] second tier", err)
 	}
@@ -1659,12 +1746,14 @@ func (s *Store) readTier2Group(ctx context.Context, g leafBatch, droppedFloor in
 			&r.utxoZero, &r.undoZero,
 			&minedHeight, &blockID, &subtreeIdx, &createdHeight, &sizeInBytes, &fee, &txInpoints,
 			&locktime, &createdAt, &flags})
+		dest, parentPositions := res.withParentsDest(dest)
 
 		if err := rows.Scan(dest...); err != nil {
 			return errors.NewStorageError("[utxoset][lookup] second tier scan", err)
 		}
 
 		res.noteLane(txid, lanePosition)
+		res.noteParents(txid, parentPositions)
 
 		if identCreatedAt != nil {
 			r.ident.createdHeight = *identCreatedAt

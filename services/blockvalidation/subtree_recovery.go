@@ -254,8 +254,16 @@ func (r *peerSubtreeRecovery) fromAnyPeer(ctx context.Context, what string, subt
 // failed.
 const keepSubtreeFilesTimeout = time.Minute
 
-// setMinedSubtreeFileTypes are the subtree store files setMined and its heal read for a block.
-var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps}
+// setMinedSubtreeFileTypes are the subtree store files a failed setMined attempt keeps: those
+// setMined and its heal read for a block, and the meta and lane positions files a reorg undoes it from.
+var setMinedSubtreeFileTypes = []fileformat.FileType{
+	fileformat.FileTypeSubtree,
+	fileformat.FileTypeSubtreeToCheck,
+	fileformat.FileTypeSubtreeData,
+	fileformat.FileTypeSubtreeLaneBitmaps,
+	fileformat.FileTypeSubtreeMeta,
+	fileformat.FileTypeSubtreeLanePositions,
+}
 
 // keepSubtreeFiles runs after a setMined attempt for block failed. It extends the delete-at height
 // of the block's subtree files, and at utxostore_laneMigration shadow and later of its proof file, to the retention counted from the best

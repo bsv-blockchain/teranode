@@ -218,7 +218,7 @@ func (r *reloadCap) skipRead(tx *utxo.UnminedTransaction) {
 // ownedUnmined copies tx's node, which a reload's batch may reuse for the next record (Sorter.Drain
 // does), keeping its parents and position, for the dropped set.
 func ownedUnmined(tx *utxo.UnminedTransaction) *utxo.UnminedTransaction {
-	owned := &utxo.UnminedTransaction{TxInpoints: tx.TxInpoints, LanePosition: tx.LanePosition}
+	owned := &utxo.UnminedTransaction{TxInpoints: tx.TxInpoints, LanePosition: tx.LanePosition, ParentLanePositions: slices.Clone(tx.ParentLanePositions)}
 
 	if tx.Node != nil {
 		node := *tx.Node

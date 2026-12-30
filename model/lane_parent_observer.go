@@ -35,11 +35,11 @@ func laneParentObserverFrom(ctx context.Context) LaneParentObserver {
 
 // LaneParentJudge answers block validation's parent check at utxostore_laneMigration lanes, where
 // the mined write has stopped and a parent's record lists no block it was mined in after the
-// switch. It judges the parent by its lane position against the lane rows of the block's own chain
-// (util/lanereader). coinbase is whether the parent is a coinbase, read in the same Get.
-// JudgeParent may be called from many goroutines at once.
+// switch. It judges a parent outside the block by the lane position the subtree's positions file
+// holds for it, against the lane rows of the block's own chain (util/lanereader). No record is
+// read. JudgeParent may be called from many goroutines at once.
 type LaneParentJudge interface {
-	JudgeParent(parentHash chainhash.Hash, lanePosition uint64, coinbase bool) LaneParentVerdict
+	JudgeParent(parentHash chainhash.Hash, lanePosition uint64) LaneParentVerdict
 }
 
 // LaneParentVerdict is a LaneParentJudge's answer for one parent. With none of its fields set, no
@@ -51,9 +51,6 @@ type LaneParentVerdict struct {
 	// chain but a loaded block off it took it.
 	OffChain        bool
 	OffChainBlockID uint32
-	// ByRecord is set for a coinbase the index does not judge, one outside the coinbase lane: it was
-	// created before lanes with its block in its record, so its record's block IDs decide, as today.
-	ByRecord bool
 	// Unjudged names why the index cannot say (a lanereader kind, such as not_loaded); empty when it
 	// can. Such a parent is retried, never passed.
 	Unjudged string

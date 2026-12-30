@@ -69,3 +69,14 @@ type cacheBackend interface {
 	// UpdateStats populates s with backend statistics.
 	UpdateStats(s *Stats)
 }
+
+// cacheFormInto is data in the txmeta cache form, appended to dst[:0]: with the parents' lane
+// positions for a cache at utxostore_laneMigration lanes (meta.LaneCacheBytesInto), else without
+// them (meta.CacheBytesInto).
+func cacheFormInto(data *meta.Data, parents bool, dst []byte) ([]byte, error) {
+	if parents {
+		return data.LaneCacheBytesInto(dst)
+	}
+
+	return data.CacheBytesInto(dst)
+}

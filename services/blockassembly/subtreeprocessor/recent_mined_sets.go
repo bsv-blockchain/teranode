@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // recentMinedSet is the transaction set of a block that block assembly moved forward onto. It is
@@ -410,7 +411,7 @@ func countLateMinedDropped(dropped int) {
 // was checked against, for TxBatch.checkedSeq. It never changes the caller's slices, which a
 // refused hand-off sends again: when it drops anything it returns new ones. validatedHeights and
 // positions may be nil; a positions of another length than nodes is returned as nil.
-func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32, positions []uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64, uint64) {
+func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32, positions []lane.TxPositions) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []lane.TxPositions, uint64) {
 	if len(positions) != len(nodes) {
 		positions = nil
 	}
@@ -451,9 +452,9 @@ func (stp *SubtreeProcessor) filterHandOff(nodes []subtreepkg.Node, txInpoints [
 		copy(keptHeights, validatedHeights[:first])
 	}
 
-	var keptPositions []uint64
+	var keptPositions []lane.TxPositions
 	if positions != nil {
-		keptPositions = make([]uint64, first, len(nodes))
+		keptPositions = make([]lane.TxPositions, first, len(nodes))
 		copy(keptPositions, positions[:first])
 	}
 

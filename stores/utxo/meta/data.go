@@ -112,15 +112,33 @@ type Data struct {
 	// So at shadow the txmeta cache keeps it. GetMetaCachedInto and the pointer
 	// cache return the cached position, and subtree validation reads it from
 	// there when it builds a subtree's lane bitmaps. The byte backends' Get and
-	// GetMeta decode with NewMetaDataFromBytes and return zero. utxo.MetaFields
-	// does not name it, so GetMeta from the store returns zero too; a store read
+	// the cache's GetMeta return it too, with lane positions on. utxo.MetaFields
+	// does not name it, so GetMeta from the store returns zero; a store read
 	// returns it only when the caller names fields.LanePosition. The one exception
 	// is on utxoset, where a GetMeta that shares a get batch with a read that
 	// named the field can get the position, because the batch reads the column if
 	// any item asked, so a non-zero value on a read that did not name the field is
-	// not an answer to it. The validator's handoff to block assembly reads the
+	// not an answer to it. A utxoset read naming only fields.ParentLanePositions
+	// can get it too. The validator's handoff to block assembly reads the
 	// position a create returned on this struct (lanes Phase 1, P2b).
 	LanePosition uint64 `json:"lanePosition,omitempty"`
+
+	// ParentLanePositions is the record's copy of its parents' lane positions
+	// (util/lane): one per distinct parent, in TxInpoints.ParentTxHashes order.
+	// A store returns it only when the caller names fields.ParentLanePositions.
+	// The values are as stored, unchecked. Of the serialized forms only the txmeta cache form at
+	// utxostore_laneMigration lanes (LaneCacheBytesInto) carries it.
+	//
+	// Nil means the read found no copy, not that none exists anywhere. A record
+	// has none when it was created before lanes, or on utxoset as mined at or
+	// below the checkpoint. A read also answers nil for a stored value the SQL or
+	// utxoset store cannot decode, on a database without the column, and on
+	// utxoset when a coin row or an undo copy answers, which carry none. On
+	// Aerospike a malformed list is the error of a read that fills this field. The
+	// restart window (utxo.LaneWindowRecord) does not fill it: there a malformed
+	// list reads as none, and the reload refuses a record it keeps whose list does
+	// not match its parent count.
+	ParentLanePositions []uint64 `json:"parentLanePositions,omitempty"`
 
 	// Frozen is a flag indicating if the transaction is frozen
 	Frozen bool `json:"frozen"`

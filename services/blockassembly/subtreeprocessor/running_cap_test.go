@@ -60,7 +60,7 @@ func capOverDrops(hashes ...chainhash.Hash) map[chainhash.Hash]*utxo.UnminedTran
 func capDropsAt(position uint64, hashes ...chainhash.Hash) map[chainhash.Hash]*utxo.UnminedTransaction {
 	dropped := make(map[chainhash.Hash]*utxo.UnminedTransaction, len(hashes))
 	for _, hash := range hashes {
-		dropped[hash] = &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: hash}, LanePosition: position}
+		dropped[hash] = &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: hash}, LanePosition: position, ParentLanePositions: capParented(position)[0].Parents}
 	}
 
 	return dropped
@@ -506,6 +506,26 @@ func capInpoints(parent chainhash.Hash) *subtreepkg.TxInpoints {
 	return &p
 }
 
+// capParented is the positions of txs that each spend one parent, which lanes require the parent's of.
+func capParented(own ...uint64) []lane.TxPositions {
+	positions := make([]lane.TxPositions, len(own))
+	for i, position := range own {
+		positions[i] = lane.TxPositions{Own: position, Parents: []uint64{capQuietPosition}}
+	}
+
+	return positions
+}
+
+// positions is what a caller hands the pool for txs that each spend one parent: the parent's only
+// at lanes.
+func (f *capFixture) positions(own ...uint64) []lane.TxPositions {
+	if f.stp.keepsParentPositions() {
+		return capParented(own...)
+	}
+
+	return ownOnly(own)
+}
+
 // pool adds each tx (hash, parent, position) to the pool as a reload does.
 func (f *capFixture) pool(t testing.TB, txs ...capTx) {
 	t.Helper()
@@ -513,6 +533,9 @@ func (f *capFixture) pool(t testing.TB, txs ...capTx) {
 	batch := make([]*utxo.UnminedTransaction, len(txs))
 	for i, tx := range txs {
 		batch[i] = &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: tx.hash, Fee: 1, SizeInBytes: 1}, TxInpoints: capInpoints(tx.parent), LanePosition: tx.position}
+		if f.stp.keepsParentPositions() {
+			batch[i].ParentLanePositions = capParented(tx.position)[0].Parents
+		}
 	}
 
 	require.NoError(t, f.stp.AddNodesDirectly(batch, true))
@@ -625,7 +648,7 @@ func (f *capFixture) filter(txs ...capTx) []chainhash.Hash {
 	for _, tx := range txs {
 		batch.nodes = append(batch.nodes, subtreepkg.Node{Hash: tx.hash, Fee: 1, SizeInBytes: 1})
 		batch.txInpoints = append(batch.txInpoints, capInpoints(tx.parent))
-		batch.positions = append(batch.positions, tx.position)
+		batch.positions = append(batch.positions, f.positions(tx.position)...)
 	}
 
 	f.stp.filterTxEra([]*TxBatch{batch})
@@ -659,7 +682,7 @@ func TestRunningCapWalkFindsTheTxsOverTheCap(t *testing.T) {
 				over, fresh, quiet, none := capTxHash("over"), capTxHash("fresh"), capTxHash("quiet"), capTxHash("none")
 				for i, tx := range []capTx{{over, capTxHash("p1"), capOverPosition}, {fresh, capTxHash("p2"), capFreshPosition}, {quiet, capTxHash("p3"), capQuietPosition}, {none, capTxHash("p4"), 0}} {
 					require.NoError(t, st.AddNode(tx.hash, 1, 1))
-					old.SetAt(tx.hash, lanePoolInpoints(i), tx.position)
+					old.SetAt(tx.hash, lanePoolInpoints(i), lane.TxPositions{Own: tx.position})
 				}
 
 				f.stp.laneCap.Store(newLaneCapView(capTestTip, f.testCap()))
@@ -1109,7 +1132,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 		late := capTxHash("late")
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
-			[]subtreepkg.Node{{Hash: late, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(capTxHash("late-parent"))}, false, nil, []uint64{capOverPosition}))
+			[]subtreepkg.Node{{Hash: late, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(capTxHash("late-parent"))}, false, nil, f.positions(capOverPosition)))
 
 		f.stp.Start(ctx)
 		t.Cleanup(func() { f.stp.Stop(context.Background()) })
@@ -1138,7 +1161,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
 			[]subtreepkg.Node{{Hash: grandchild, Fee: 1, SizeInBytes: 1}, {Hash: child, Fee: 1, SizeInBytes: 1}, {Hash: forked, Fee: 1, SizeInBytes: 1}},
 			[]*subtreepkg.TxInpoints{capInpoints(child), capInpoints(forked), capInpoints(capTxHash("fork-mined-parent"))},
-			false, nil, []uint64{capFreshPosition + 1, capFreshPosition, capOverPosition}))
+			false, nil, f.positions(capFreshPosition+1, capFreshPosition, capOverPosition)))
 
 		f.stp.Start(ctx)
 		t.Cleanup(func() { f.stp.Stop(context.Background()) })
@@ -1204,12 +1227,12 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		held, child := capTxHash("held-mid-drain"), capTxHash("child-of-held-mid-drain")
 
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
-			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, []uint64{capFreshPosition}))
+			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, f.positions(capFreshPosition)))
 
 		// the hold lands after the drain's filters
 		f.stp.capDrainFilteredHook = func() {
 			f.stp.droppedMu.Lock()
-			f.stp.recordCapDropLocked(held, capDrop{height: capTestTip, position: capOverPosition, locked: false})
+			f.stp.recordCapDropLocked(held, capDrop{height: capTestTip, positions: f.positions(capOverPosition)[0], locked: false})
 			f.stp.droppedMu.Unlock()
 		}
 
@@ -1292,7 +1315,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		}
 
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
-			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, []uint64{capFreshPosition}))
+			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, f.positions(capFreshPosition)))
 
 		f.stp.Start(ctx)
 		t.Cleanup(func() { f.stp.Stop(context.Background()) })
@@ -1319,7 +1342,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 			f.stp.droppedMu.Lock()
 			for _, locked := range order {
-				f.stp.recordCapDropLocked(hash, capDrop{height: capTestTip, position: capOverPosition, locked: locked})
+				f.stp.recordCapDropLocked(hash, capDrop{height: capTestTip, positions: f.positions(capOverPosition)[0], locked: locked})
 			}
 			f.stp.droppedMu.Unlock()
 
@@ -1395,7 +1418,7 @@ func TestRunningCapHeldChildRejoinsWhenItsParentIsMinedBeforeItsDrop(t *testing.
 
 			hold := func() {
 				_, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
-					[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(parent)}, []uint64{capFreshPosition},
+					[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(parent)}, f.positions(capFreshPosition),
 					[][]uint64{{capOverPosition}}, func([]bool) bool { return true })
 				require.NoError(t, err)
 				require.Contains(t, f.stp.capDropped, child, "held for its parent over the cap")
@@ -1711,8 +1734,8 @@ func TestRunningCapAtLanesReadmitWaitsForTheRowsOfAParentsBlock(t *testing.T) {
 
 	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{other, capTxHash("other-parent"), capFreshPosition})
 	require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
-		{Node: &subtreepkg.Node{Hash: sibling, Fee: 1, SizeInBytes: 1}, TxInpoints: &oneParent, LanePosition: capFreshPosition + 2},
-		{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1},
+		{Node: &subtreepkg.Node{Hash: sibling, Fee: 1, SizeInBytes: 1}, TxInpoints: &oneParent, LanePosition: capFreshPosition + 2, ParentLanePositions: []uint64{capOverPosition}},
+		{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1, ParentLanePositions: []uint64{capFreshPosition + 2, capFreshPosition}},
 	}, true))
 
 	// the block that drops them also mines the parent never dropped, before the child is dropped; block
@@ -1995,7 +2018,7 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	arrival := &TxBatch{
 		nodes:      []subtreepkg.Node{{Hash: arrived, Fee: 1, SizeInBytes: 1}},
 		txInpoints: []*subtreepkg.TxInpoints{capInpoints(stuck)},
-		positions:  []uint64{capFreshPosition + 6},
+		positions:  f.positions(capFreshPosition + 6),
 	}
 	f.stp.filterTxEra([]*TxBatch{arrival})
 	require.Empty(t, arrival.nodes, "an arriving child of a dropped parent is kept out")
@@ -2197,7 +2220,7 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 
 			_, position, found := f.stp.getWithLanePosition(child)
 			require.True(t, found)
-			require.Equal(t, capFreshPosition+1, position, "it rejoins with its lane position")
+			require.Equal(t, lane.TxPositions{Own: capFreshPosition + 1}, position, "it rejoins with its lane position")
 		})
 	}
 }
@@ -2271,14 +2294,14 @@ func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), capDropsAt(capFreshPosition, fresh))
 
 	f.stp.droppedMu.Lock()
-	f.stp.recordCapDropLocked(undated, capDrop{height: 0, position: capOverPosition, locked: true})
+	f.stp.recordCapDropLocked(undated, capDrop{height: 0, positions: f.positions(capOverPosition)[0], locked: true})
 	f.stp.droppedMu.Unlock()
 
 	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip))
 	require.Equal(t, uint32(capTestTip), f.stp.capDropped[undated].height, "an undated drop takes the tip, and is not forgotten as kept since height 0")
 
 	f.stp.droppedMu.Lock()
-	f.stp.recordCapDropLocked(pending, capDrop{height: capTestTip, position: capOverPosition, locked: false})
+	f.stp.recordCapDropLocked(pending, capDrop{height: capTestTip, positions: f.positions(capOverPosition)[0], locked: false})
 	f.stp.droppedMu.Unlock()
 
 	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep-1))
@@ -2572,12 +2595,15 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 		step        string
 		overParent  bool
 		keptAsMined bool
+		noCopy      bool // the drop has no position for its parent
 		want        string
 	}{
-		{"neither", "", false, false, "readmitted"},
-		{"a parent over the cap still pooled", "", true, false, "dropped"},
-		{"mined by a kept block set", "", false, true, "forgotten"},
-		{"mined by a kept block set, at lanes", "lanes", false, true, "forgotten"},
+		{"neither", "", false, false, false, "readmitted"},
+		{"neither, at lanes", "lanes", false, false, false, "readmitted"},
+		{"no position for its parent, at lanes", "lanes", false, false, true, "dropped"},
+		{"a parent over the cap still pooled", "", true, false, false, "dropped"},
+		{"mined by a kept block set", "", false, true, false, "forgotten"},
+		{"mined by a kept block set, at lanes", "lanes", false, true, false, "forgotten"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -2589,6 +2615,9 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 			child := createCapRecord(t, f.store.Store, 0x92, capFreshPosition+1)
 			drop := capDropsAt(capFreshPosition+1, child)
 			drop[child].TxInpoints = capInpoints(mined)
+			if c.noCopy {
+				drop[child].ParentLanePositions = nil
+			}
 
 			if c.overParent {
 				over := capTxHash("over-parent")
@@ -2620,6 +2649,12 @@ func TestRunningCapReadmitKeepsOutAChildItCannotJoin(t *testing.T) {
 
 			f.stp.readmitCapDrops(t.Context(), f.capView(capTestTip+1))
 			f.requireInPool(t, c.want == "readmitted", child)
+			if c.want == "readmitted" && c.step == "lanes" {
+				_, position, found := f.stp.getWithLanePosition(child)
+				require.True(t, found)
+				require.Equal(t, capParented(capFreshPosition + 1)[0], position, "it rejoins with its lane positions")
+			}
+
 			require.Equal(t, c.want == "dropped", f.stp.capDropped[child].inpoints != nil)
 
 			if c.want == "forgotten" {

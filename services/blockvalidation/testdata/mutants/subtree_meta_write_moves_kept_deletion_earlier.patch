@@ -10,7 +10,7 @@ index b17510500d..2bff9ae693 100644
 @@ -1198,7 +1198,7 @@ func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) b
 
  	switch fileType {
- 	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps,
+ 	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeSubtreeLanePositions,
 -		fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeConflicting, fileformat.FileTypeLaneProof:
 +		fileformat.FileTypeLaneProof:
  		return true

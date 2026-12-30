@@ -124,18 +124,20 @@ func BenchmarkRefuseUnpositioned(b *testing.B) {
 	const batchSize = 1000
 
 	nodes := make([]subtreepkg.Node, batchSize)
-	positions := make([]uint64, batchSize)
+	positions := make([]lane.TxPositions, batchSize)
+	txInpoints := make([]*subtreepkg.TxInpoints, batchSize)
 
 	for i := range nodes {
 		nodes[i] = subtreepkg.Node{Hash: chainhash.Hash{byte(i), byte(i >> 8)}}
-		positions[i] = lane.Pack(3, uint64(i+1))
+		positions[i] = lane.TxPositions{Own: lane.Pack(3, uint64(i+1))}
+		txInpoints[i] = &subtreepkg.TxInpoints{}
 	}
 
 	b.ResetTimer()
 	b.ReportAllocs()
 
 	for i := 0; i < b.N; i++ {
-		if err := ba.refuseUnpositioned("bench", nodes, positions); err != nil {
+		if err := ba.refuseUnpositioned("bench", nodes, txInpoints, positions); err != nil {
 			b.Fatal(err)
 		}
 	}

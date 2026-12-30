@@ -150,7 +150,7 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 
 	_, err = LaneMetaBytesView(dup)
 	require.NoError(t, err, "the view does not look for a parent listed twice")
-	_, err = AppendCacheFromStrictLaneMetaBytes(nil, dup)
+	_, err = AppendCacheFromStrictLaneMetaBytes(nil, dup, false)
 	require.Error(t, err, "the strict conversion does")
 
 	_, err = StrictLaneMetaBytesView(dup)
@@ -265,7 +265,9 @@ func TestCacheBytesCarryTheOwnPositionAfterTheMetaBytes(t *testing.T) {
 	cached, err := d.CacheBytes()
 	require.NoError(t, err)
 	require.Equal(t, append(append([]byte(nil), legacy...), lane.AppendPosition(nil, d.LanePosition)...), cached)
-	require.Equal(t, d.LanePosition, CachedLanePosition(cached[len(legacy):]))
+	own, encoded := CachedLanePosition(cached[len(legacy):], len(parents))
+	require.Equal(t, d.LanePosition, own)
+	require.Nil(t, encoded, "the form below lanes carries no parents' positions")
 
 	// A reader that ignores what follows the inpoints reads the entry as before.
 	var back Data
@@ -277,7 +279,7 @@ func TestCacheBytesCarryTheOwnPositionAfterTheMetaBytes(t *testing.T) {
 	content, err := d.LaneMetaBytesInto(nil, parents)
 	require.NoError(t, err)
 
-	fromLane, err := AppendCacheFromLaneMetaBytes(nil, content)
+	fromLane, err := AppendCacheFromLaneMetaBytes(nil, content, false)
 	require.NoError(t, err)
 	require.Equal(t, cached, fromLane)
 }
@@ -293,8 +295,91 @@ func TestCacheBytesWithoutAPositionAreTheMetaBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, legacy, cached)
 
-	require.Zero(t, CachedLanePosition(nil))
-	require.Zero(t, CachedLanePosition([]byte{1, 2, 3}), "only exactly eight bytes are a position")
+	for _, rest := range [][]byte{nil, {1, 2, 3}} {
+		own, encoded := CachedLanePosition(rest, 0)
+		require.Zero(t, own, "only exactly eight bytes are a position")
+		require.Nil(t, encoded)
+	}
+}
+
+// The lanes form holds each parent's position between the MetaBytes and the own position, and is
+// written only when every position is there; the lane encoding gives the same bytes.
+func TestLaneCacheBytesCarryTheParentPositions(t *testing.T) {
+	d, parents := laneSample()
+	d.ParentLanePositions = parents
+
+	legacy, err := d.MetaBytes()
+	require.NoError(t, err)
+
+	cached, err := d.LaneCacheBytesInto(nil)
+	require.NoError(t, err)
+
+	want := lane.AppendPosition(lane.AppendPositions(append([]byte(nil), legacy...), parents), d.LanePosition)
+	require.Equal(t, want, cached)
+
+	own, got := CachedPositionOf(cached)
+	require.Equal(t, d.LanePosition, own)
+	require.Equal(t, parents, got)
+
+	own, encoded := CachedLanePosition(cached[len(legacy):], len(parents))
+	require.Equal(t, d.LanePosition, own)
+	require.Equal(t, parents, ParentLanePositionsFromBytes(encoded))
+
+	view, own, err := LaneCacheBytesView(cached)
+	require.NoError(t, err)
+	require.Equal(t, legacy, view)
+	require.Equal(t, d.LanePosition, own)
+	require.False(t, LaneCacheParentsMissing(cached))
+
+	_, _, err = OwnCacheBytesView(cached)
+	require.Error(t, err, "an own-position entry carries no parents' positions")
+
+	content, err := d.LaneMetaBytesInto(nil, parents)
+	require.NoError(t, err)
+
+	fromLane, err := AppendCacheFromLaneMetaBytes(nil, content, true)
+	require.NoError(t, err)
+	require.Equal(t, cached, fromLane)
+
+	ownOnly, err := d.CacheBytes()
+	require.NoError(t, err)
+	require.True(t, LaneCacheParentsMissing(ownOnly))
+
+	_, _, err = LaneCacheBytesView(ownOnly)
+	require.Error(t, err)
+
+	// One parent position short or invalid: the own-only form, which the cache at lanes refuses.
+	for name, bad := range map[string][]uint64{"none": nil, "short": parents[:1], "zero": {parents[0], lane.None}} {
+		d.ParentLanePositions = bad
+
+		got, err := d.LaneCacheBytesInto(nil)
+		require.NoError(t, err, name)
+		require.Equal(t, ownOnly, got, name)
+	}
+
+	for name, bad := range map[string][]byte{
+		"one byte short":         cached[:len(cached)-1],
+		"one byte extra":         append(append([]byte(nil), cached...), 0),
+		"one position short":     append(append([]byte(nil), cached[:len(legacy)]...), cached[len(legacy)+lane.PositionSize:]...),
+		"a zero parent position": lane.AppendPosition(lane.AppendPositions(append([]byte(nil), legacy...), []uint64{parents[0], lane.None}), d.LanePosition),
+	} {
+		own, got := CachedPositionOf(bad)
+		require.Zero(t, own, name)
+		require.Nil(t, got, name)
+
+		_, _, err = LaneCacheBytesView(bad)
+		require.Error(t, err, name)
+	}
+
+	// With no parents the lanes form is the own-only form.
+	coinbase := &Data{Fee: 1, SizeInBytes: 2, IsCoinbase: true, LanePosition: lane.Pack(0, 1)}
+
+	cached, err = coinbase.LaneCacheBytesInto(nil)
+	require.NoError(t, err)
+
+	_, own, err = LaneCacheBytesView(cached)
+	require.NoError(t, err)
+	require.Equal(t, lane.Pack(0, 1), own)
 }
 
 // CachedPositionOf reads the own position only from a cache form that checks out; plain MetaBytes
@@ -336,7 +421,9 @@ func TestCachedPositionOf(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, CachedPositionOf(tc.in))
+			got, parents := CachedPositionOf(tc.in)
+			require.Equal(t, tc.want, got)
+			require.Nil(t, parents)
 			require.Equal(t, tc.missing, OwnCachePositionMissing(tc.in))
 
 			// OwnCacheBytesView judges by the same walk: it accepts exactly what has a position.
@@ -347,7 +434,7 @@ func TestCachedPositionOf(t *testing.T) {
 	}
 
 	// Every cache hit runs it, on plain entries when lane positions are off.
-	require.Zero(t, testing.AllocsPerRun(100, func() { _ = CachedPositionOf(plain) }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = CachedPositionOf(plain) }))
 }
 
 func TestAppendCacheFromLaneMetaBytesRefusesWithoutChangingDst(t *testing.T) {
@@ -362,11 +449,11 @@ func TestAppendCacheFromLaneMetaBytesRefusesWithoutChangingDst(t *testing.T) {
 
 	dst := []byte{0xAA}
 
-	got, err := AppendCacheFromLaneMetaBytes(dst, bad)
+	got, err := AppendCacheFromLaneMetaBytes(dst, bad, false)
 	require.Error(t, err)
 	require.Equal(t, []byte{0xAA}, got)
 
-	got, err = AppendCacheFromLaneMetaBytes(dst, content[:len(content)-1])
+	got, err = AppendCacheFromLaneMetaBytes(dst, content[:len(content)-1], false)
 	require.Error(t, err)
 	require.Equal(t, []byte{0xAA}, got)
 }
@@ -395,13 +482,16 @@ func TestCacheBytesIntoReuseTheCallersBuffer(t *testing.T) {
 
 func TestCachedLanePositionReadsExactlyEightBytes(t *testing.T) {
 	nine := lane.AppendPosition(nil, lane.Pack(2, 5))
-	require.Equal(t, lane.Pack(2, 5), CachedLanePosition(nine))
-	require.Zero(t, CachedLanePosition(append(nine, 0)), "nine bytes are not a position")
+	own, _ := CachedLanePosition(nine, 0)
+	require.Equal(t, lane.Pack(2, 5), own)
+
+	own, _ = CachedLanePosition(append(nine, 0), 0)
+	require.Zero(t, own, "nine bytes are not a position")
 }
 
 func TestAppendCacheFromLaneMetaBytesRefusesShortInput(t *testing.T) {
 	for n := 0; n < 12; n++ {
-		_, err := AppendCacheFromLaneMetaBytes(nil, make([]byte, n))
+		_, err := AppendCacheFromLaneMetaBytes(nil, make([]byte, n), false)
 		require.Error(t, err, "%d bytes", n)
 	}
 }
@@ -531,11 +621,11 @@ func TestStrictLaneMetaBytesView(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := entry(tc.parents, tc.dupAt)
 
-			_, err := AppendCacheFromLaneMetaBytes(nil, e)
+			_, err := AppendCacheFromLaneMetaBytes(nil, e, false)
 			require.NoError(t, err, "the lenient conversion does not look for a parent listed twice")
 
 			view, viewErr := StrictLaneMetaBytesView(e)
-			_, strictAppendErr := AppendCacheFromStrictLaneMetaBytes(nil, e)
+			_, strictAppendErr := AppendCacheFromStrictLaneMetaBytes(nil, e, false)
 
 			if tc.wantErr {
 				require.Error(t, viewErr)
@@ -558,4 +648,23 @@ func TestStrictLaneMetaBytesView(t *testing.T) {
 
 	_, err := StrictLaneMetaBytesView(few[:len(few)-lane.PositionSize])
 	require.Error(t, err, "an entry the view refuses, here one parent position short")
+}
+
+// A stored copy of parent positions is returned as stored, and a ragged one as none.
+func TestParentLanePositionsFromBytes(t *testing.T) {
+	invalid := []uint64{lane.Pack(3, 4), 0, ^uint64(0)}
+
+	for name, tc := range map[string]struct {
+		stored []byte
+		want   []uint64
+	}{
+		"absent":           {stored: nil},
+		"empty":            {stored: []byte{}},
+		"ragged":           {stored: make([]byte, lane.PositionSize+1)},
+		"values as stored": {stored: lane.AppendPositions(nil, invalid), want: invalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.want, ParentLanePositionsFromBytes(tc.stored))
+		})
+	}
 }

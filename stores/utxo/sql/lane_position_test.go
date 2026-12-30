@@ -70,10 +70,30 @@ func sqlLaneRows(s *Store) tests.LanePositionCounter {
 	}
 }
 
+// sqlSetParentCopy writes a record's parent_lane_positions by hand: no create of this store does.
+func sqlSetParentCopy(t *testing.T, s *Store, txid *chainhash.Hash, value []byte) {
+	t.Helper()
+
+	res, err := s.db.ExecContext(context.Background(),
+		`UPDATE transactions SET parent_lane_positions = $1 WHERE hash = $2`, value, txid[:])
+	require.NoError(t, err)
+
+	n, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+}
+
+func sqlWriteParentCopy(s *Store) func(t *testing.T, txid *chainhash.Hash, positions []uint64) {
+	return func(t *testing.T, txid *chainhash.Hash, positions []uint64) {
+		sqlSetParentCopy(t, s, txid, lane.AppendPositions(nil, positions))
+	}
+}
+
 func TestLanePositionContractSQLite(t *testing.T) {
 	db, _ := setup(context.Background(), t)
 
 	tests.LanePositionContract(t, db)
+	t.Run("parent positions", func(t *testing.T) { tests.ParentLanePositionsRead(t, db, sqlWriteParentCopy(db)) })
 	t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, db, "sql") })
 	t.Run("returns", func(t *testing.T) { tests.LanePositionReturns(t, db, "sql", sqlLaneRules, sqlLaneRows(db)) })
 }
@@ -109,6 +129,7 @@ func TestLanePositionContractPostgres(t *testing.T) {
 			require.NoError(t, err)
 
 			tests.LanePositionContract(t, db)
+			t.Run("parent positions", func(t *testing.T) { tests.ParentLanePositionsRead(t, db, sqlWriteParentCopy(db)) })
 			t.Run("burns", func(t *testing.T) { tests.LanePositionBurns(t, db, "sql") })
 			t.Run("returns", func(t *testing.T) { tests.LanePositionReturns(t, db, "sql", sqlLaneRules, sqlLaneRows(db)) })
 		})
@@ -186,6 +207,18 @@ func TestLanePositionBatchDecorateAndUnnamedField(t *testing.T) {
 			md, err := db.Get(ctx, hash, fields.Fee)
 			require.NoError(t, err)
 			require.Equal(t, lane.None, md.LanePosition, "not read unless named")
+
+			// A stored copy that is not a whole number of positions reads as none.
+			sqlSetParentCopy(t, db, hash, []byte{1, 2, 3})
+
+			md, err = db.Get(ctx, hash, fields.ParentLanePositions)
+			require.NoError(t, err)
+			require.Nil(t, md.ParentLanePositions)
+
+			items = []*utxostore.UnresolvedMetaData{{Hash: *hash}}
+			require.NoError(t, db.BatchDecorate(ctx, items, fields.ParentLanePositions))
+			require.NoError(t, items[0].Err)
+			require.Nil(t, items[0].Data.ParentLanePositions)
 		})
 	}
 }

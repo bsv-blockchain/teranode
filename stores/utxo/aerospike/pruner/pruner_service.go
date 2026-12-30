@@ -106,6 +106,12 @@ type Options struct {
 	// Set is the Aerospike set to use
 	Set string
 
+	// MaxInlineParentLanePositions is the most parent lane positions the store keeps in a master
+	// record. A longer list is stored in part records (lane_parts.go), so for a record with more
+	// inputs than this, or whose inputs cannot be counted, the pruner reads the master's marker and
+	// deletes the parts. 0 reads it for every external record.
+	MaxInlineParentLanePositions int
+
 	// GetPersistedHeight returns the last block height processed by block persister
 	// Used to coordinate cleanup with block persister progress (can be nil)
 	GetPersistedHeight func() uint32
@@ -162,6 +168,9 @@ type Service struct {
 	partitionQueries               int     // Number of parallel partition queries (0 = auto-detect)
 	connectionPoolWarningThreshold float64 // Threshold for connection pool auto-adjustment (0.0-1.0)
 	utxoSetTTL                     bool    // Use TTL expiration instead of hard delete
+
+	// maxInlineParentLanes is Options.MaxInlineParentLanePositions.
+	maxInlineParentLanes int
 
 	// Commit level for the pruner's own record removals only. Every write outside the
 	// pruner stays on COMMIT_ALL — see prune_policies.go.
@@ -325,6 +334,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		verifyChildren:                 verifyChildren,
 		clearParentRefs:                opts.ClearParentRefs,
 		moveOwedSlots:                  opts.MoveOwedSlots,
+		maxInlineParentLanes:           opts.MaxInlineParentLanePositions,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
 		chunkSize:                      settings.Pruner.UTXOChunkSize,
 		chunkGroupLimit:                settings.Pruner.UTXOChunkGroupLimit,
@@ -1122,6 +1132,19 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 			fileType := fileformat.FileTypeOutputs
 			if len(inputs) > 0 {
 				fileType = fileformat.FileTypeTx
+			}
+
+			// Only a record with more parents than the master holds has its list in parts, and it has
+			// at least as many inputs. The parts go first: a part that stays keeps the master for the
+			// next pass.
+			if (len(inputs) == 0 || len(inputs) > s.maxInlineParentLanes) && !s.settings.Pruner.SkipDeletions {
+				if err := s.deleteParentLaneParts(ctx, rec.Record.Key, txHash); err != nil {
+					s.logger.Warnf("tx %s kept: the parts of its parent lane positions could not be deleted: %v", txHash.String(), err)
+
+					skippedCount++
+
+					continue
+				}
 			}
 
 			allExternalFiles = append(allExternalFiles, &externalFileInfo{

@@ -25,7 +25,8 @@ var duplicatesTimeout = 10 * time.Second
 
 // laneParentsContext is ctx carrying block's parent check from the lane index, judged on the chain
 // ending at its parent: at lanes the judge that answers it, at shadow its shadow, and at off
-// nothing. At lanes a node without a lane index judges no parent, so the block is retried.
+// nothing. At lanes a node without a lane index judges no outside parent, so a block with one is
+// retried.
 func (u *BlockValidation) laneParentsContext(ctx context.Context, block *model.Block) context.Context {
 	if block == nil || block.Header == nil || block.Header.HashPrevBlock == nil {
 		return ctx

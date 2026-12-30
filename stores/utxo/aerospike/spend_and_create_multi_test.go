@@ -130,13 +130,19 @@ func deleteHeights(t *testing.T, db *teranode_aerospike.Store, txs []*bt.Tx) []a
 }
 
 // newMultiStore is a store for one case: the netted cases write the same transactions, so they get a
-// set of their own, and at lanes every create takes a lane position.
-func newMultiStore(t *testing.T, netted bool, step settings.LaneMigration) *teranode_aerospike.Store {
+// set of their own, and at lanes every create takes a lane position. Each configure is applied to
+// its settings.
+func newMultiStore(t *testing.T, netted bool, step settings.LaneMigration, configure ...func(*settings.Settings)) *teranode_aerospike.Store {
 	t.Helper()
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.NettedListWrite = netted
 	tSettings.UtxoStore.LaneMigration = step
+
+	for _, c := range configure {
+		c(tSettings)
+	}
+
 	logger := ulogger.NewErrorTestLogger(t)
 
 	_, store, ctx, deferFn, aeroURL := initAerospikeWithURL(t, tSettings, logger, nil)

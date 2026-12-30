@@ -1,6 +1,7 @@
 package txmetacache
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -63,6 +64,9 @@ type pointerBucket struct {
 // those fields in the cache.
 type PointerCache struct {
 	buckets [BucketsCount]*pointerBucket
+	// parents is set at utxostore_laneMigration lanes, when GetRawMulti also writes the parents'
+	// lane positions.
+	parents bool
 }
 
 // NewPointerCache constructs a PointerCache sized to fit roughly maxBytes of
@@ -197,8 +201,9 @@ func metadataOnly(data *meta.Data) (*meta.Data, error) {
 		// byte backend, which preserves the flag (meta bit 5).
 		Creating:   data.Creating,
 		TxInpoints: inpoints,
-		// The byte backends keep it after MetaBytes (meta.CacheBytesInto).
-		LanePosition: data.LanePosition,
+		// The byte backends keep them after MetaBytes (meta.CacheBytesInto).
+		LanePosition:        data.LanePosition,
+		ParentLanePositions: slices.Clone(data.ParentLanePositions),
 	}, nil
 }
 
@@ -254,7 +259,7 @@ func (c *PointerCache) GetRawMulti(hashes []chainhash.Hash, _ []uint64, dst *[]b
 
 		start := len(*dst)
 
-		out, err := d.CacheBytesInto((*dst)[start:])
+		out, err := cacheFormInto(d, c.parents, (*dst)[start:])
 		if err != nil {
 			spans[i] = [2]int{-1, -1}
 			continue
@@ -282,10 +287,11 @@ func (c *PointerCache) SetFromBytes(key, value []byte) error {
 		return errors.NewProcessingError("failed to unmarshal txMeta bytes for pointer cache", err)
 	}
 
-	// The own lane position the cache form carries after the inpoints, which
+	// The lane positions the cache form carries after the inpoints, which
 	// NewMetaDataFromBytes leaves unread (meta.CacheBytesInto).
 	if size, sizeErr := data.TxInpoints.SerializedSize(); sizeErr == nil && 17+size <= len(value) {
-		data.LanePosition = meta.CachedLanePosition(value[17+size:])
+		own, parents := meta.CachedLanePosition(value[17+size:], len(data.TxInpoints.ParentTxHashes))
+		data.LanePosition, data.ParentLanePositions = own, meta.ParentLanePositionsFromBytes(parents)
 	}
 
 	c.insert(*hash, data)

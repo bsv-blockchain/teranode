@@ -62,6 +62,21 @@ func (p TxPositions) Check(parentHashes []chainhash.Hash) error {
 	return CheckDistinctParents(parentHashes)
 }
 
+// HasParents reports whether p holds one valid parent position for each of parents parents.
+func (p TxPositions) HasParents(parents int) bool {
+	if len(p.Parents) != parents {
+		return false
+	}
+
+	for _, v := range p.Parents {
+		if !Valid(v) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // CheckDistinctParents returns an error if a parent hash appears twice.
 func CheckDistinctParents(parentHashes []chainhash.Hash) error {
 	if len(parentHashes) < 2 {

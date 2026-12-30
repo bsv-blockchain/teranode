@@ -247,7 +247,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockassembly",
 			Name:      "subtree_store_step_seconds",
-			Help:      "Wall time of each step of storing a subtree: meta_build, meta_write, subtree_write",
+			Help:      "Wall time of each step of storing a subtree: meta_build, positions_write, meta_write, subtree_write",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 16),
 		},
 		[]string{"step"},

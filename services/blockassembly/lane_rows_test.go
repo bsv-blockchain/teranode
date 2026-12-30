@@ -642,7 +642,7 @@ func TestStoreSubtreeDataWritesLaneBitmapsBeforeTheSubtree(t *testing.T) {
 			for i, position := range positions {
 				hash := chainhash.HashH(fmt.Appendf(nil, "lane-seal-%s-%d", tc.name, i))
 				require.NoError(t, st.AddNode(hash, 1, 1))
-				txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte{byte(i)}), 0), position)
+				txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte{byte(i)}), 0), lane.TxPositions{Own: position})
 			}
 
 			unpositioned := map[string]string{"service": laneBitmapsService}
@@ -697,7 +697,7 @@ func TestStoreSubtreeDataAtOffWritesNoLaneBitmaps(t *testing.T) {
 
 	hash := chainhash.HashH([]byte("lane-seal-off"))
 	require.NoError(t, st.AddNode(hash, 1, 1))
-	txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte("lane-seal-off-parent")), 0), lane.Pack(2, 1))
+	txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte("lane-seal-off-parent")), 0), lane.TxPositions{Own: lane.Pack(2, 1)})
 
 	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{Subtree: st, ParentTxMap: txMap}, make(chan *subtreeRetrySend, 10))
 	require.NoError(t, err)
@@ -723,7 +723,7 @@ func laneSealSubtree(t *testing.T, name string) (*subtreepkg.Subtree, subtreepro
 	for i := 0; i < 3; i++ {
 		hash := chainhash.HashH(fmt.Appendf(nil, "lane-existing-%s-%d", name, i))
 		require.NoError(t, st.AddNode(hash, 1, 1))
-		txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte{byte(i), 0x77}), 0), lane.Pack(4, uint64(20+i)))
+		txMap.SetAt(hash, singleParentInpointsPtr(chainhash.HashH([]byte{byte(i), 0x77}), 0), lane.TxPositions{Own: lane.Pack(4, uint64(20+i))})
 	}
 
 	// the root is computed once here, as the processor does before it sends a subtree, so test

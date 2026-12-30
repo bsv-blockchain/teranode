@@ -5070,7 +5070,7 @@ func TestMoveBackBlockGetSubtreesReadsParentLinksFromTheStoreWithSubtreeMetaOff(
 	require.NoError(t, err)
 	require.NoError(t, blobStore.Set(t.Context(), blockSubtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 
-	_, txInpoints, _, err := stp.moveBackBlockGetSubtrees(t.Context(), &model.Block{
+	_, txInpoints, _, _, err := stp.moveBackBlockGetSubtrees(t.Context(), &model.Block{
 		Header:   prevBlockHeader,
 		Subtrees: []*chainhash.Hash{blockSubtree.RootHash()},
 	})

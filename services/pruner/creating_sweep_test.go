@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	utxologger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
@@ -121,6 +122,8 @@ type fakeSweepStore struct {
 	decorateErr    error
 	// largestDecorate is the most items one BatchDecorate call was given.
 	largestDecorate int
+	// parentPosition is the lane position each successful spend answers for its parent.
+	parentPosition uint64
 }
 
 // scriptedSpend is one SpendAndCreate answer of fakeSweepStore.spendScript.
@@ -254,6 +257,10 @@ func (f *fakeSweepStore) Get(_ context.Context, hash *chainhash.Hash, requested 
 
 	if md, ok := f.getResp[*hash]; ok {
 		snapshot := *md
+		// as a store does, the parents' positions come only to a read that names them
+		if !slices.Contains(requested, fields.ParentLanePositions) {
+			snapshot.ParentLanePositions = nil
+		}
 
 		if f.onGet != nil {
 			f.onGet()
@@ -292,7 +299,7 @@ func (f *fakeSweepStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint32, 
 
 	spent := make([]*utxo.Spend, len(tx.Inputs))
 	for i := range spent {
-		spent[i] = &utxo.Spend{}
+		spent[i] = &utxo.Spend{ParentLanePosition: f.parentPosition}
 	}
 
 	return nil, spent, nil
@@ -1953,11 +1960,11 @@ type heightRecordingBlockAssembly struct {
 	lanePositions []uint64
 }
 
-func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error) {
+func (h *heightRecordingBlockAssembly) Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentLanePositions, unminedParentLanePositions []uint64) (bool, error) {
 	h.heights = append(h.heights, validatedHeight)
 	h.lanePositions = append(h.lanePositions, lanePosition)
 
-	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition, unminedParentLanePositions)
+	return h.Mock.Store(ctx, hash, fee, size, txInpoints, validatedHeight, lanePosition, parentLanePositions, unminedParentLanePositions)
 }
 
 // The sweep tells block assembly the height the transaction was validated at, by the rule that block
@@ -2006,36 +2013,130 @@ func TestSweepCreatingTxsAnnouncesTheHeightTheTransactionWasValidatedAt(t *testi
 	}
 }
 
-// The sweep tells block assembly the lane position the record carries, as the validator does for a
-// record it creates, and a retry of the announce carries the same value. A record with none says 0.
+// The sweep tells block assembly the lane position the record carries, and at lanes its parents'
+// positions: what its spends answered, else the record's copy. A retry carries the same values.
 func TestSweepCreatingTxsAnnouncesTheLanePositionOfTheRecord(t *testing.T) {
 	ns, err := nullstore.NewNullStore()
 	require.NoError(t, err)
 
-	for name, position := range map[string]uint64{
-		"a record that carries a position": lane.Pack(210, 3),
-		"a record that carries none":       0,
+	parent := chainhash.Hash{0xd2}
+	copied := []uint64{lane.Pack(210, 1)}
+
+	t.Run("at lanes, a copy repaired after a refused announce", func(t *testing.T) {
+		txA := oneOutputTx(1)
+		hashA := *txA.TxIDChainHash()
+		inpoints := subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}
+
+		store := &fakeSweepStore{
+			NullStore: ns,
+			stale:     []chainhash.Hash{hashA},
+			getResp: map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490,
+				LanePosition: lane.Pack(210, 3), TxInpoints: inpoints}},
+		}
+		store.getResp[parent] = &meta.Data{LanePosition: lane.Pack(9, 9)}
+
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
+		s := newSweepServer(t, &windowStore{fakeSweepStore: store, filed: map[chainhash.Hash]uint32{hashA: 490}})
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+
+		s.sweepCreatingTxs(context.Background(), 500)
+		require.Zero(t, ba.calls, "a record without its parents' positions is not announced")
+		require.Empty(t, store.unlocked)
+		require.Len(t, s.handOffs, 1)
+
+		// finalized and still locked, with its copy repaired
+		store.stale = nil
+		store.getResp[hashA] = &meta.Data{Locked: true, ParentLanePositions: copied}
+
+		s.sweepCreatingTxs(context.Background(), 501)
+		require.Equal(t, [][]uint64{copied}, ba.copies)
+		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+		require.Empty(t, s.handOffs)
+	})
+
+	answered := lane.Pack(211, 1)
+
+	t.Run("at lanes, the spends' position is kept for a later pass", func(t *testing.T) {
+		txA := oneOutputTx(1)
+		hashA := *txA.TxIDChainHash()
+
+		store := &fakeSweepStore{
+			NullStore:      ns,
+			stale:          []chainhash.Hash{hashA},
+			parentPosition: answered,
+			getResp: map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, LanePosition: lane.Pack(210, 3),
+				TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}, ParentLanePositions: copied}},
+		}
+		store.getResp[parent] = &meta.Data{LanePosition: lane.Pack(9, 9)}
+
+		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: -1}
+		s := newSweepServer(t, &windowStore{fakeSweepStore: store, filed: map[chainhash.Hash]uint32{hashA: 490}})
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+
+		s.sweepCreatingTxs(context.Background(), 500)
+		require.Len(t, s.handOffs, 1)
+
+		// finalized and still locked, the record's copy still the wrong one
+		store.stale = nil
+		store.getResp[hashA] = &meta.Data{Locked: true, ParentLanePositions: copied}
+		ba.failures, ba.copies = 0, nil
+
+		s.sweepCreatingTxs(context.Background(), 501)
+		require.Equal(t, [][]uint64{{answered}}, ba.copies)
+		require.Equal(t, []chainhash.Hash{hashA}, store.unlocked)
+		require.Empty(t, s.handOffs)
+	})
+
+	for name, tc := range map[string]struct {
+		migration settings.LaneMigration
+		position  uint64
+		noCopy    bool   // the record holds no copy of its parents' positions
+		answered  uint64 // the parent's position as the spend answers it
+		wantCopy  []uint64
+	}{
+		"a record that carries a position": {position: lane.Pack(210, 3)},
+		"a record that carries none":       {},
+		"at shadow no copy is sent":        {migration: settings.LaneMigrationShadow, position: lane.Pack(210, 3)},
+		"at lanes, the record's copy":      {migration: settings.LaneMigrationLanes, position: lane.Pack(210, 3), wantCopy: copied},
+		"at lanes, no copy, the spends' position": {migration: settings.LaneMigrationLanes, position: lane.Pack(210, 3), noCopy: true,
+			answered: answered, wantCopy: []uint64{answered}},
+		"at lanes, the spends' position over the copy": {migration: settings.LaneMigrationLanes, position: lane.Pack(210, 3),
+			answered: answered, wantCopy: []uint64{answered}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			txA := oneOutputTx(1)
 			hashA := *txA.TxIDChainHash()
 
+			record := &meta.Data{Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, LanePosition: tc.position,
+				TxInpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{parent}}, ParentLanePositions: copied}
+			if tc.noCopy {
+				record.ParentLanePositions = nil
+			}
+
 			store := &fakeSweepStore{
-				NullStore: ns,
-				stale:     []chainhash.Hash{hashA},
-				getResp:   map[chainhash.Hash]*meta.Data{hashA: {Creating: true, Attempt: sweepToken, Tx: txA, UnminedSince: 490, LanePosition: position}},
+				NullStore:      ns,
+				stale:          []chainhash.Hash{hashA},
+				getResp:        map[chainhash.Hash]*meta.Data{hashA: record},
+				parentReads:    map[chainhash.Hash]*meta.Data{parent: {LanePosition: lane.Pack(9, 9)}},
+				parentPosition: tc.answered,
 			}
 
 			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock(), failures: 1}
 
-			s := newSweepServer(t, store)
+			// at lanes the pass lists from the window, and reads the parents through it
+			store.getResp[parent] = store.parentReads[parent]
+			s := newSweepServer(t, &windowStore{fakeSweepStore: store, filed: map[chainhash.Hash]uint32{hashA: 490}})
+			s.settings.UtxoStore.LaneMigration = tc.migration
 			s.blockAssemblyClient = ba
 			s.sweepCreatingTxs(context.Background(), 500)
 
 			require.NotEmpty(t, ba.lanes, "the sweep announced the record")
 
-			for _, got := range ba.lanes {
-				require.Equal(t, position, got, "every attempt, the retry too, carries the record's position")
+			for i, got := range ba.lanes {
+				require.Equal(t, tc.position, got, "every attempt, the retry too, carries the record's position")
+				require.Equal(t, tc.wantCopy, ba.copies[i])
 			}
 		})
 	}
@@ -2058,22 +2159,32 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		// p4 is gone, so mined
 	}
 
+	// the record's copy of its parents' positions, and the parents themselves with every one of them.
+	// The announce takes the copy only, so the parents' own positions never stand in for it.
+	copied := []uint64{lane.Pack(6, 1), lane.Pack(6, 2), lane.Pack(6, 3), lane.Pack(6, 4)}
+	all := []uint64{posA, posB, posC, lane.Pack(3, 14)}
+	present := map[chainhash.Hash]*meta.Data{p1: unmined[p1], p2: unmined[p2], p3: unmined[p3], p4: {LanePosition: all[3]}}
+
 	cases := map[string]struct {
 		migration   settings.LaneMigration
 		reads       map[chainhash.Hash]*meta.Data
 		readErrs    map[chainhash.Hash]error
 		decorateErr error
+		copied      []uint64
 		want        []uint64
+		wantCopy    []uint64
 		announced   bool
 	}{
-		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, want: []uint64{posA, 0, posC, 0}, announced: true},
-		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, announced: true},
+		"at lanes":                               {migration: settings.LaneMigrationLanes, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, wantCopy: copied, announced: true},
+		"at lanes, no copy":                      {migration: settings.LaneMigrationLanes, reads: present},
+		"at lanes, a short copy":                 {migration: settings.LaneMigrationLanes, reads: present, copied: copied[:3]},
+		"at rows":                                {migration: settings.LaneMigrationRows, reads: unmined, copied: copied, want: []uint64{posA, 0, posC, 0}, announced: true},
+		"no parent unmined":                      {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p2: {LanePosition: posB}}, copied: copied, wantCopy: copied, announced: true},
 		"lane input not strict":                  {migration: settings.LaneMigrationShadow, reads: unmined, announced: true},
-		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}},
-		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed")},
-		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}},
-		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}},
+		"a parent cannot be read":                {migration: settings.LaneMigrationLanes, reads: unmined, readErrs: map[chainhash.Hash]error{p3: errors.NewStorageError("read timed out")}, copied: copied},
+		"the parents cannot be read":             {migration: settings.LaneMigrationLanes, decorateErr: errors.NewStorageError("batch failed"), copied: copied},
+		"an unmined parent has no lane position": {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: {UnminedSince: 90}}, copied: copied},
+		"a parent read returns no record":        {migration: settings.LaneMigrationLanes, reads: map[chainhash.Hash]*meta.Data{p1: nil}, copied: copied},
 	}
 
 	for name, tc := range cases {
@@ -2085,7 +2196,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			s.settings.UtxoStore.LaneMigration = tc.migration
 			s.blockAssemblyClient = ba
 
-			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}}
+			entry := handOff{hash: chainhash.Hash{0xc1}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{p1, p2, p3, p4}}, parentLanePositions: tc.copied}
 			done := s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second})
 
 			if !tc.announced {
@@ -2100,8 +2211,9 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			require.True(t, done)
 			require.Len(t, ba.parents, 2, "the announce and its retry")
 
-			for _, got := range ba.parents {
+			for i, got := range ba.parents {
 				require.Equal(t, tc.want, got)
+				require.Equal(t, tc.wantCopy, ba.copies[i])
 			}
 		})
 	}
@@ -2112,18 +2224,27 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 			parents[i] = chainhash.Hash{0xb0, byte(i), byte(i >> 8)}
 		}
 
-		first, last := parents[0], parents[len(parents)-1]
-		store := &fakeSweepStore{NullStore: ns, parentReads: map[chainhash.Hash]*meta.Data{
-			first: {UnminedSince: 90, LanePosition: posA},
-			last:  {UnminedSince: 90, LanePosition: posC},
-		}}
+		// the record's copy holds every one of them, however many there are
+		reads := make(map[chainhash.Hash]*meta.Data, len(parents))
+		all := make([]uint64, len(parents))
+
+		for i, parent := range parents {
+			all[i] = lane.Pack(8, uint64(i+1))
+			reads[parent] = &meta.Data{LanePosition: all[i]}
+		}
+
+		all[0], all[len(all)-1] = posA, posC
+		reads[parents[0]] = &meta.Data{UnminedSince: 90, LanePosition: posA}
+		reads[parents[len(parents)-1]] = &meta.Data{UnminedSince: 90, LanePosition: posC}
+
+		store := &fakeSweepStore{NullStore: ns, parentReads: reads}
 		ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
 
 		s := newSweepServer(t, store)
 		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 		s.blockAssemblyClient = ba
 
-		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}}
+		entry := handOff{hash: chainhash.Hash{0xc2}, stage: stageAnnounce, inpoints: subtree.TxInpoints{ParentTxHashes: parents}, parentLanePositions: all}
 		require.True(t, s.completeHandOff(context.Background(), 500, &entry, &handOffPass{sleepLeft: time.Second}))
 
 		require.LessOrEqual(t, store.largestDecorate, creatingListReadBatch, "the parents are read in bounded batches")
@@ -2132,6 +2253,7 @@ func TestSweepCreatingTxsAnnouncesTheLanePositionsOfItsUnminedParents(t *testing
 		want := make([]uint64, len(parents))
 		want[0], want[len(want)-1] = posA, posC
 		require.Equal(t, [][]uint64{want}, ba.parents, "each parent keeps its place across the batches")
+		require.Equal(t, [][]uint64{all}, ba.copies)
 
 		cancelled, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -2204,14 +2326,16 @@ type flakyBlockAssembly struct {
 	heights  []uint32
 	lanes    []uint64
 	parents  [][]uint64
+	copies   [][]uint64
 	onStore  func()
 }
 
-func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
+func (f *flakyBlockAssembly) Store(_ context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, parentPositions, unminedParents []uint64) (bool, error) {
 	f.calls++
 	f.heights = append(f.heights, validatedHeight)
 	f.lanes = append(f.lanes, lanePosition)
 	f.parents = append(f.parents, unminedParents)
+	f.copies = append(f.copies, parentPositions)
 
 	if f.onStore != nil {
 		f.onStore()
@@ -2980,8 +3104,47 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 			require.NoError(t, err)
 			require.ElementsMatch(t, page, stale, "precondition: the sweep's query selects the four records")
 
-			ba := blockassembly.NewMock()
-			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+			// At lanes the spends' answers are all the sweep can announce: the records lose their copies
+			// of their parents' positions. The first one's input is unspent again, so the sweep meets an
+			// input the list had spent and one it had not.
+			announced := make(map[uint64][]uint64, len(tentative))
+
+			if step == settings.LaneMigrationLanes {
+				positionOf := func(tx *bt.Tx) uint64 {
+					md, err := store.Get(ctx, tx.TxIDChainHash(), fields.LanePosition)
+					require.NoError(t, err)
+					require.True(t, lane.Valid(md.LanePosition))
+
+					return md.LanePosition
+				}
+
+				first, err := utxo.GetSpends(tentative[0])
+				require.NoError(t, err)
+				require.NoError(t, store.Unspend(ctx, first))
+
+				for i, tx := range tentative {
+					announced[positionOf(tx)] = []uint64{positionOf(list[i])}
+
+					spends, err := utxo.GetSpends(tx)
+					require.NoError(t, err)
+
+					resp, err := store.GetSpend(ctx, spends[0])
+					require.NoError(t, err)
+					require.Equal(t, i > 0, resp.SpendingData != nil, "precondition: the input of tx %d is spent", i+1)
+
+					key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+					require.NoError(t, err)
+
+					_, err = store.GetClient().Operate(nil, key, aerospike.PutOp(aerospike.NewBin(fields.ParentLanePositions.String(), nil)))
+					require.NoError(t, err)
+
+					md, err := store.Get(ctx, tx.TxIDChainHash(), fields.ParentLanePositions)
+					require.NoError(t, err)
+					require.Empty(t, md.ParentLanePositions, "precondition: tx %d holds no copy", i+1)
+				}
+			}
+
+			ba := &flakyBlockAssembly{Mock: blockassembly.NewMock()}
 
 			paged := &pagedStore{Store: store, page: page}
 			s := newSweepServer(t, paged)
@@ -3001,9 +3164,111 @@ func TestSweepCreatingTxsHealsAStalledListInOnePass(t *testing.T) {
 				require.False(t, md.Creating, "tx %d is final after one pass", i+1)
 			}
 
-			ba.AssertNumberOfCalls(t, "Store", len(tentative))
+			require.Equal(t, len(tentative), ba.calls)
+
+			if step == settings.LaneMigrationLanes {
+				got := make(map[uint64][]uint64, len(ba.lanes))
+				for i, position := range ba.lanes {
+					got[position] = ba.copies[i]
+				}
+
+				require.Equal(t, announced, got, "each is announced with its parent's own position")
+			}
 		})
 	}
+}
+
+// The sweep writes a record's list of its parents' positions before it finishes it, also through a
+// wrapped store, and leaves the record creating while it cannot.
+func TestSweepCreatingTxsWritesTheParentListBeforeItFinishes(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+		s.UtxoStore.NettedListWrite = true
+		s.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+	})
+	client := store.GetClient()
+
+	// While failing is set, every write of a parent list fails.
+	var failing atomic.Bool
+
+	failing.Store(true)
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		send := make([]aerospike.BatchRecordIfc, 0, len(records))
+
+		for _, record := range records {
+			write, ok := record.(*aerospike.BatchWrite)
+			if ok && len(write.Ops) == 1 && strings.Contains(fmt.Sprintf("%+v", *write.Ops[0]), fields.ParentLanePositions.String()) && failing.Load() {
+				write.Err = aerospike.ErrTimeout
+
+				continue
+			}
+
+			send = append(send, record)
+		}
+
+		if len(send) == 0 {
+			return nil
+		}
+
+		return client.BatchOperate(policy, send)
+	})
+
+	grand := bt.NewTx()
+	require.NoError(t, grand.From(fmt.Sprintf("%064x", 9103), 0, "51", 5_000_000))
+	require.NoError(t, grand.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 4_000_000))
+
+	_, err := store.Create(ctx, grand, 100)
+	require.NoError(t, err)
+
+	// The parent an earlier write stored: the list takes another position for it.
+	stored := lane.Pack(2, 101)
+	parent := chainSpending(t, grand)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(stored))
+	require.NoError(t, err)
+
+	child := chainSpending(t, parent)
+
+	results, err := utxo.DefaultSpendAndCreateMulti(ctx, store, utxo.UniformSpendAndCreateMultiWidths(8), []*bt.Tx{parent, child}, 990)
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+
+	read := func() (creating bool, list interface{}) {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		rec, err := client.Get(nil, key)
+		require.NoError(t, err)
+
+		_, creating = rec.Bins[fields.Creating.String()]
+
+		return creating, rec.Bins[fields.ParentLanePositions.String()]
+	}
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	// A pruner-only process has no lane position source, and writes the list all the same.
+	store.SetLanePositionSource(nil)
+
+	sweep := func() {
+		paged := &pagedStore{Store: store, page: []chainhash.Hash{*child.TxIDChainHash()}}
+		s := newSweepServer(t, utxologger.New(ctx, ulogger.NewErrorTestLogger(t), paged))
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		s.blockAssemblyClient = ba
+		s.sweepCreatingTxs(ctx, 1000)
+	}
+
+	sweep()
+
+	creating, _ := read()
+	require.True(t, creating, "the list could not be written")
+
+	failing.Store(false)
+	sweep()
+
+	creating, list := read()
+	require.False(t, creating)
+	require.Equal(t, []interface{}{int(lane.ToSigned(stored))}, list)
 }
 
 // A netted list finalizes its records together, so a child can be final while its parent's finalize

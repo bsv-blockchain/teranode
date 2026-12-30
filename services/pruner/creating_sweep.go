@@ -34,14 +34,17 @@ const (
 
 // handOff is a rolled-forward record whose hand-off to block assembly is not complete. stage is
 // the step that is still owed. validatedHeight is the value of the first attempt. lanePosition is
-// the lane position the record carries, or 0 when it has none.
+// the lane position the record carries, or 0 when it has none. parentLanePositions is its parents'
+// positions at utxostore_laneMigration lanes: what the roll-forward's spends answered, else the
+// record's copy of them, or nil.
 type handOff struct {
-	hash            chainhash.Hash
-	stage           handOffStage
-	fee, size       uint64
-	inpoints        subtree.TxInpoints
-	validatedHeight uint32
-	lanePosition    uint64
+	hash                chainhash.Hash
+	stage               handOffStage
+	fee, size           uint64
+	inpoints            subtree.TxInpoints
+	validatedHeight     uint32
+	lanePosition        uint64
+	parentLanePositions []uint64
 }
 
 // sweepCreatingTxs heals transactions abandoned in the create-first "creating" state. A
@@ -190,7 +193,14 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
-		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition)
+		txFields := []fields.FieldName{fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition}
+		// the record's copy of its parents' positions, which the hand-off gives block assembly when
+		// the spends below do not answer every one
+		if s.storesReorgFiles() {
+			txFields = append(txFields, fields.ParentLanePositions)
+		}
+
+		md, err = s.utxoStore.Get(ctx, &hash, txFields...)
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] get of the transaction of %s failed: %v", blockHeight, hash, err)
 			return nil
@@ -361,14 +371,24 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return nil
 		}
 
+		// The spends answer where each parent is. The record's copy, read before them, can be absent
+		// or name a position its parent never took.
+		parentPositions := md.ParentLanePositions
+		if s.storesReorgFiles() {
+			if answered := utxo.SpendLanePositions(md.Tx, rfSpends); answered != nil {
+				parentPositions = answered
+			}
+		}
+
 		entry := handOff{
-			hash:            hash,
-			stage:           stageAnnounce,
-			fee:             md.Fee,
-			size:            md.SizeInBytes,
-			inpoints:        md.TxInpoints,
-			validatedHeight: utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
-			lanePosition:    md.LanePosition,
+			hash:                hash,
+			stage:               stageAnnounce,
+			fee:                 md.Fee,
+			size:                md.SizeInBytes,
+			inpoints:            md.TxInpoints,
+			validatedHeight:     utxo.UnminedValidatedHeight(md.UnminedSince, blockHeight, s.settings.UtxoStore.UnminedTxRetention),
+			lanePosition:        md.LanePosition,
+			parentLanePositions: parentPositions,
 		}
 
 		if !s.completeHandOff(ctx, blockHeight, &entry, pass) {
@@ -807,8 +827,21 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 			return false
 		}
 
+		var parents []uint64
+
+		if s.storesReorgFiles() {
+			parents = e.parentLanePositions
+
+			if !(lane.TxPositions{Parents: parents}).HasParents(len(e.inpoints.ParentTxHashes)) {
+				s.logger.Warnf("[pruner][creating-sweep][%d] %s has no lane position for each of its parents in its record, leaving it locked for a later pass", blockHeight, e.hash)
+				prunerCreatingSweepFailures.Inc()
+
+				return false
+			}
+		}
+
 		err := s.retryHandOff(ctx, pass, func() error {
-			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition, unminedParents)
+			_, storeErr := s.blockAssemblyClient.Store(ctx, &e.hash, e.fee, e.size, e.inpoints, e.validatedHeight, e.lanePosition, parents, unminedParents)
 
 			return storeErr
 		})
@@ -841,6 +874,12 @@ func (s *Server) completeHandOff(ctx context.Context, blockHeight uint32, e *han
 	}
 
 	return true
+}
+
+// storesReorgFiles reports whether block assembly is handed each parent's lane position, at
+// utxostore_laneMigration lanes.
+func (s *Server) storesReorgFiles() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
 // unminedParentLanePositions is what the validator hands block assembly for its running cap
@@ -975,7 +1014,17 @@ func (s *Server) drainHandOffs(ctx context.Context, blockHeight uint32, pass *ha
 // failed on the pages leaves the master unlocked. An entry at the unlock stage is therefore not
 // finished by an unlocked master: its unlock runs again, which is idempotent and covers the pages.
 func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handOff, pass *handOffPass) bool {
-	md, err := s.utxoStore.Get(ctx, &e.hash, fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs)
+	read := []fields.FieldName{fields.Locked, fields.Creating, fields.Conflicting, fields.BlockIDs}
+
+	// an announce still owed whose entry does not hold a position for each parent takes the record's
+	// copy as it is now: the copy the entry was queued with may be the one the announce was refused for
+	rereadParents := s.storesReorgFiles() && e.stage == stageAnnounce &&
+		!(lane.TxPositions{Parents: e.parentLanePositions}).HasParents(len(e.inpoints.ParentTxHashes))
+	if rereadParents {
+		read = append(read, fields.ParentLanePositions)
+	}
+
+	md, err := s.utxoStore.Get(ctx, &e.hash, read...)
 
 	switch {
 	case err != nil && errors.Is(err, errors.ErrTxNotFound):
@@ -1002,6 +1051,10 @@ func (s *Server) resumeHandOff(ctx context.Context, blockHeight uint32, e *handO
 
 	if s.blockAssemblyClient == nil {
 		return true
+	}
+
+	if rereadParents {
+		e.parentLanePositions = md.ParentLanePositions
 	}
 
 	if !s.completeHandOff(ctx, blockHeight, e, pass) {

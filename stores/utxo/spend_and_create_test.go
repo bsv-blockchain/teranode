@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1980,6 +1981,138 @@ func twoInputTx() *bt.Tx {
 	tx.Inputs = append(tx.Inputs, &bt.Input{}, &bt.Input{})
 
 	return tx
+}
+
+var _ CreatingParentLanesWriter = (*listingRollForwarder)(nil)
+
+// listingRollForwarder is a fakeRollForwarder whose store writes records' lists of their parents'
+// positions, at lanes when strict.
+type listingRollForwarder struct {
+	*fakeRollForwarder
+	strict    bool
+	writeErr  error
+	positions map[chainhash.Hash]uint64 // the own positions of the parents there are
+	stored    StoredListLanes
+	written   [][]uint64
+}
+
+func (l *listingRollForwarder) LaneStrict() bool                { return l.strict }
+func (l *listingRollForwarder) ParentLaneListsOn() bool         { return true }
+func (l *listingRollForwarder) CountParentLaneListFailures(int) {}
+
+func (l *listingRollForwarder) ReadLanePositions(_ context.Context, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	found := make(map[chainhash.Hash]uint64, len(txids))
+
+	for _, txid := range txids {
+		if position, ok := l.positions[txid]; ok {
+			found[txid] = position
+		}
+	}
+
+	return found, nil
+}
+
+func (l *listingRollForwarder) ReadListLanes(context.Context, []chainhash.Hash) ([]StoredListLanes, error) {
+	return []StoredListLanes{l.stored}, nil
+}
+
+func (l *listingRollForwarder) WriteCreatingParentLanePositions(_ context.Context, txids []chainhash.Hash, _ [][]byte, parents [][]uint64) []error {
+	l.callSeq = append(l.callSeq, "list")
+	l.written = append(l.written, parents...)
+
+	errs := make([]error, len(txids))
+	for i := range errs {
+		errs[i] = l.writeErr
+	}
+
+	return errs
+}
+
+// Every roll-forward writes the record's list of its parents' positions before it finalizes it. At
+// lanes a record whose list it cannot write stays creating.
+func TestRollForwardWritesTheParentListBeforeTheFinalize(t *testing.T) {
+	tx := scriptedTwoInputTx(t)
+	parents := distinctParents(tx)
+	first, second := lane.Pack(7, 1), lane.Pack(7, 2)
+	both := map[chainhash.Hash]uint64{parents[0]: first, parents[1]: second}
+	oneGone := map[chainhash.Hash]uint64{parents[0]: first}
+	want := []uint64{first, second}
+	attempt := []byte{1}
+
+	answered := func() []*Spend { return []*Spend{{ParentLanePosition: first}, {ParentLanePosition: second}} }
+	begun := meta.Data{Creating: true, Finalizing: true, Attempt: attempt}
+	locked := errors.NewUtxoError("spend failed", errors.ErrTxLocked)
+	taken := errors.NewUtxoError("spend failed", errors.ErrSpent)
+
+	for _, tc := range []struct {
+		name      string
+		spends    []*Spend
+		spendErr  error
+		existing  meta.Data
+		positions map[chainhash.Hash]uint64
+		stored    StoredListLanes
+		lenient   bool
+		writeErr  error
+		written   []uint64
+		finalized bool
+	}{
+		{name: "the re-spend answers the positions", spends: answered(), written: want, finalized: true},
+		{
+			name: "a refused re-spend whose finalize had begun reads the parents", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: both, written: want, finalized: true,
+		},
+		{
+			name: "a record completed as conflicting reads the parents", spends: []*Spend{{}, {Err: errors.ErrSpent}},
+			spendErr: taken, existing: begun, positions: both, written: want, finalized: true,
+		},
+		{
+			name: "a gone parent's entry comes from the stored list", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: oneGone,
+			stored:  StoredListLanes{Parents: []uint64{lane.Pack(7, 9), second}, Read: true},
+			written: want, finalized: true,
+		},
+		{
+			name: "a gone parent and no whole stored list", spends: []*Spend{{}, {Err: errors.ErrTxLocked}},
+			spendErr: locked, existing: begun, positions: oneGone,
+		},
+		{name: "the write fails", spends: answered(), writeErr: errors.NewStorageError("refused"), written: want},
+		{
+			name: "a record completed as conflicting whose list write fails", spends: []*Spend{{}, {Err: errors.ErrSpent}},
+			spendErr: taken, existing: begun, positions: both, writeErr: errors.NewStorageError("refused"), written: want,
+		},
+		{name: "the write fails at shadow", spends: answered(), lenient: true, writeErr: errors.NewStorageError("refused"), written: want, finalized: true},
+		{name: "a parent without a position at shadow", spends: []*Spend{{}, {}}, lenient: true, finalized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &listingRollForwarder{
+				fakeRollForwarder: &fakeRollForwarder{spends: tc.spends, spendErr: tc.spendErr, existing: tc.existing},
+				strict:            !tc.lenient, writeErr: tc.writeErr, positions: tc.positions, stored: tc.stored,
+			}
+
+			_, _, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, attempt, 100)
+
+			if tc.written == nil {
+				require.Empty(t, f.written)
+			} else {
+				require.Equal(t, [][]uint64{tc.written}, f.written)
+			}
+
+			if !tc.finalized {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+				require.False(t, errors.IsContextError(err))
+				require.Zero(t, f.finalizeCalls, "the record stays creating")
+				require.Equal(t, 1, f.unleaseCalls)
+
+				return
+			}
+
+			require.Equal(t, 1, f.finalizeCalls)
+
+			if tc.written != nil {
+				require.Less(t, slices.Index(f.callSeq, "list"), slices.Index(f.callSeq, "finalize"))
+			}
+		})
+	}
 }
 
 // TestRollForwardCreating pins the fail-closed contract every roll-forward site
@@ -4352,6 +4485,87 @@ func TestSequentialSpendAndCreateCopiesTheParentsPositionsFromItsSpends(t *testi
 	}
 }
 
+// listingSpenderStore is a laneSpenderStore at lanes that keeps records' parent lists and whose
+// read of the parents' positions fails with readErr.
+type listingSpenderStore struct {
+	laneSpenderStore
+	readErr      error
+	writeErr     error
+	listFailures int
+}
+
+func (l *listingSpenderStore) LaneStrict() bool                  { return true }
+func (l *listingSpenderStore) ParentLaneListsOn() bool           { return true }
+func (l *listingSpenderStore) CountParentLaneListFailures(n int) { l.listFailures += n }
+
+func (l *listingSpenderStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	return nil, l.readErr
+}
+
+func (l *listingSpenderStore) WriteCreatingParentLanePositions(_ context.Context, txids []chainhash.Hash, _ [][]byte, _ [][]uint64) []error {
+	errs := make([]error, len(txids))
+	for i := range errs {
+		errs[i] = l.writeErr
+	}
+
+	return errs
+}
+
+// A create-first list write runs on a context of its own, so one that ran out of it is retryable.
+// Every other error keeps what callers read in it.
+func TestSequentialSpendAndCreateCreateFirstListWriteError(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+
+	for _, tc := range []struct {
+		name          string
+		writeErr      error
+		parentMissing bool
+	}{
+		{name: "the write ran out of time", writeErr: errors.NewStorageError("write", context.DeadlineExceeded)},
+		{name: "a lane refusal is passed on", writeErr: NewLaneParentMissingError(&parent, 0), parentMissing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &listingSpenderStore{writeErr: tc.writeErr}
+			f.spends = []*Spend{{TxID: &parent, ParentLanePosition: lane.Pack(3, 2)}}
+			f.createMeta = &meta.Data{Attempt: []byte{1}}
+			f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f,
+				childOf(t, []chainhash.Hash{parent}, []uint32{0}), 100, true)
+			require.Error(t, err)
+
+			if !tc.parentMissing {
+				require.True(t, errors.IsRetryableError(err), "%v", err)
+			}
+
+			require.False(t, errors.IsContextError(err), "%v", err)
+			require.Equal(t, tc.parentMissing, IsLaneParentMissing(err), "%v", err)
+			require.Zero(t, f.finalizeCalls, "the record stays creating")
+		})
+	}
+}
+
+// A spend-first create at lanes that cannot read a parent writes no record and keeps its spends,
+// because the transaction may already be stored and own them.
+func TestSequentialSpendAndCreateKeepsItsSpendsWhenAParentCannotBeRead(t *testing.T) {
+	parent := chainhash.Hash{0xa}
+	tx := childOf(t, []chainhash.Hash{parent}, []uint32{0})
+
+	f := &listingSpenderStore{readErr: errors.NewStorageError("refused")}
+	f.spends = []*Spend{{TxID: &parent}}
+	f.createMeta = &meta.Data{}
+	f.SetLanePositionSource(fixedLanePosition(lane.Pack(3, 9)))
+
+	_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, tx, 100, false,
+		WithProposedLanePosition(lane.Pack(3, 1)), WithProposedParentLanePositions([]uint64{lane.Pack(3, 2)}))
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.True(t, IsCreateOutcomeUnknown(err), "%v", err)
+	require.Len(t, spends, 1, "the live spends are returned")
+	require.Zero(t, f.createCalls)
+	require.Zero(t, f.unspendCalls)
+	require.Equal(t, 1, f.listFailures)
+}
+
 // endConflicting leaves the text of a failed finalize out of the error it returns, for the same
 // reason its mark branch does: the retry predicate reads a context error in the text and would
 // classify a timeout of the finalize's own bound as not retryable, so the pass would not repeat.
@@ -4397,8 +4611,8 @@ type positionedRollForwarder struct {
 	readErr  error
 }
 
-func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
-	return p.position, nil, p.readErr
+func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, OwedSlotMoves, error) {
+	return p.position, OwedSlotMoves{}, p.readErr
 }
 
 // Every roll-forward re-spends at the position the record holds and moves a slot that another spend
@@ -4564,10 +4778,12 @@ type adoptingStore struct {
 	// readErr fails every ReadRecordLanes.
 	readErr error
 	// recordOwed is the slot moves the record lists as owed, which ReadRecordLanes answers.
-	recordOwed []uint32
+	recordOwed OwedSlotMoves
 	reads      int
-	// settled are the inputs each settle removed, and settledAt the position it named.
-	settled   [][]uint32
+	// refused is a rewrite that lands nothing and fails nothing, as a filtered write does.
+	refused bool
+	// settled is what each settle named, and settledAt the position it named.
+	settled   []OwedSlotMoves
 	settledAt []uint64
 	// calls are the store calls in order: create, rewrite, read, settle.
 	calls []string
@@ -4579,21 +4795,21 @@ func (a *adoptingStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return a.fakeSequentialStore.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) error {
+func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) (bool, error) {
 	a.calls = append(a.calls, "rewrite")
 	a.rewrites = append(a.rewrites, rewrites)
 	a.rewrittenTo = append(a.rewrittenTo, rewrites[0].To)
 	a.rewriteCtxErrs = append(a.rewriteCtxErrs, ctx.Err())
 
-	return a.rewriteErr
+	return a.rewriteErr == nil && !a.refused, a.rewriteErr
 }
 
-func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
+func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, OwedSlotMoves, error) {
 	a.calls = append(a.calls, "read")
 	a.reads++
 
 	if a.readErr != nil {
-		return lane.None, nil, a.readErr
+		return lane.None, OwedSlotMoves{}, a.readErr
 	}
 
 	if len(a.recordPositions) > 0 {
@@ -4606,9 +4822,9 @@ func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint6
 	return a.recordPosition, a.recordOwed, nil
 }
 
-func (a *adoptingStore) SettleSlotLaneMoves(_ context.Context, _ *chainhash.Hash, position uint64, inputs []uint32) error {
+func (a *adoptingStore) SettleSlotLaneMoves(_ context.Context, _ *chainhash.Hash, position uint64, moved OwedSlotMoves) error {
 	a.calls = append(a.calls, "settle")
-	a.settled = append(a.settled, inputs)
+	a.settled = append(a.settled, moved)
 	a.settledAt = append(a.settledAt, position)
 
 	return nil
@@ -4668,7 +4884,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []SlotLaneRewrite{{Spend: second, From: proposed, To: other}}, a.rewrites[0])
 		require.Equal(t, &[]uint32{1}, a.createOptions.SlotMovesOwed, "the create records the move it leaves")
 		require.Equal(t, []string{"create", "rewrite", "settle"}, a.calls, "the rewrite never holds the create, and its move is settled after it")
-		require.Equal(t, [][]uint32{{1}}, a.settled)
+		require.Equal(t, []OwedSlotMoves{{All: true, Inputs: []uint32{1}}}, a.settled)
 		require.Equal(t, []uint64{other}, a.settledAt)
 		require.Zero(t, a.reads, "the create wrote the record, so nothing is read")
 		require.Equal(t, burned+1, burnCount("adopttest", LaneBurnAdopted, CallerUnknown), "the proposal burns as adopted")
@@ -4878,33 +5094,71 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		a := newStore(t, held(other), fresh())
 		a.createErr = errors.NewTxExistsError("exists")
 		a.recordPosition = record
-		a.recordOwed = []uint32{0, 1}
+		a.recordOwed = OwedSlotMoves{Inputs: []uint32{0, 1}}
 
 		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "rewrite", "settle"}, a.calls)
-		require.Equal(t, [][]uint32{{0}}, a.settled, "only the input whose repeat answered its slot")
+		require.Equal(t, []OwedSlotMoves{{Inputs: []uint32{0}}}, a.settled, "only the input whose repeat answered its slot")
 		require.Equal(t, []uint64{record}, a.settledAt)
 
 		b := newStore(t, held(record), held(record))
 		b.createErr = errors.NewTxExistsError("exists")
 		b.recordPosition = record
-		b.recordOwed = []uint32{1}
+		b.recordOwed = OwedSlotMoves{Inputs: []uint32{1}}
 
 		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, b, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "settle"}, b.calls, "a slot already moved is settled with nothing to send")
-		require.Equal(t, [][]uint32{{1}}, b.settled)
+		require.Equal(t, []OwedSlotMoves{{Inputs: []uint32{1}}}, b.settled)
 
 		c := newStore(t, held(other), held(other))
 		c.createErr = errors.NewTxExistsError("exists")
 		c.recordPosition = record
-		c.recordOwed = []uint32{0, 1}
+		c.recordOwed = OwedSlotMoves{Inputs: []uint32{0, 1}}
 		c.rewriteErr = errors.NewStorageError("down")
 
 		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, c, tx, 100, false)
 		require.ErrorIs(t, err, errors.ErrTxExists)
 		require.Equal(t, []string{"create", "read", "rewrite"}, c.calls, "a failed move settles nothing")
+	})
+
+	// A record that owes every input is settled only when every input answered, and a refused move is
+	// still owed, listed by its index or not.
+	t.Run("an existing record that owes every move", func(t *testing.T) {
+		all := OwedSlotMoves{All: true}
+		listed := OwedSlotMoves{Inputs: []uint32{0, 1}}
+
+		for name, tc := range map[string]struct {
+			spends  []*Spend
+			owed    OwedSlotMoves
+			refused bool
+			want    []OwedSlotMoves
+		}{
+			"every input answered":   {spends: []*Spend{held(record), held(other)}, owed: all, want: []OwedSlotMoves{{All: true, Inputs: []uint32{0, 1}}}},
+			"one input not answered": {spends: []*Spend{held(other), fresh()}, owed: all},
+			"a move refused":         {spends: []*Spend{held(record), held(other)}, owed: all, refused: true},
+			"a listed move refused":  {spends: []*Spend{held(record), held(other)}, owed: listed, refused: true},
+		} {
+			a := newStore(t, tc.spends...)
+			a.createErr = errors.NewTxExistsError("exists")
+			a.recordPosition = record
+			a.recordOwed = tc.owed
+			a.refused = tc.refused
+
+			_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
+			require.ErrorIs(t, err, errors.ErrTxExists, name)
+			require.Equal(t, tc.want, a.settled, name)
+		}
+	})
+
+	t.Run("a create whose own move is refused settles nothing", func(t *testing.T) {
+		a := newStore(t, held(other), fresh())
+		a.refused = true
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false)
+		require.NoError(t, err)
+		require.Empty(t, a.settled)
 	})
 
 	// A taken proposal the spends carried into the parents' slots never goes back for reuse, adopted

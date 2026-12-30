@@ -1,13 +1,18 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index d438e5d..47e0029 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -491,7 +491,7 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
- 	for i := range plan.d1Nodes {
- 		var d1Position uint64
- 		if d1Positions != nil {
--			d1Position = d1Positions[i]
-+			d1Position = 0 // mutant: D1 goes into the map without the position the store holds
+@@ -548,13 +548,13 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
  		}
- 
- 		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
+ 	}
+
+ 	for i := range plan.d1Nodes {
+ 		var held lane.TxPositions
+ 		if d1Positions != nil {
+-			held = d1Positions[i]
++			held = lane.TxPositions{} // mutant: D1 goes into the map without the positions its file or the store holds
+ 		}
+
+ 		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], held); !inserted {
+ 			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
+ 		}
+ 	}

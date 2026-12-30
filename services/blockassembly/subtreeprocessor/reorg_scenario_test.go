@@ -1007,7 +1007,7 @@ func TestReorgScenario_SlowPathDropsStrandedLostChildOfAParentThatIsNotEmitted(t
 
 			block := &model.Block{Header: prevBlockHeader, Subtrees: []*chainhash.Hash{st.RootHash()}}
 
-			_, _, err = stp.moveBackBlockBulkBuild(t.Context(), block, true, nil, previous, [][]subtreepkg.Node{st.Nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil)
+			_, _, err = stp.moveBackBlockBulkBuild(t.Context(), block, true, nil, previous, [][]subtreepkg.Node{st.Nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil, nil)
 			require.NoError(t, err)
 
 			require.Empty(t, txHashes(assemblyNodes(stp)), "X is not emitted, so neither are C and D")

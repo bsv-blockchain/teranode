@@ -147,7 +147,7 @@ func TestMoveBackBulkBuild_ReadsThePendingNodesInPlace(t *testing.T) {
 		runtime.ReadMemStats(&before)
 
 		_, _, err := stp.moveBackBlockBulkBuild(context.Background(), block, true, chained, current,
-			[][]subtreepkg.Node{nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil)
+			[][]subtreepkg.Node{nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil, nil)
 		require.NoError(t, err)
 
 		runtime.ReadMemStats(&after)
@@ -332,7 +332,7 @@ func BenchmarkReorgMoveBackBuild(b *testing.B) {
 					err = stp.moveBackBuildBeforePR9(context.Background(), nodes, inpoints, chained, current, size)
 				} else {
 					_, _, err = stp.moveBackBlockBulkBuild(context.Background(), &model.Block{Header: model.GenesisBlockHeader}, true, chained, current,
-						[][]subtreepkg.Node{nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil)
+						[][]subtreepkg.Node{nodes}, [][]subtreepkg.TxInpoints{inpoints}, nil, nil)
 				}
 
 				b.StopTimer()

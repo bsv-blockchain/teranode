@@ -32,6 +32,12 @@ func (m LaneMigration) StopsMinedWrites() bool {
 	return m == LaneMigrationLanes
 }
 
+// StoresReorgFiles reports whether each subtree is stored with the files block assembly undoes a
+// block from in a reorg, at this step: lanes only. An unknown value does not.
+func (m LaneMigration) StoresReorgFiles() bool {
+	return m == LaneMigrationLanes
+}
+
 // Stamps reports whether new records carry lane positions at this step: shadow and every later one.
 func (m LaneMigration) Stamps() bool {
 	switch m {
@@ -121,6 +127,13 @@ func (s *Settings) CheckLaneCap() error {
 	}
 
 	return nil
+}
+
+// SubtreeMetaStored reports whether subtrees are stored with their meta file: when
+// blockassembly_storeTxInpointsForSubtreeMeta is on, and at utxostore_laneMigration lanes with it
+// off, where a reorg reads it.
+func (s *Settings) SubtreeMetaStored() bool {
+	return s.BlockAssembly.StoreTxInpointsForSubtreeMeta || s.UtxoStore.LaneMigration.StoresReorgFiles()
 }
 
 // CheckLaneLease refuses lease timings that would let two processes hand out positions in one lane

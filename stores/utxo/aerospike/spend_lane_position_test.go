@@ -66,7 +66,7 @@ func TestValidParentLanes(t *testing.T) {
 }
 
 // Owed slot moves go on the master beside a record's own position, and only there: a create with no
-// position of its own has nowhere for its slots to move to, and a list over the bound is left off.
+// position of its own has nowhere for its slots to move to, and a list over the bound is [-1].
 func TestSlotMovesOwedBin(t *testing.T) {
 	owed := []uint32{1, 7}
 
@@ -75,21 +75,25 @@ func TestSlotMovesOwedBin(t *testing.T) {
 	require.Len(t, bins[0], 1)
 	require.Equal(t, fields.SlotMovesOwed.String(), bins[0][0].Name)
 	require.EqualValues(t, []int{1, 7}, bins[0][0].Value.GetObject(), "one integer per input")
-	require.Equal(t, owed, decodeSlotMovesOwed([]interface{}{1, 7}), "as the server returns it")
-	require.Nil(t, decodeSlotMovesOwed([]interface{}{1, -1}), "a malformed list is none")
-	require.Nil(t, decodeSlotMovesOwed(nil))
+	require.Equal(t, utxo.OwedSlotMoves{Inputs: owed}, decodeSlotMovesOwed([]interface{}{1, 7}), "as the server returns it")
+	require.True(t, decodeSlotMovesOwed([]interface{}{1, -1}).None(), "a malformed list is none")
+	require.True(t, decodeSlotMovesOwed(nil).None())
 	require.Empty(t, bins[1], "never on a page")
 
 	require.Nil(t, newBatchStoreLanes(lane.None, nil, &owed), "no position, no lanes")
-	require.Nil(t, newBatchStoreLanes(lane.None, []uint64{lane.Pack(1, 1)}, &owed).owed, "no position of its own, no debt")
-	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, nil).owed)
+	require.True(t, newBatchStoreLanes(lane.None, []uint64{lane.Pack(1, 1)}, &owed).owed.None(), "no position of its own, no debt")
+	require.True(t, newBatchStoreLanes(lane.Pack(3, 3), nil, nil).owed.None())
 
 	old := maxSlotMovesOwed
 	maxSlotMovesOwed = 1
 
 	t.Cleanup(func() { maxSlotMovesOwed = old })
 
-	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, &owed).owed, "over the bound, left off")
+	bins, err = withParentLanes([][]*aerospike.Bin{{}}, &BatchStoreItem{lanes: newBatchStoreLanes(lane.Pack(3, 3), nil, &owed)})
+	require.NoError(t, err)
+	require.Len(t, bins[0], 1)
+	require.EqualValues(t, []int{-1}, bins[0][0].Value.GetObject(), "over the bound, every input is owed")
+	require.Equal(t, utxo.OwedSlotMoves{All: true}, decodeSlotMovesOwed([]interface{}{-1}), "as the server returns it")
 
 	require.NotNil(t, (&Store{}).prunerOptions().MoveOwedSlots, "the pruner gets the repair of owed moves")
 }

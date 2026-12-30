@@ -486,7 +486,7 @@ func BenchmarkFilterTxEra(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				batch.nodes, batch.txInpoints, batch.validatedHeights, batch.positions = nodes, inpoints, nil, positions
+				batch.nodes, batch.txInpoints, batch.validatedHeights, batch.positions = nodes, inpoints, nil, ownOnly(positions)
 				stp.filterTxEra([]*TxBatch{batch})
 			}
 		})

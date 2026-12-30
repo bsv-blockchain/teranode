@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -854,6 +855,8 @@ func (v *Server) validateTransaction(ctx context.Context, req *validator_api.Val
 		// Bytes does not carry the lane position, so it goes beside it: subtree validation puts it
 		// in the subtree's lane bitmaps at utxostore_laneMigration shadow.
 		LanePosition: txMetaData.LanePosition,
+		// Nor the parents' positions, which the validator sets only at lanes.
+		ParentLanePositions: txMetaData.ParentLanePositions,
 	}, nil
 }
 
@@ -899,6 +902,7 @@ func (v *Server) ValidateTransactionBatch(ctx context.Context, req *validator_ap
 	// we create a slice for all transactions we just batched, in the same order as we got them
 	metaData := make([][]byte, len(req.GetTransactions()))
 	lanePositions := make([]uint64, len(req.GetTransactions()))
+	parentPositions := make([][]uint64, len(req.GetTransactions()))
 	errReasons := make([]*errors.TError, len(req.GetTransactions()))
 
 	for idx, reqItem := range req.GetTransactions() {
@@ -911,6 +915,7 @@ func (v *Server) ValidateTransactionBatch(ctx context.Context, req *validator_ap
 			// empty metadata at this index, with the error recorded alongside it.
 			metaData[idx] = validatorResponse.GetMetadata()
 			lanePositions[idx] = validatorResponse.GetLanePosition()
+			parentPositions[idx] = validatorResponse.GetParentLanePositions()
 			errReasons[idx] = errors.Wrap(err)
 
 			// Never return an error because we don't want to cancel the context for other transactions in the batch.
@@ -921,14 +926,27 @@ func (v *Server) ValidateTransactionBatch(ctx context.Context, req *validator_ap
 	// wait for all transactions to be validated, never returns error
 	_ = g.Wait()
 
-	return &validator_api.ValidateTransactionBatchResponse{
+	response := &validator_api.ValidateTransactionBatchResponse{
 		// Valid is always true at the batch level by design — callers must
 		// inspect per-item Errors. The field is retained for wire compatibility.
 		Valid:         true,
 		Errors:        errReasons,
 		Metadata:      metaData,
 		LanePositions: lanePositions,
-	}, nil
+	}
+
+	// The parents' positions go as one list and each transaction's count of them; neither field is
+	// set when no transaction has any, as below utxostore_laneMigration lanes.
+	if flat := slices.Concat(parentPositions...); len(flat) > 0 {
+		response.ParentLanePositions = flat
+		response.ParentLanePositionCounts = make([]uint32, len(parentPositions))
+
+		for i, positions := range parentPositions {
+			response.ParentLanePositionCounts[i] = uint32(len(positions)) // nolint:gosec // one transaction's parents
+		}
+	}
+
+	return response, nil
 }
 
 // GetBlockHeight implements the gRPC endpoint for retrieving the current blockchain height.

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -722,7 +724,7 @@ func TestFileSource_ChecksHeaderCount(t *testing.T) {
 
 	require.NoError(t, os.Truncate(s.runs[0], runHeaderSize))
 
-	fs, err := openFileSource(s.runs[0], false, false)
+	fs, err := openFileSource(s.runs[0], Options{})
 	require.NoError(t, err)
 
 	defer fs.close()
@@ -751,7 +753,7 @@ func TestFileSource_RejectsRecordsBeyondHeaderCount(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	fs, err := openFileSource(s.runs[0], false, false)
+	fs, err := openFileSource(s.runs[0], Options{})
 	require.NoError(t, err)
 
 	defer fs.close()
@@ -852,8 +854,8 @@ func TestSorter_SpillsOnBytesWithLargeInpoints(t *testing.T) {
 	requireOrder(t, in, out, true)
 }
 
-// TestSorter_CarriesLanePositions: WithPositions, each tx comes out with the lane position it went
-// in with, from memory and from spilled runs, and without it every tx comes out with none.
+// TestSorter_CarriesLanePositions: each tx comes out with the own and parents' lane positions it went
+// in with, from memory and from spilled runs, and with neither option it comes out with none.
 func TestSorter_CarriesLanePositions(t *testing.T) {
 	positionOf := func(i int) uint64 {
 		if i%5 == 0 {
@@ -863,19 +865,30 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 		return uint64(i)<<8 | 0xff
 	}
 
+	parentsOf := func(i int) []uint64 {
+		if i%7 == 0 {
+			return nil // a tx without parents
+		}
+
+		return []uint64{positionOf(i) + 1, positionOf(i) + 2}[:1+i%2]
+	}
+
 	for _, tc := range []struct {
 		name          string
 		dirs          bool
 		withPositions bool
+		withParents   bool
 	}{
-		{"in memory", false, true},
-		{"spilled", true, true},
-		{"without positions", true, false},
+		{"in memory", false, true, false},
+		{"spilled", true, true, false},
+		{"without positions", true, false, false},
+		{"in memory with parents", false, true, true},
+		{"spilled with parents", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := makeInputs(20_000, true)
 
-			opts := Options{BufferRecords: 1 << 30, WithInpoints: true, WithPositions: tc.withPositions}
+			opts := Options{BufferRecords: 1 << 30, WithInpoints: true, WithPositions: tc.withPositions, WithParentPositions: tc.withParents}
 			if tc.dirs {
 				opts.Dirs = []string{t.TempDir()}
 				opts.BufferRecords = 3_000
@@ -887,12 +900,16 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 			defer func() { _ = s.Close() }()
 
 			byHash := make(map[chainhash.Hash]uint64, len(in))
+			parentsByHash := make(map[chainhash.Hash][]uint64, len(in))
 			heightByHash := make(map[chainhash.Hash]uint32, len(in)) // the validated height travels beside the position
 
 			for i := range in {
 				inpoints := in[i].inpoints
-				require.NoError(t, s.AddAt(in[i].createdAt, in[i].node, &inpoints, uint32(i+1), positionOf(i))) //nolint:gosec // small test index
+				require.NoError(t, s.AddAt(in[i].createdAt, in[i].node, &inpoints, uint32(i+1), lane.TxPositions{Own: positionOf(i), Parents: parentsOf(i)})) //nolint:gosec // small test index
 				byHash[in[i].node.Hash] = positionOf(i)
+				if tc.withParents {
+					parentsByHash[in[i].node.Hash] = parentsOf(i)
+				}
 				heightByHash[in[i].node.Hash] = uint32(i + 1) //nolint:gosec // small test index
 			}
 
@@ -905,6 +922,7 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 				}
 
 				require.Equal(t, want, tx.LanePosition, "scanned tx %s", tx.Hash)
+				require.Equal(t, parentsByHash[tx.Hash], tx.ParentLanePositions, "scanned tx %s", tx.Hash)
 
 				scanned++
 
@@ -913,6 +931,7 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 			require.Equal(t, len(in), scanned)
 
 			drainedCount := 0
+			kept := make(map[chainhash.Hash][]uint64, len(in))
 
 			require.NoError(t, s.Drain(context.Background(), 1_000, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
 				for k, tx := range batch {
@@ -924,6 +943,7 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 					}
 
 					require.Equal(t, want, tx.LanePosition, "tx %s", tx.Hash)
+					kept[tx.Hash] = tx.ParentLanePositions
 				}
 
 				drainedCount += len(batch)
@@ -932,30 +952,42 @@ func TestSorter_CarriesLanePositions(t *testing.T) {
 			}))
 
 			require.Equal(t, len(in), drainedCount)
+
+			// read after the drain, so a slice the sorter reused would show
+			for hash, got := range kept {
+				require.Equal(t, parentsByHash[hash], got, "tx %s", hash)
+			}
 		})
 	}
 }
 
 // A run cut short inside a record's lane position fails the drain, as one cut anywhere else does.
 func TestSorter_TruncatedRunWithPositions(t *testing.T) {
-	dir := t.TempDir()
-	in := makeInputs(3000, false)
+	for _, withParents := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parents=%t", withParents), func(t *testing.T) {
+			dir := t.TempDir()
+			in := makeInputs(3000, false)
 
-	s, err := New(Options{Dirs: []string{dir}, BufferRecords: 1000, WithPositions: true})
-	require.NoError(t, err)
+			s, err := New(Options{Dirs: []string{dir}, BufferRecords: 1000, WithPositions: true, WithParentPositions: withParents})
+			require.NoError(t, err)
 
-	defer s.Close()
+			defer s.Close()
 
-	addAll(t, s, in, false)
-	require.NoError(t, s.waitSpill())
-	require.NotEmpty(t, s.runs)
+			for i := range in {
+				require.NoError(t, s.AddAt(in[i].createdAt, in[i].node, nil, 0, lane.TxPositions{Own: 1, Parents: []uint64{2, 3}}))
+			}
 
-	info, err := os.Stat(s.runs[0])
-	require.NoError(t, err)
-	require.NoError(t, os.Truncate(s.runs[0], info.Size()-5))
+			require.NoError(t, s.waitSpill())
+			require.NotEmpty(t, s.runs)
 
-	err = s.Drain(context.Background(), 500, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
-	require.Error(t, err)
+			info, err := os.Stat(s.runs[0])
+			require.NoError(t, err)
+			require.NoError(t, os.Truncate(s.runs[0], info.Size()-5))
+
+			err = s.Drain(context.Background(), 500, func([]*utxo.UnminedTransaction, []uint32) error { return nil })
+			require.Error(t, err)
+		})
+	}
 }
 
 // The buffer's memory counts 8 bytes for each lane position it holds.

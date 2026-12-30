@@ -322,14 +322,15 @@ func (x *ValidateTransactionRequest) GetOutpointOnlySpend() bool {
 // ValidateTransactionResponse provides transaction validation results
 // swagger:model ValidateTransactionResponse
 type ValidateTransactionResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Valid         bool                   `protobuf:"varint,1,opt,name=valid,proto3" json:"valid,omitempty"`                                   // Validation result (true if valid)
-	Txid          []byte                 `protobuf:"bytes,2,opt,name=txid,proto3" json:"txid,omitempty"`                                      // Transaction ID of the validated transaction
-	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                                  // Reason for rejection if invalid
-	Metadata      []byte                 `protobuf:"bytes,4,opt,name=metadata,proto3" json:"metadata,omitempty"`                              // Additional metadata for the transaction
-	LanePosition  uint64                 `protobuf:"varint,5,opt,name=lane_position,json=lanePosition,proto3" json:"lane_position,omitempty"` // The created record's own lane position at utxostore_laneMigration shadow, 0 when none; metadata does not carry it
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Valid               bool                   `protobuf:"varint,1,opt,name=valid,proto3" json:"valid,omitempty"`                                                                 // Validation result (true if valid)
+	Txid                []byte                 `protobuf:"bytes,2,opt,name=txid,proto3" json:"txid,omitempty"`                                                                    // Transaction ID of the validated transaction
+	Reason              string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`                                                                // Reason for rejection if invalid
+	Metadata            []byte                 `protobuf:"bytes,4,opt,name=metadata,proto3" json:"metadata,omitempty"`                                                            // Additional metadata for the transaction
+	LanePosition        uint64                 `protobuf:"varint,5,opt,name=lane_position,json=lanePosition,proto3" json:"lane_position,omitempty"`                               // The created record's own lane position at utxostore_laneMigration shadow, 0 when none; metadata does not carry it
+	ParentLanePositions []uint64               `protobuf:"varint,6,rep,packed,name=parent_lane_positions,json=parentLanePositions,proto3" json:"parent_lane_positions,omitempty"` // Each distinct parent's lane position, in the metadata's parent order, at utxostore_laneMigration lanes; metadata does not carry them
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *ValidateTransactionResponse) Reset() {
@@ -397,6 +398,13 @@ func (x *ValidateTransactionResponse) GetLanePosition() uint64 {
 	return 0
 }
 
+func (x *ValidateTransactionResponse) GetParentLanePositions() []uint64 {
+	if x != nil {
+		return x.ParentLanePositions
+	}
+	return nil
+}
+
 // ValidateTransactionBatchRequest contains multiple transactions for batch validation
 // swagger:model ValidateTransactionBatchRequest
 type ValidateTransactionBatchRequest struct {
@@ -446,13 +454,15 @@ func (x *ValidateTransactionBatchRequest) GetTransactions() []*ValidateTransacti
 // ValidateTransactionBatchResponse provides batch validation results
 // swagger:model ValidateTransactionBatchResponse
 type ValidateTransactionBatchResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Valid         bool                   `protobuf:"varint,1,opt,name=valid,proto3" json:"valid,omitempty"`                                             // Always true; callers must inspect per-item errors below.
-	Errors        []*errors.TError       `protobuf:"bytes,2,rep,name=errors,proto3" json:"errors,omitempty"`                                            // Array of error messages, one per transaction
-	Metadata      [][]byte               `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty"`                                        // Array of metadata for each transaction
-	LanePositions []uint64               `protobuf:"varint,4,rep,packed,name=lane_positions,json=lanePositions,proto3" json:"lane_positions,omitempty"` // Each transaction's lane_position, as in ValidateTransactionResponse; empty from a server built before it
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                    protoimpl.MessageState `protogen:"open.v1"`
+	Valid                    bool                   `protobuf:"varint,1,opt,name=valid,proto3" json:"valid,omitempty"`                                                                                  // Always true; callers must inspect per-item errors below.
+	Errors                   []*errors.TError       `protobuf:"bytes,2,rep,name=errors,proto3" json:"errors,omitempty"`                                                                                 // Array of error messages, one per transaction
+	Metadata                 [][]byte               `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty"`                                                                             // Array of metadata for each transaction
+	LanePositions            []uint64               `protobuf:"varint,4,rep,packed,name=lane_positions,json=lanePositions,proto3" json:"lane_positions,omitempty"`                                      // Each transaction's lane_position, as in ValidateTransactionResponse; empty from a server built before it
+	ParentLanePositions      []uint64               `protobuf:"varint,5,rep,packed,name=parent_lane_positions,json=parentLanePositions,proto3" json:"parent_lane_positions,omitempty"`                  // Every transaction's parent_lane_positions, one after another; empty below utxostore_laneMigration lanes
+	ParentLanePositionCounts []uint32               `protobuf:"varint,6,rep,packed,name=parent_lane_position_counts,json=parentLanePositionCounts,proto3" json:"parent_lane_position_counts,omitempty"` // How many of parent_lane_positions each transaction has; empty when parent_lane_positions is
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *ValidateTransactionBatchResponse) Reset() {
@@ -509,6 +519,20 @@ func (x *ValidateTransactionBatchResponse) GetMetadata() [][]byte {
 func (x *ValidateTransactionBatchResponse) GetLanePositions() []uint64 {
 	if x != nil {
 		return x.LanePositions
+	}
+	return nil
+}
+
+func (x *ValidateTransactionBatchResponse) GetParentLanePositions() []uint64 {
+	if x != nil {
+		return x.ParentLanePositions
+	}
+	return nil
+}
+
+func (x *ValidateTransactionBatchResponse) GetParentLanePositionCounts() []uint32 {
+	if x != nil {
+		return x.ParentLanePositionCounts
 	}
 	return nil
 }
@@ -650,20 +674,23 @@ const file_services_validator_validator_api_validator_api_proto_rawDesc = "" +
 	"\x0e_ignore_lockedB\x18\n" +
 	"\x16_candidate_parent_hashB\x16\n" +
 	"\x14_outpoint_only_spendJ\x04\b\n" +
-	"\x10\vR\x0fparent_metadata\"\xa0\x01\n" +
+	"\x10\vR\x0fparent_metadata\"\xd4\x01\n" +
 	"\x1bValidateTransactionResponse\x12\x14\n" +
 	"\x05valid\x18\x01 \x01(\bR\x05valid\x12\x12\n" +
 	"\x04txid\x18\x02 \x01(\fR\x04txid\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1a\n" +
 	"\bmetadata\x18\x04 \x01(\fR\bmetadata\x12#\n" +
-	"\rlane_position\x18\x05 \x01(\x04R\flanePosition\"p\n" +
+	"\rlane_position\x18\x05 \x01(\x04R\flanePosition\x122\n" +
+	"\x15parent_lane_positions\x18\x06 \x03(\x04R\x13parentLanePositions\"p\n" +
 	"\x1fValidateTransactionBatchRequest\x12M\n" +
-	"\ftransactions\x18\x01 \x03(\v2).validator_api.ValidateTransactionRequestR\ftransactions\"\xa3\x01\n" +
+	"\ftransactions\x18\x01 \x03(\v2).validator_api.ValidateTransactionRequestR\ftransactions\"\x96\x02\n" +
 	" ValidateTransactionBatchResponse\x12\x14\n" +
 	"\x05valid\x18\x01 \x01(\bR\x05valid\x12&\n" +
 	"\x06errors\x18\x02 \x03(\v2\x0e.errors.TErrorR\x06errors\x12\x1a\n" +
 	"\bmetadata\x18\x03 \x03(\fR\bmetadata\x12%\n" +
-	"\x0elane_positions\x18\x04 \x03(\x04R\rlanePositions\"0\n" +
+	"\x0elane_positions\x18\x04 \x03(\x04R\rlanePositions\x122\n" +
+	"\x15parent_lane_positions\x18\x05 \x03(\x04R\x13parentLanePositions\x12=\n" +
+	"\x1bparent_lane_position_counts\x18\x06 \x03(\rR\x18parentLanePositionCounts\"0\n" +
 	"\x16GetBlockHeightResponse\x12\x16\n" +
 	"\x06height\x18\x01 \x01(\rR\x06height\"=\n" +
 	"\x1aGetMedianBlockTimeResponse\x12\x1f\n" +
