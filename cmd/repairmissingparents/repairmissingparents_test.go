@@ -1724,15 +1724,21 @@ func TestPeerNotOnOurChainIsRefused(t *testing.T) {
 	}
 }
 
-// movingPeer follows our chain when the run starts and another fork afterwards.
+// movingPeer follows our chain when the run starts and another fork afterwards, or fails
+// the later reads with err.
 type movingPeer struct {
 	Peer
 	calls int
+	err   error
 }
 
 func (p *movingPeer) GetBlockHashAtHeight(ctx context.Context, height uint32) (*chainhash.Hash, error) {
 	p.calls++
 	if p.calls > 1 {
+		if p.err != nil {
+			return nil, p.err
+		}
+
 		forked := chainhash.HashH([]byte("fork-tip"))
 		return &forked, nil
 	}
@@ -1758,6 +1764,25 @@ func TestPeerLeavingOurChainDuringPlanningIsRefused(t *testing.T) {
 			_, err := r.Run(context.Background())
 			require.ErrorContains(t, err, "the peer left our chain while the parents were planned")
 			require.ErrorContains(t, err, "the peer follows another chain")
+			assertNoWrites(t, store)
+		})
+	}
+}
+
+// An interrupt or a peer that fails at the second tip check says nothing about its chain.
+func TestFailedSecondTipCheckDoesNotBlameThePeersChain(t *testing.T) {
+	for _, cause := range []error{context.Canceled, errors.NewServiceError("peer returned status 503")} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			f := newFixture(t)
+			store := missingParentStore(f)
+
+			r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}})
+			r.peer = &movingPeer{Peer: r.peer, err: cause}
+
+			_, err := r.Run(context.Background())
+			require.ErrorIs(t, err, cause)
+			require.ErrorContains(t, err, "could not check again that the peer is on our chain; nothing was written")
+			require.NotContains(t, err.Error(), "the peer left our chain")
 			assertNoWrites(t, store)
 		})
 	}

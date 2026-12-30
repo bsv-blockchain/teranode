@@ -382,6 +382,10 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 	// The plans rest on what the peer reported while it was read. A peer that moved to
 	// another fork in the meantime can have replaced our spender of an output with its own.
 	if err := r.requirePeerOnOurChain(ctx); err != nil {
+		if errors.Is(err, errors.ErrServiceError) {
+			return nil, errors.NewServiceError("could not check again that the peer is on our chain; nothing was written, run the tool again", err)
+		}
+
 		return nil, errors.NewProcessingError("the peer left our chain while the parents were planned; nothing was written, run the tool again", err)
 	}
 
