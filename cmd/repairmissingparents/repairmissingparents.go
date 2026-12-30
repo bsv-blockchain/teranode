@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -530,7 +531,14 @@ func (r *Repairer) requirePeerOnOurChain(ctx context.Context) error {
 // run for a few parents does not pay a lookup for every parent of every unmined
 // transaction.
 func (r *Repairer) scanUnmined(ctx context.Context, only map[chainhash.Hash]struct{}) ([]chainhash.Hash, int, error) {
-	iter, err := r.store.GetUnminedTxIterator()
+	// The skipping scan returns an unmined record whose inputs cannot be read here (its
+	// external file is missing) as a bare hash instead of failing the whole scan.
+	openIter := r.store.GetUnminedTxIterator
+	if skipper, ok := utxo.As[utxo.MissingExternalSkipper](r.store); ok {
+		openIter = skipper.GetUnminedTxIteratorSkippingMissingExternal
+	}
+
+	iter, err := openIter()
 	if err != nil {
 		return nil, 0, errors.NewStorageError("failed to get unmined tx iterator", err)
 	}
@@ -551,13 +559,23 @@ func (r *Repairer) scanUnmined(ctx context.Context, only map[chainhash.Hash]stru
 		}
 
 		for _, tx := range batch {
-			if tx == nil || tx.Skip || tx.TxInpoints == nil {
+			if tx == nil {
+				continue
+			}
+
+			inpoints := tx.TxInpoints
+
+			if tx.Skip && tx.Node != nil && inpoints == nil {
+				if inpoints, err = r.inpointsFromPeer(ctx, tx.Hash); err != nil {
+					return nil, scanned, err
+				}
+			} else if tx.Skip || inpoints == nil {
 				continue
 			}
 
 			scanned++
 
-			for i, parent := range tx.TxInpoints.ParentTxHashes {
+			for i, parent := range inpoints.ParentTxHashes {
 				if only != nil {
 					if _, wanted := only[parent]; !wanted {
 						continue
@@ -585,7 +603,7 @@ func (r *Repairer) scanUnmined(ctx context.Context, only map[chainhash.Hash]stru
 
 				r.logger.Warnf("[repair-missing-parents] unmined %s references missing parent %s", tx.Hash.String(), parent.String())
 
-				vouts, err := tx.TxInpoints.GetParentVoutsAtIndex(i)
+				vouts, err := inpoints.GetParentVoutsAtIndex(i)
 				if err != nil {
 					return nil, scanned, errors.NewProcessingError("inpoints of unmined %s", tx.Hash.String(), err)
 				}
@@ -604,6 +622,23 @@ func (r *Repairer) scanUnmined(ctx context.Context, only map[chainhash.Hash]stru
 	}
 
 	return missing, scanned, nil
+}
+
+// inpointsFromPeer reads the inputs of an unmined transaction whose own record here does
+// not give them. Its spends must be known: a rebuild that misses one leaves an output
+// unspent that a local child spends. So the run stops when the peer cannot supply it.
+func (r *Repairer) inpointsFromPeer(ctx context.Context, hash chainhash.Hash) (*subtree.TxInpoints, error) {
+	tx, err := r.peer.GetTx(ctx, &hash)
+	if err != nil {
+		return nil, errors.NewProcessingError("unmined %s has no readable inputs here and the peer did not supply it, so the outputs it spends are unknown", hash.String(), err)
+	}
+
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	if err != nil {
+		return nil, errors.NewProcessingError("inpoints of unmined %s", hash.String(), err)
+	}
+
+	return &inpoints, nil
 }
 
 // lookup returns the local record for hash, or nil when the store does not hold it.

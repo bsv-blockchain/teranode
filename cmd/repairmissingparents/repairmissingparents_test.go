@@ -1560,6 +1560,55 @@ func TestTxidsRunDoesNotLookUpUnrelatedParents(t *testing.T) {
 	store.AssertNotCalled(t, "Get", mock.Anything, hashPtr(*unrelated.Inputs[0].PreviousTxIDChainHash()), mock.Anything)
 }
 
+// skippingStore returns an unmined record whose external file is missing as a hash with no
+// inputs, as the Aerospike store's skipping scan does. Its other scan fails on the record.
+type skippingStore struct {
+	*utxo.MockUtxostore
+	child *bt.Tx
+}
+
+func (s skippingStore) GetUnminedTxIteratorSkippingMissingExternal() (utxo.UnminedTxIterator, error) {
+	iter := new(utxo.MockUnminedTxIterator)
+	iter.On("Next", mock.Anything).Return([]*utxo.UnminedTransaction{
+		{Skip: true},
+		{Skip: true, Node: &subtree.Node{Hash: *s.child.TxIDChainHash()}},
+	}, nil).Once()
+	iter.On("Next", mock.Anything).Return(nil, nil)
+	iter.On("Close").Return(nil)
+
+	return iter, nil
+}
+
+// One unmined record with a missing file must not stop the run while the peer can supply
+// the transaction, and its spends must still be reconciled. Unknown spends stop the run.
+func TestUnminedRecordWithAMissingFileIsReadFromThePeer(t *testing.T) {
+	f := newFixture(t)
+	items := f.spentItems()
+	items[1] = peerUTXO{Vout: 1, Status: statusOK}
+
+	mk := func(p *peer) *Repairer {
+		inner := new(utxo.MockUtxostore)
+		inner.On("SetBlockHeight", mock.Anything).Return(nil)
+		inner.On("Get", mock.Anything, hashPtr(*f.parent.TxIDChainHash()), mock.Anything).Return(nil, errors.NewTxNotFoundError("not found"))
+		holdSpenders(inner, f)
+
+		r, _ := newRepairer(t, skippingStore{inner, f.unminedChild}, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}, DryRun: true})
+
+		return r
+	}
+
+	res := runOne(t, mk(f.peer(items)))
+	require.Equal(t, OutcomeLocalSpendConflict, res.Outcome, res.Detail)
+	require.Contains(t, res.Detail, f.unminedChild.TxID())
+
+	p := f.peer(items)
+	delete(p.txs, f.unminedChild.TxID())
+
+	_, err := mk(p).Run(context.Background())
+	require.ErrorContains(t, err, f.unminedChild.TxID())
+	require.ErrorContains(t, err, "has no readable inputs here")
+}
+
 // The peer never saw the local child, so it reports the output unspent. Rebuilding it
 // unspent would drop the child's spend and let any other spend of it through. This
 // must hold for a --txids run too, not only for --scan.
