@@ -610,42 +610,56 @@ func TestCompactBlock_IndexCollisionJoinsTheGaps(t *testing.T) {
 	require.Equal(t, assembledBody(txs), ingestor.body(0))
 }
 
-// TestCompactBlock_UnknownHeldTransactionFallsBackWithoutAScore is the Task 7
-// ruling's READ_STATUS_FAILED path: the index named a transaction whose bytes
-// it can no longer open, which SVNode treats as a collision rather than
-// malice (net_processing.cpp:3618-3623, "Might have collided, fall back to
-// getdata now"). No score, and the block is offered again.
-func TestCompactBlock_UnknownHeldTransactionFallsBackWithoutAScore(t *testing.T) {
-	genesis := syncGenesis()
-	header := minedRun(genesis, 1, 19)[0]
+// TestCompactBlock_FailedReconstructionFallsBackWithoutAScore is SVNode's
+// READ_STATUS_FAILED (net_processing.cpp:3856-3861, :3618-3623): a possible
+// collision, not malice. No score, and the block is offered again.
+func TestCompactBlock_FailedReconstructionFallsBackWithoutAScore(t *testing.T) {
+	tests := []struct {
+		name    string
+		openErr error
+		mutate  func(msg *wire.MsgCmpctBlock)
+	}{
+		{name: "held transaction can no longer be opened", openErr: ErrTxUnknown, mutate: func(*wire.MsgCmpctBlock) {}},
+		{name: "two equal short ids", mutate: func(msg *wire.MsgCmpctBlock) { msg.ShortIDs[1] = msg.ShortIDs[0] }},
+	}
 
-	idx, err := NewHeaderIndex(genesis)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			genesis := syncGenesis()
+			header := minedRun(genesis, 1, 19)[0]
 
-	txs := testTxs(3, 0x90)
+			idx, err := NewHeaderIndex(genesis)
+			require.NoError(t, err)
 
-	txIdx := newTestTxIndex(txs[1], txs[2])
-	txIdx.openErr = ErrTxUnknown
+			txs := testTxs(3, 0x90)
 
-	ingestor := &recordingBodyIngestor{}
-	m := compactSyncManager(t, idx, ingestor, txIdx)
+			txIdx := newTestTxIndex(txs[1], txs[2])
+			txIdx.openErr = tt.openErr
 
-	far := connectCompactPeer(t, m)
-	far.write(t, compactBlockFor(t, header, txs, 0))
+			ingestor := &recordingBodyIngestor{}
+			m := compactSyncManager(t, idx, ingestor, txIdx)
 
-	// The scheduler offers the block again, which reaches the wire as the
-	// ordinary getdata this node's download tick sends.
-	getData, ok := far.readUntil(t, wire.CmdGetData).(*wire.MsgGetData)
-	require.True(t, ok)
-	require.Len(t, getData.InvList, 1)
-	require.Equal(t, wire.InvTypeBlock, getData.InvList[0].Type)
-	require.Equal(t, header.BlockHash(), getData.InvList[0].Hash)
+			msg := compactBlockFor(t, header, txs, 0)
+			tt.mutate(msg)
 
-	require.Equal(t, int32(1), m.ConnectedCount(), "a failed reconstruction must not disconnect the peer")
+			far := connectCompactPeer(t, m)
+			far.write(t, msg)
 
-	snaps := m.Snapshots()
-	require.Len(t, snaps, 1)
-	require.Equal(t, 0, snaps[0].MisbehaviorScore, "a failed reconstruction must score nothing")
+			// The scheduler offers the block again, which reaches the wire as the
+			// ordinary getdata this node's download tick sends.
+			getData, ok := far.readUntil(t, wire.CmdGetData).(*wire.MsgGetData)
+			require.True(t, ok)
+			require.Len(t, getData.InvList, 1)
+			require.Equal(t, wire.InvTypeBlock, getData.InvList[0].Type)
+			require.Equal(t, header.BlockHash(), getData.InvList[0].Hash)
+
+			require.Equal(t, int32(1), m.ConnectedCount(), "a failed reconstruction must not disconnect the peer")
+
+			snaps := m.Snapshots()
+			require.Len(t, snaps, 1)
+			require.Equal(t, 0, snaps[0].MisbehaviorScore, "a failed reconstruction must score nothing")
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

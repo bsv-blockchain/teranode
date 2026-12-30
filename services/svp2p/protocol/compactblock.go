@@ -151,9 +151,8 @@ func (c *compactState) placePrefilled(m *wire.MsgCmpctBlock) readStatus {
 // placeShortIDs is InitData's short ID map (blockencodings.cpp:140-169); the
 // index_offset walk is blockencodings.cpp:142-146.
 //
-// Deviation: a duplicate short ID inside the message is READ_STATUS_FAILED at
-// blockencodings.cpp:159-162 and READ_STATUS_INVALID here. The bucket_size > 12
-// guard at blockencodings.cpp:150-153 is not ported.
+// Deviation: the bucket_size > 12 guard at blockencodings.cpp:150-153 is not
+// ported.
 func (c *compactState) placeShortIDs(m *wire.MsgCmpctBlock) ([]uint32, readStatus) {
 	seen := make(map[uint64]struct{}, len(m.ShortIDs))
 	slotOf := make([]uint32, len(m.ShortIDs))
@@ -165,8 +164,9 @@ func (c *compactState) placeShortIDs(m *wire.MsgCmpctBlock) ([]uint32, readStatu
 			offset++
 		}
 
+		// blockencodings.cpp:159-162: two honest transactions can collide.
 		if _, dup := seen[id]; dup {
-			return nil, readInvalid
+			return nil, readFailed
 		}
 
 		seen[id] = struct{}{}
