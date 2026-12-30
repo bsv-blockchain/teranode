@@ -1103,3 +1103,16 @@ func (w *BlockchainStore) StoreBlock(p0 context.Context, p1 *model.Block, p2 str
 
 	return r0, r1, r2
 }
+
+func (w *BlockchainStore) WriteLaneMapBatch(p0 context.Context, p1 lane.RowsMode, p2 []lane.BlockRowSet) (r0 int, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "WriteLaneMapBatch", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.WriteLaneMapBatch(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
