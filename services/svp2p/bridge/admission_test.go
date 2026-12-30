@@ -164,6 +164,26 @@ func TestAdmission_OversizedBlockIsAdmittedAlone(t *testing.T) {
 	}
 }
 
+// TestAdmission_SmallBlockIsChargedTheMinimumWeight proves a flood of tiny
+// blocks fills the budget by count: each one costs the floor, not its own size.
+func TestAdmission_SmallBlockIsChargedTheMinimumWeight(t *testing.T) {
+	const slots = 2
+
+	a := newTestAdmission(t, slots*minInFlightBlockWeight, 0, 0)
+
+	for i, size := range []int64{0, 1} {
+		weight, err := a.Acquire(context.Background(), nil, admissionHash(byte(i)), size)
+		require.NoError(t, err)
+		require.Equal(t, int64(minInFlightBlockWeight), weight, "a %d byte block", size)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err := a.Acquire(ctx, nil, admissionHash(slots), 1)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the budget must be full after %d tiny blocks", slots)
+}
+
 // TestAdmission_BudgetDisabled proves the 0 kill switch is a clean no-op: no
 // reservation, no dedup, no waiter accounting.
 func TestAdmission_BudgetDisabled(t *testing.T) {

@@ -650,6 +650,23 @@ func TestRefuseUnsupportedCheckpointRoute(t *testing.T) {
 			require.True(t, errors.Is(err, errors.ErrConfiguration))
 		})
 	}
+
+	t.Run("the service does not start on a refused route", func(t *testing.T) {
+		h := newSyncHarness(t, "refused-route", nil, 0, func(s *settings.Settings) {
+			refused := withCheckpoints(false, 1000)
+			s.ChainCfgParams = refused.ChainCfgParams
+			s.BlockValidation.QuickValidateBelowCheckpoint = false
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		require.NoError(t, h.server.Init(ctx))
+
+		t.Cleanup(func() { _ = h.server.Stop(context.Background()) })
+
+		require.ErrorContains(t, h.server.Start(ctx, make(chan struct{})), "blockvalidation_quick_validate_below_checkpoint is false")
+	})
 }
 
 func TestResolveAdminAPIKey(t *testing.T) {
