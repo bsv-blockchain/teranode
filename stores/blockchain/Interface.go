@@ -495,6 +495,13 @@ type Store interface {
 	// many positions the lane's rows listed before and after; a union that adds nothing writes nothing.
 	AddLaneMapPositions(ctx context.Context, blockID uint32, laneNum uint8, positions *roaring64.Bitmap) (before, after uint64, err error)
 
+	// WriteLaneMapBatch writes the map rows of many blocks in one transaction: every block's rows go in or
+	// none do. In lane.RowsInsert mode each block is as InsertLaneMapRows leaves it, in lane.RowsUnion mode
+	// as AddLaneMapPositions leaves each lane given. It takes at most lane.MaxRowsBatch blocks, each once,
+	// and returns how many it wrote to. A late block's rows delete floors and move the late-rows count as
+	// the single-block calls do, the count by one for the whole batch. At most four calls should run at once.
+	WriteLaneMapBatch(ctx context.Context, mode lane.RowsMode, blocks []lane.BlockRowSet) (changed int, err error)
+
 	// LaneMapRows returns one block's map rows, checked, by lane and first position.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 

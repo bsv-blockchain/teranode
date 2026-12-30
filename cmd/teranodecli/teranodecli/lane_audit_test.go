@@ -411,6 +411,22 @@ func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
 	require.True(t, strings.HasPrefix(out.got.String(), "line 0\nline 1\n"), out.got.String())
 }
 
+// A line said after stop is written too, and the next stop waits for it: a command that scans twice
+// prints the progress of both scans.
+func TestLaneAuditProgressWorksAfterStop(t *testing.T) {
+	out := &syncBuffer{}
+	say, stop := laneAuditProgress(out)
+
+	say("first\n")
+	stop()
+	require.Equal(t, "first\n", out.String())
+
+	say("second\n")
+	stop()
+	stop()
+	require.Equal(t, "first\nsecond\n", out.String())
+}
+
 // The command's scan never waits on a stalled reader of its progress lines.
 func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	h := newMinedSetAuditHarness(t)

@@ -80,6 +80,48 @@ func (t *Tally) RepairFromCoin(blockID uint32, own uint64) {
 	addRepair(t.repairs().fromCoins, blockID, l, p)
 }
 
+// mergeRepairs adds the repairs other noted to t's, and leaves other's maps to t. Containment rows
+// win over coins whichever tally noted them: other's coin repairs for a block the merged containment
+// rows name are dropped here, and t's own are left out of the repairs Repairs returns.
+func (t *Tally) mergeRepairs(other *Tally) {
+	if other.repair == nil {
+		return
+	}
+
+	mine, theirs := t.repairs(), other.repair
+
+	mine.named.Or(theirs.named)
+	mergeRepairMaps(mine.fromRecords, theirs.fromRecords)
+	mergeRepairMaps(mine.fromPreserved, theirs.fromPreserved)
+
+	for id := range theirs.fromCoins {
+		if mine.named.Contains(id) {
+			delete(theirs.fromCoins, id)
+		}
+	}
+
+	mergeRepairMaps(mine.fromCoins, theirs.fromCoins)
+}
+
+// mergeRepairMaps ORs src's bitmaps into dst per block and lane, taking over those dst lacks.
+func mergeRepairMaps(dst, src map[uint32]lane.LaneBitmaps) {
+	for id, lanes := range src {
+		mine := dst[id]
+		if mine == nil {
+			dst[id] = lanes
+			continue
+		}
+
+		for l, bm := range lanes {
+			if mine[l] == nil {
+				mine[l] = bm
+			} else {
+				mine[l].Or(bm)
+			}
+		}
+	}
+}
+
 // DropRepairs frees what the repair noted, once its rows are written.
 func (t *Tally) DropRepairs() {
 	t.repair = nil

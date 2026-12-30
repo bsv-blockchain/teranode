@@ -39,13 +39,14 @@ const (
 
 // What a record's copy of its parents' positions is.
 const (
-	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
-	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
-	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
-	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
-	ParentsNoInputs      Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
-	ParentsConversionOut Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
+	ParentsNotApplicable  Count = "parent copy: none needed (coinbase)"
+	ParentsMissing        Count = "parent copy: missing"
+	ParentsMalformed      Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
+	ParentsPresent        Count = "parent copy: present, one entry per distinct parent"
+	ParentsUncounted      Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+	ParentsNoInputs       Count = "parent copy: missing, and the store keeps no inputs to build it from (a utxoset record written below the checkpoint)"
+	ParentsSeededNoInputs Count = "parent copy: none needed (a seeded record, stored without inputs)"
+	ParentsConversionOut  Count = "parent copy: an entry in conversion lane 255 outside every recorded conversion segment (FAULT)"
 
 	// ParentsNotNeededBodyless is a missing copy on a record stored without its inputs, which only
 	// a record mined below the checkpoint is, so it has no parent list to build one from.
@@ -105,16 +106,16 @@ var numberingCounts = map[backfill.Outcome]Count{
 	backfill.CoinbaseOffMain:      NumberCoinbaseOffMain,
 }
 
-// CountNumbering counts one numbering outcome. A coinbase in no main-chain block is a fault only
+// CountNumbering counts n transactions with numbering outcome o. A coinbase in no main-chain block is a fault only
 // where the conversion writes coinbase positions (ConversionWrites), since it has no block to take
 // one from; elsewhere it is counted as any coinbase without a position.
-func (t *Tally) CountNumbering(o backfill.Outcome) {
+func (t *Tally) CountNumbering(o backfill.Outcome, n int64) {
 	if o == backfill.CoinbaseOffMain && !t.ConversionWrites {
 		o = backfill.CoinbaseUnpositioned
 	}
 
 	if c, ok := numberingCounts[o]; ok {
-		t.Counts[c]++
+		t.Counts[c] += n
 	}
 }
 
@@ -351,7 +352,8 @@ type Tally struct {
 	ConversionWrites bool
 
 	// repair gathers, per main-chain block, the lane 0 to 253 positions the store says the block
-	// took (repair.go). One scan fills it; Merge does not carry it.
+	// took (repair.go). Merge carries it, so tallies filled apart give what one tally given all the
+	// notes would.
 	repair *repairSet
 }
 
@@ -625,7 +627,8 @@ func (t *Tally) Inc(c Count, n int64) {
 	}
 }
 
-// Merge adds other's counts and queued positions into t. Both must check against the same chain.
+// Merge adds other's counts, queued positions and noted repairs into t. Both must check against
+// the same chain. It takes over other's maps, so other is not used after it.
 func (t *Tally) Merge(other *Tally) {
 	for c, n := range other.Counts {
 		t.Counts[c] += n
@@ -654,6 +657,8 @@ func (t *Tally) Merge(other *Tally) {
 			}
 		}
 	}
+
+	t.mergeRepairs(other)
 
 	t.Scope = append(t.Scope, other.Scope...)
 	t.ReadFailure = cmp.Or(t.ReadFailure, other.ReadFailure) // workers merge as they finish, so not the earliest
@@ -788,7 +793,7 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane, OwnConversionUnknown,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted, ParentsConversionOut,
-	ParentsNotNeededBodyless, ParentsNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
+	ParentsNotNeededBodyless, ParentsNoInputs, ParentsSeededNoInputs, ParentsConversionMarker, ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable, SlotCoinbaseLane, SlotConversionOut,
 	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid, CoinConversionOut,

@@ -405,7 +405,7 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		return recordErr
 	}
 
-	tally.CountNumbering(outcome)
+	tally.CountNumbering(outcome, 1)
 
 	return nil
 }

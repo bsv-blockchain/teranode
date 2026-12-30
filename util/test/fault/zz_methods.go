@@ -189,4 +189,5 @@ var methodErrors = map[string]map[string]bool{
 	"Unspend":                              {StoreUTXO: true},
 	"WaitForFSMtoTransitionToGivenState":   {StoreBlockchain: true},
 	"WaitUntilFSMTransitionFromIdleState":  {StoreBlockchain: true},
+	"WriteLaneMapBatch":                    {StoreBlockchainStore: true},
 }

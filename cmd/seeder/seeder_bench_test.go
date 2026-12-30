@@ -1,25 +1,34 @@
 package seeder
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofactory "github.com/bsv-blockchain/teranode/stores/utxo/factory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -258,4 +267,287 @@ func BenchmarkSeederUTXOSetRead(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkSeederHeadersAndRows times the header pass, the block ID read and the lane rows of a seed
+// (processHeaders, readSeededBlockIDs, writeSeededRows) on a real mainnet utxo-headers file, against
+// a fresh database on a PostgreSQL server you started. SEEDER_BENCH_MAX_HEADERS keeps only the first
+// n headers, and SEEDER_BENCH_ROWS_BATCH sets how many blocks one row write takes (seededRowsBatch), or
+// a comma-separated list of sizes, each timed on empty lane tables; the metrics are the last one's.
+//
+//	SEEDER_BENCH_HEADERS=<file> SEEDER_BENCH_PG=postgres://user:pass@host:port/postgres go test -bench=BenchmarkSeederHeadersAndRows -benchtime=1x -run '^$' -timeout=60m ./cmd/seeder/
+func BenchmarkSeederHeadersAndRows(b *testing.B) {
+	headersPath := os.Getenv("SEEDER_BENCH_HEADERS")
+	if headersPath == "" {
+		b.Skip("SEEDER_BENCH_HEADERS not set")
+	}
+
+	pgURL := os.Getenv("SEEDER_BENCH_PG")
+	if pgURL == "" {
+		b.Skip("SEEDER_BENCH_PG not set")
+	}
+
+	maxHeaders := 0
+
+	if v := os.Getenv("SEEDER_BENCH_MAX_HEADERS"); v != "" {
+		n, err := strconv.Atoi(v)
+		require.NoError(b, err)
+		require.Positive(b, n)
+
+		maxHeaders = n
+	}
+
+	rowsBatches := []int{seededRowsBatch}
+
+	if v := os.Getenv("SEEDER_BENCH_ROWS_BATCH"); v != "" {
+		sizes := strings.Split(v, ",")
+		rowsBatches = make([]int, len(sizes))
+
+		for i, size := range sizes {
+			n, err := strconv.Atoi(size)
+			require.NoError(b, err)
+			require.Positive(b, n)
+
+			rowsBatches[i] = n
+		}
+
+		defer func(old int) { seededRowsBatch = old }(seededRowsBatch)
+	}
+
+	headersPath, tip := benchHeadersFile(b, headersPath, maxHeaders)
+	layout := benchSeedLayout(int(tip.height) + 1)
+
+	// One row for each height with records, and one coinbase row for each height above genesis.
+	var wantLaneRows int
+
+	for _, n := range layout.counts {
+		if n > 0 {
+			wantLaneRows++
+		}
+	}
+
+	wantLaneRows += int(tip.height)
+
+	ctx := context.Background()
+
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+
+		tSettings := test.CreateBaseTestSettings(b)
+		params := chaincfg.MainNetParams
+		tSettings.ChainCfgParams = &params
+
+		storeURL, dropDatabase := newBenchDatabase(b, pgURL)
+		tSettings.BlockChain.StoreURL = storeURL
+
+		store, err := newBlockchainStore(ulogger.TestLogger{}, tSettings)
+		require.NoError(b, err)
+
+		b.StartTimer()
+
+		start := time.Now()
+		require.NoError(b, processHeaders(ctx, ulogger.TestLogger{}, store, headersPath))
+
+		headersSeconds := time.Since(start).Seconds()
+		b.ReportMetric(headersSeconds, "headers-s")
+		b.ReportMetric(float64(tip.height)/headersSeconds, "headers/s")
+		b.Logf("processHeaders: %d headers in %.2fs", tip.height, headersSeconds)
+
+		start = time.Now()
+		blockIDs, err := readSeededBlockIDs(ctx, store, tip.hash, tip.height)
+		require.NoError(b, err)
+
+		b.ReportMetric(time.Since(start).Seconds(), "blockids-s")
+		b.Logf("readSeededBlockIDs: %d heights in %.2fs", len(blockIDs), time.Since(start).Seconds())
+
+		lanes := &seededLanes{
+			layout:   layout,
+			grant:    lane.Grant{Lane: 0, First: 1, Last: layout.grantRecords()},
+			blockIDs: blockIDs,
+		}
+
+		for _, size := range rowsBatches {
+			_, err = store.GetDB().ExecContext(ctx, `TRUNCATE lane_map, lane_floor`)
+			require.NoError(b, err)
+
+			seededRowsBatch = size
+			start = time.Now()
+			require.NoError(b, writeSeededRows(ctx, benchLogger{b: b}, store, lanes, &tip, 288))
+
+			rowsSeconds := time.Since(start).Seconds()
+			b.ReportMetric(rowsSeconds, "rows-s")
+			b.ReportMetric(float64(len(blockIDs))/rowsSeconds, "rowblocks/s")
+			b.Logf("writeSeededRows: %d blocks in %.2fs, %d to a batch (floors included)", len(blockIDs), rowsSeconds, size)
+		}
+
+		b.StopTimer()
+
+		var blocks, laneRows, coinbaseRows, floors int
+
+		db := store.GetDB()
+		require.NoError(b, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocks`).Scan(&blocks))
+		require.NoError(b, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_map`).Scan(&laneRows))
+		require.NoError(b, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_map WHERE lane = $1`, int(lane.CoinbaseLane)).Scan(&coinbaseRows))
+		require.NoError(b, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM lane_floor`).Scan(&floors))
+		b.Logf("blocks=%d lane_map rows=%d (coinbase lane %d) lane_floor rows=%d", blocks, laneRows, coinbaseRows, floors)
+
+		require.Equal(b, int(tip.height)+1, blocks)
+		require.Equal(b, wantLaneRows, laneRows)
+		require.Equal(b, int(tip.height), coinbaseRows)
+
+		require.NoError(b, store.Close(ctx))
+		dropDatabase()
+	}
+}
+
+// benchLogger passes the seeder's lane messages on to the benchmark log, so a floors step that only
+// warns shows up in the run.
+type benchLogger struct {
+	ulogger.TestLogger
+	b *testing.B
+}
+
+func (l benchLogger) Infof(format string, args ...interface{}) { l.b.Logf("info: "+format, args...) }
+func (l benchLogger) Warnf(format string, args ...interface{}) { l.b.Logf("WARN: "+format, args...) }
+
+// benchHeadersFile returns the headers file to seed from and its tip. With maxHeaders above 0 and
+// below the file's record count it writes a copy of the first maxHeaders records into a temp dir,
+// with a preamble naming the last of them, and returns that.
+func benchHeadersFile(b *testing.B, path string, maxHeaders int) (string, utxoSetTip) {
+	b.Helper()
+
+	in, err := os.Open(path)
+	require.NoError(b, err)
+
+	defer func() { _ = in.Close() }()
+
+	var out *os.File
+
+	// The bufio reader sits under the tee, so only the bytes read are copied.
+	reader := bufio.NewReader(in)
+
+	var src io.Reader = reader
+
+	if maxHeaders > 0 {
+		out, err = os.Create(filepath.Join(b.TempDir(), filepath.Base(path)))
+		require.NoError(b, err)
+
+		defer func() { _ = out.Close() }()
+
+		src = io.TeeReader(reader, out)
+	}
+
+	header, err := fileformat.ReadHeader(src)
+	require.NoError(b, err)
+	require.Equal(b, fileformat.FileTypeUtxoHeaders, header.FileType())
+
+	var preamble [chainhash.HashSize + 4]byte
+
+	_, err = io.ReadFull(reader, preamble[:])
+	require.NoError(b, err)
+
+	tip := utxoSetTip{height: binary.LittleEndian.Uint32(preamble[chainhash.HashSize:])}
+	copy(tip.hash[:], preamble[:chainhash.HashSize])
+
+	if out == nil || uint64(maxHeaders) > uint64(tip.height) {
+		return path, tip
+	}
+
+	// The preamble is not copied: a placeholder holds its place until the last record is known.
+	preambleAt, err := out.Seek(0, io.SeekCurrent)
+	require.NoError(b, err)
+
+	_, err = out.Write(make([]byte, len(preamble)))
+	require.NoError(b, err)
+
+	var last *utxopersister.BlockIndex
+
+	for height := 0; height < maxHeaders; height++ {
+		last, err = utxopersister.NewUTXOHeaderFromReader(src, header.IsUtxoHeadersV1())
+		require.NoError(b, err)
+		require.Equal(b, uint32(height), last.Height) //nolint:gosec // below maxHeaders, which Atoi read
+	}
+
+	tip = utxoSetTip{hash: *last.Hash, height: last.Height}
+
+	copy(preamble[:chainhash.HashSize], tip.hash[:])
+	binary.LittleEndian.PutUint32(preamble[chainhash.HashSize:], tip.height)
+
+	_, err = out.WriteAt(preamble[:], preambleAt)
+	require.NoError(b, err)
+	require.NoError(b, out.Close())
+
+	return out.Name(), tip
+}
+
+// benchSeedLayout is a layout of heights heights with no records at height 0 and every 50th height,
+// 1 + h%700 records at each other height, and a coinbase at each height above 0.
+func benchSeedLayout(heights int) *seedLayout {
+	l := &seedLayout{counts: make([]uint32, heights), base: make([]uint64, heights), coinbaseAt: make([]bool, heights)}
+
+	var next uint64
+
+	for h := range l.counts {
+		l.base[h] = next
+
+		if h == 0 {
+			continue
+		}
+
+		l.coinbaseAt[h] = true
+		l.coinbase++
+
+		if h%50 == 0 {
+			continue
+		}
+
+		n := uint32(1 + h%700) //nolint:gosec // at most 700
+		l.counts[h] = n
+		l.nonCoinbase += uint64(n)
+		next += uint64(n)
+	}
+
+	return l
+}
+
+// newBenchDatabase creates a database with a unique name on the server at baseURL and returns its
+// URL and a function that drops it. The drop also runs when the benchmark ends, in case it fails first.
+func newBenchDatabase(b *testing.B, baseURL string) (*url.URL, func()) {
+	b.Helper()
+
+	u, err := url.Parse(baseURL)
+	require.NoError(b, err)
+
+	// A throwaway server has no TLS.
+	if q := u.Query(); q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+		u.RawQuery = q.Encode()
+	}
+
+	admin, err := sql.Open("postgres", u.String())
+	require.NoError(b, err)
+
+	name := fmt.Sprintf("seedbench_%d", time.Now().UnixNano())
+	_, err = admin.ExecContext(context.Background(), "CREATE DATABASE "+pq.QuoteIdentifier(name))
+	require.NoError(b, err)
+
+	var once sync.Once
+
+	drop := func() {
+		once.Do(func() {
+			_, dropErr := admin.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+pq.QuoteIdentifier(name)+" WITH (FORCE)")
+			if dropErr != nil {
+				b.Logf("could not drop database %s: %v", name, dropErr)
+			}
+
+			_ = admin.Close()
+		})
+	}
+
+	b.Cleanup(drop)
+
+	storeURL := *u
+	storeURL.Path = "/" + name
+
+	return &storeURL, drop
 }

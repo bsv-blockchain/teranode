@@ -192,6 +192,10 @@ func Number(ctx context.Context, m *Manifest, src Source, facts Facts, seen Seen
 // NumberStream is Number over a source read one block at a time. It appends nothing until it has
 // checked every block the manifest already holds, so a source shorter than the manifest fails
 // having written nothing.
+//
+// A nil seen means no duplicate check. Pass nil only for a source that places each transaction once
+// by construction, such as a SourceIndex whose copies Resolve judged one transaction at a time, which
+// writes each under one block or in the suffix. Every other caller passes a Seen.
 func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Facts, seen Seen) (lane.ConversionSegment, error) {
 	written := m.Blocks()
 	header := m.Header()
@@ -290,6 +294,10 @@ func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Fact
 }
 
 func placeOnce(ctx context.Context, seen Seen, txids []chainhash.Hash) error {
+	if seen == nil {
+		return nil
+	}
+
 	for _, txid := range txids {
 		// A large suffix can take hours to place on disk, so a cancel is checked per transaction.
 		if err := ctx.Err(); err != nil {

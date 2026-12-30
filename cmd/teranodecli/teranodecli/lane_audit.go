@@ -351,28 +351,47 @@ const laneAuditProgressQueue = 16
 // never waits for it, and stop, which waits for the queued lines. A line that finds the queue full
 // is dropped, so a stalled reader of out cannot hold up the scan while it reads. It still holds up
 // the command after the scan: stop waits for the queued lines, and the report goes to out directly.
+// A line said after stop starts a new writer, which the next stop waits for, so a command that scans
+// twice prints the progress of both.
 func laneAuditProgress(out io.Writer) (say func(string), stop func()) {
-	lines := make(chan string, laneAuditProgressQueue)
-	written := make(chan struct{})
-
-	go func() {
-		defer close(written)
-
-		for line := range lines {
-			_, _ = io.WriteString(out, line)
-		}
-	}()
-
-	var once sync.Once
+	var (
+		mu      sync.Mutex
+		lines   chan string
+		written chan struct{}
+	)
 
 	return func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+
+			if lines == nil {
+				lines, written = make(chan string, laneAuditProgressQueue), make(chan struct{})
+
+				go func(lines <-chan string, written chan<- struct{}) {
+					defer close(written)
+
+					for line := range lines {
+						_, _ = io.WriteString(out, line)
+					}
+				}(lines, written)
+			}
+
 			select {
 			case lines <- line:
 			default:
 			}
 		}, func() {
-			once.Do(func() { close(lines) })
-			<-written
+			mu.Lock()
+			queued, done := lines, written
+			lines = nil
+			mu.Unlock()
+
+			if queued == nil {
+				return
+			}
+
+			close(queued)
+			<-done
 		}
 }
 
