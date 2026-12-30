@@ -582,6 +582,10 @@ func (p *Peer) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Runs after p.gone closes, so a report queued behind it is drained by the
+	// ingest goroutine itself (startIngestRequest).
+	defer p.drainIngestReports()
+
 	defer p.goneOnce.Do(func() { close(p.gone) })
 	// Runs after Run's loop, the only caller of queueTx, has ended, so no
 	// transaction can be queued behind this drain.
@@ -687,9 +691,7 @@ func (p *Peer) Run(ctx context.Context) error {
 				delta, err = p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
 			}
 
-			if report.outcome.AfterReport != nil {
-				go report.outcome.AfterReport()
-			}
+			report.runAfterReport()
 
 			if p.cfg.Sync != nil {
 				// Scored BEFORE the error is acted on, matching SVNode's own
@@ -1337,11 +1339,42 @@ func (p *Peer) startIngestRequest(ctx context.Context, hash chainhash.Hash, req 
 			p.cfg.Logger.Debugf("[svp2p] block stream %s from %s closed with: %v", hash, req.PeerAddr, err)
 		}
 
+		report := ingestReport{hash: hash, outcome: outcome}
+
 		select {
-		case p.ingestCh <- ingestReport{hash: hash, outcome: outcome}:
+		case p.ingestCh <- report:
 		case <-p.gone:
+			report.runAfterReport()
+		}
+
+		// The send above can win against a closed p.gone, after Run drained.
+		select {
+		case <-p.gone:
+			p.drainIngestReports()
+		default:
 		}
 	}()
+}
+
+// runAfterReport starts the work the outcome queued behind its report, if any.
+func (r ingestReport) runAfterReport() {
+	if r.outcome.AfterReport != nil {
+		go r.outcome.AfterReport()
+	}
+}
+
+// drainIngestReports takes the reports Run will never read, once the peer is
+// gone. The manager releases the peer's downloads itself (peerGone), so only the
+// work queued behind each report is left to do.
+func (p *Peer) drainIngestReports() {
+	for {
+		select {
+		case report := <-p.ingestCh:
+			report.runAfterReport()
+		default:
+			return
+		}
+	}
 }
 
 // queueTx hands one inbound tx to txIngestLoop instead of validating it on

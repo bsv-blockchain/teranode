@@ -621,12 +621,11 @@ func (s *Server) Stop(_ context.Context) error {
 	// order. A replay runs on its own goroutine, reaches the bridge and the
 	// admission gate, and reports its outcome into the manager when it
 	// finishes; joining before the manager would prove nothing, because a peer
-	// still running could start another one. The manager's join is what stops
-	// new replays; this one waits out the replays already in flight, so no
-	// goroutine is left to touch manager state or the four resources the defer
-	// above releases.
+	// still running could start another one. This ends the replays already in
+	// flight and refuses new ones, so no goroutine is left to touch manager
+	// state or the four resources the defer above releases.
 	if s.retained != nil {
-		s.retained.Wait()
+		s.retained.Stop()
 	}
 
 	// Stopped AFTER the manager, which is the reverse of the start order and

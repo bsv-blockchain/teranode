@@ -281,7 +281,7 @@ func TestReplayOpenFailureReachesTheScheduler(t *testing.T) {
 				reported = append(reported, outcome)
 			}
 
-			retained.Replay(context.Background(), parentHash, func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome {
+			retained.Replay(parentHash, func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome {
 				t.Fatal("a child that cannot be opened must not be ingested")
 
 				return protocol.IngestOutcome{}
@@ -342,6 +342,83 @@ func TestFailedParentRecheckDropsTheRetainedChildAndTellsTheScheduler(t *testing
 	require.True(t, ok, "the scheduler must hear that the child is gone")
 	require.Error(t, got.Err)
 	require.True(t, got.TransientLocal)
+}
+
+// TestRetainedRecheckOutlivesTheDeliveringPeer: the recheck and the replay it
+// starts belong to the service, not to the peer that sent the block. That peer
+// leaving must not throw away or fail a block that is spooled and good.
+func TestRetainedRecheckOutlivesTheDeliveringPeer(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x07}, 0x207fffff, 2)
+	childHash := child.BlockHash()
+
+	tests := []struct {
+		name         string
+		stopService  bool
+		wantIngested int
+		wantRetained int
+		wantReported int
+	}{
+		{name: "the child is replayed after its peer left", wantIngested: 1, wantReported: 1},
+		{name: "the child stays retained once the service stopped", stopService: true, wantRetained: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			br := &stubBridge{preAdmitSeq: map[chainhash.Hash][]bridge.PreAdmitResult{
+				childHash: {{ParentMissing: true}, {}},
+			}}
+
+			store := memory.New()
+
+			ingestor, _ := newTestIngestor(t, br)
+			ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, store, 1<<20)
+
+			var (
+				mu       sync.Mutex
+				reported []protocol.IngestOutcome
+			)
+
+			ingestor.retained.report = func(_ chainhash.Hash, outcome protocol.IngestOutcome) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				reported = append(reported, outcome)
+			}
+
+			peerCtx, peerLeaves := context.WithCancel(context.Background())
+			defer peerLeaves()
+
+			outcome := ingestor.Ingest(peerCtx, testIngestRequest(child, &countingStream{Reader: bytes.NewReader([]byte("child"))}))
+			require.True(t, outcome.Retained)
+
+			peerLeaves()
+
+			if tt.stopService {
+				ingestor.retained.Stop()
+			}
+
+			outcome.AfterReport()
+			ingestor.retained.Wait()
+
+			require.Len(t, br.ingestedBlocks(), tt.wantIngested)
+			require.Equal(t, tt.wantRetained, ingestor.retained.Len())
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			require.Len(t, reported, tt.wantReported)
+
+			for _, got := range reported {
+				require.NoError(t, got.Err)
+			}
+
+			spooled, err := store.Exists(context.Background(), childHash[:], fileformat.FileTypeBlock)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantRetained == 1, spooled, "the spool file lives as long as the retention")
+		})
+	}
 }
 
 // TestRetainChargesItsBudgetBeforeSpooling: two children that each fit the

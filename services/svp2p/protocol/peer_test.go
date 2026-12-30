@@ -153,6 +153,9 @@ type blockingIngestor struct {
 
 	started chan struct{}
 	release chan struct{}
+
+	// outcome is what the ingest answers once it stops blocking.
+	outcome IngestOutcome
 }
 
 func newBlockingIngestor(prefix ingestPrefix) *blockingIngestor {
@@ -195,7 +198,7 @@ func (b *blockingIngestor) Ingest(ctx context.Context, req BlockIngestRequest) I
 	case <-ctx.Done():
 	}
 
-	return IngestOutcome{}
+	return b.outcome
 }
 
 // TestPeerIdleTimerToleratesLocalIngestWait is the ProgressReader rule the
@@ -749,6 +752,47 @@ func (d *orderingDispatcher) BlockDone(*SyncPeer, chainhash.Hash, IngestOutcome)
 	d.events <- "reported"
 
 	return 0, nil
+}
+
+// TestPeerRunsAfterReportWhenThePeerLeavesFirst: an ingest that ends after its
+// peer left has no Run loop to take its report, and the work queued behind the
+// report must still run, or a retained block is never rechecked.
+func TestPeerRunsAfterReportWhenThePeerLeavesFirst(t *testing.T) {
+	ran := make(chan struct{}, 2)
+
+	ingestor := newBlockingIngestor(ingestReadsNothing)
+	ingestor.outcome = IngestOutcome{Retained: true, AfterReport: func() { ran <- struct{}{} }}
+
+	p, far := newIngestingTestPeer(t, time.Hour, time.Hour, ingestor)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_ = p.Run(context.Background())
+	}()
+
+	completeHandshake(t, far)
+
+	far.writeAsync(blockFor(minedChild(syncGenesis(), testEasyBits, 40)))
+
+	select {
+	case <-ingestor.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ingest never started")
+	}
+
+	p.Disconnect("peer left")
+	<-done
+
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the work behind the report never ran")
+	}
+
+	require.Never(t, func() bool { return len(ran) > 0 }, 100*time.Millisecond, 10*time.Millisecond, "it runs once")
 }
 
 // TestPeerRunsAfterReportOnlyAfterTheSchedulerHasTheOutcome pins the order of a

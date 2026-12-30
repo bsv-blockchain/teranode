@@ -91,7 +91,7 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 		b.logger.Debugf("[svp2p] block %s already exists, not admitting it", hash)
 
 		if b.retained != nil {
-			b.retained.discard(ctx, hash)
+			b.retained.discard(hash)
 
 			// A block reaches our chain by routes this ingest never sees:
 			// block validation's own parent catchup stores it, or ProcessBlock
@@ -101,7 +101,7 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 			// that has already happened — while the scheduler counts them as
 			// held from their Retained report and never re-fetches them either.
 			// Replay does nothing when nothing is spooled under this hash.
-			b.retained.Replay(ctx, hash, b.Ingest)
+			b.retained.Replay(hash, b.Ingest)
 		}
 
 		// We hold the block, so the download is complete as far as the
@@ -135,7 +135,7 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 				// then marks the failed block held again and stops its fetch.
 				return protocol.IngestOutcome{
 					Retained:    true,
-					AfterReport: func() { b.recheckRetainedParent(ctx, req.Header) },
+					AfterReport: func() { b.recheckRetainedParent(req.Header) },
 				}
 			}
 		}
@@ -189,9 +189,9 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 		// on a local fault keeps its bytes and stays armed, and the scheduler
 		// then fetched the block from the network instead. Drop that copy, or
 		// its bytes hold retention budget nothing will ever use.
-		b.retained.discard(ctx, hash)
+		b.retained.discard(hash)
 
-		b.retained.Replay(ctx, hash, b.Ingest)
+		b.retained.Replay(hash, b.Ingest)
 	}
 
 	b.admission.ClearFailure(hash)
@@ -207,17 +207,22 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 //
 // When the check itself fails the block can be neither replayed nor trusted to
 // be replayed by a parent event, so it is dropped and the scheduler fetches it
-// again.
-func (b *blockIngestor) recheckRetainedParent(ctx context.Context, header *wire.BlockHeader) {
-	preAdmitCtx, cancel := b.admission.PreAdmitContext(ctx)
+// again. A check cut short by the service stopping says nothing about the block,
+// so that one leaves it retained.
+func (b *blockIngestor) recheckRetainedParent(header *wire.BlockHeader) {
+	preAdmitCtx, cancel := b.admission.PreAdmitContext(b.retained.ctx)
 	defer cancel()
 
 	result, err := b.bridge.PreAdmit(preAdmitCtx, header)
 	if err != nil {
+		if b.retained.ctx.Err() != nil {
+			return
+		}
+
 		hash := header.BlockHash()
 
 		b.logger.Warnf("[svp2p] block %s: parent recheck after retention failed, fetching it again: %v", hash, err)
-		b.retained.abandon(ctx, hash, err)
+		b.retained.abandon(hash, err)
 
 		return
 	}
@@ -226,7 +231,7 @@ func (b *blockIngestor) recheckRetainedParent(ctx context.Context, header *wire.
 		return
 	}
 
-	b.retained.Replay(ctx, header.PrevBlock, b.Ingest)
+	b.retained.Replay(header.PrevBlock, b.Ingest)
 }
 
 // isPeerAttributableReject decides whether a pipeline reject is the delivering

@@ -37,6 +37,13 @@ type orphanBlocks struct {
 	store  blob.Store
 	budget int64
 
+	// ctx covers the work done for a retained block after its peer handed it
+	// over: the parent recheck, the replay and the spool deletes. It ends with
+	// the service (Stop), not with whichever peer triggered the work, or that
+	// peer leaving would fail or drop a block that is spooled and good.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	// report hands a replay's outcome to the download scheduler. A replay has
 	// no delivering peer — the one that sent the bytes was released the moment
 	// the block was retained — so without this the scheduler keeps counting a
@@ -67,7 +74,11 @@ type retainedBlock struct {
 }
 
 func newOrphanBlocks(logger ulogger.Logger, store blob.Store, budget int64) *orphanBlocks {
+	ctx, cancel := context.WithCancel(context.Background())
+
 	return &orphanBlocks{
+		ctx:      ctx,
+		cancel:   cancel,
 		logger:   logger,
 		store:    store,
 		budget:   budget,
@@ -93,10 +104,19 @@ func (o *orphanBlocks) Bytes() int64 {
 	return o.bytes
 }
 
-// Wait blocks until every replay in progress has finished. Server.Stop calls it
-// after the manager is joined, so no replay outlives the service; a test uses it
-// to observe a replay that has already been started.
+// Wait blocks until every replay in progress has finished. A test uses it to
+// observe a replay that has already been started.
 func (o *orphanBlocks) Wait() { o.replays.Wait() }
+
+// Stop ends the replays in progress, refuses new ones and waits. Server.Stop
+// calls it after the manager is joined, so no replay outlives the service.
+func (o *orphanBlocks) Stop() {
+	o.mu.Lock()
+	o.cancel()
+	o.mu.Unlock()
+
+	o.replays.Wait()
+}
 
 // reserve grants the budget a Retain may spool into, or refuses. A block that
 // declares its size is granted exactly that; one that does not (a compact block
@@ -156,7 +176,7 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	// block is refused instead of retained.
 	if err := o.store.SetFromReader(ctx, hash[:], fileformat.FileTypeBlock, counted,
 		options.WithAllowOverwrite(true)); err != nil {
-		if delErr := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
+		if delErr := o.store.Del(o.ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
 			o.logger.Debugf("[svp2p] partial spool entry %s not removed: %v", hash, delErr)
 		}
 
@@ -186,10 +206,16 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	return true, nil
 }
 
-// take removes and returns the blocks retained under parent.
+// take removes and returns the blocks retained under parent, and counts the
+// replay the caller owes them. Once the service has stopped it returns none, so
+// no replay can start behind the wait in Stop.
 func (o *orphanBlocks) take(parent chainhash.Hash) []retainedBlock {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+
+	if o.ctx.Err() != nil {
+		return nil
+	}
 
 	hashes := o.byParent[parent]
 	delete(o.byParent, parent)
@@ -202,6 +228,10 @@ func (o *orphanBlocks) take(parent chainhash.Hash) []retainedBlock {
 			delete(o.byHash, h)
 			o.bytes -= rb.spooled
 		}
+	}
+
+	if len(out) > 0 {
+		o.replays.Add(1)
 	}
 
 	return out
@@ -241,7 +271,7 @@ func (o *orphanBlocks) rearm(rb retainedBlock) {
 // discard forgets a retained copy of hash and deletes its spool entry. It is
 // what stops a re-armed block leaking its budget when the same block is
 // ingested from the network instead of from the spool.
-func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) bool {
+func (o *orphanBlocks) discard(hash chainhash.Hash) bool {
 	o.mu.Lock()
 
 	rb, held := o.byHash[hash]
@@ -269,7 +299,7 @@ func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) bool {
 		return false
 	}
 
-	if err := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); err != nil {
+	if err := o.store.Del(o.ctx, hash[:], fileformat.FileTypeBlock); err != nil {
 		o.logger.Debugf("[svp2p] spool entry %s not removed: %v", hash, err)
 	}
 
@@ -280,8 +310,8 @@ func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) bool {
 // scheduler, which counts it as held, so the block is fetched again. It reports
 // nothing when a replay has already taken the block, because that replay owns
 // the report.
-func (o *orphanBlocks) abandon(ctx context.Context, hash chainhash.Hash, err error) {
-	if o.discard(ctx, hash) {
+func (o *orphanBlocks) abandon(hash chainhash.Hash, err error) {
+	if o.discard(hash) {
 		o.notify(hash, protocol.IngestOutcome{Err: err, TransientLocal: true})
 	}
 }
@@ -290,13 +320,11 @@ func (o *orphanBlocks) abandon(ctx context.Context, hash chainhash.Hash, err err
 // caller's own ingest returns at once. Each replay runs through the ingestor's
 // full path — pre-admission, the budget, the pipeline — and may itself land
 // grandchildren.
-func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome) {
+func (o *orphanBlocks) Replay(parent chainhash.Hash, ingest func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome) {
 	children := o.take(parent)
 	if len(children) == 0 {
 		return
 	}
-
-	o.replays.Add(1)
 
 	go func() {
 		defer o.replays.Done()
@@ -304,7 +332,7 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 		for _, child := range children {
 			hash := child.header.BlockHash()
 
-			reader, err := o.store.GetIoReader(ctx, hash[:], fileformat.FileTypeBlock)
+			reader, err := o.store.GetIoReader(o.ctx, hash[:], fileformat.FileTypeBlock)
 			if err != nil {
 				// The scheduler counts this block as one we hold, so the local
 				// failure must reach it or the block is never offered again.
@@ -324,7 +352,7 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 				continue
 			}
 
-			outcome := ingest(ctx, protocol.BlockIngestRequest{
+			outcome := ingest(o.ctx, protocol.BlockIngestRequest{
 				Header:    child.header,
 				TxCount:   child.txCount,
 				SizeBytes: child.sizeBytes,
@@ -349,7 +377,7 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 			}
 
 			if outcome.Err == nil {
-				if delErr := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
+				if delErr := o.store.Del(o.ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
 					o.logger.Debugf("[svp2p] spool entry %s not removed: %v", hash, delErr)
 				}
 
@@ -370,7 +398,7 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 
 				o.logger.Warnf("[svp2p] replay of retained block %s failed on a local fault, it stays spooled: %v", hash, outcome.Err)
 			} else {
-				if delErr := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
+				if delErr := o.store.Del(o.ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
 					o.logger.Debugf("[svp2p] spool entry %s not removed: %v", hash, delErr)
 				}
 
