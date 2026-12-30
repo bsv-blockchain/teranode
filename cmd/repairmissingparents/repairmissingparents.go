@@ -174,6 +174,7 @@ func writeResults(w io.Writer, results []Result) {
 // Repairer performs the repair against a store, a blockchain client and a peer.
 type Repairer struct {
 	logger        ulogger.Logger
+	settings      *settings.Settings
 	store         utxo.Store
 	chain         blockchain.ClientI
 	peer          Peer
@@ -218,6 +219,7 @@ func NewRepairer(logger ulogger.Logger, tSettings *settings.Settings, store utxo
 
 	return &Repairer{
 		logger:        logger,
+		settings:      tSettings,
 		store:         store,
 		chain:         chain,
 		peer:          peer,
@@ -1590,7 +1592,7 @@ func (r *Repairer) markDeletedChildren(parent chainhash.Hash, children []Planned
 
 		child := c.Spender.String()
 
-		resp, aErr := ps.GetClient().Execute(nil, key, teranode_aerospike.LuaPackage, "addDeletedChildren", aerospike.NewValue([]interface{}{child}))
+		resp, aErr := ps.GetClient().Execute(util.GetAerospikeWritePolicy(r.settings, 0), key, teranode_aerospike.LuaPackage, "addDeletedChildren", aerospike.NewValue([]interface{}{child}))
 		if aErr != nil {
 			return errors.NewStorageError("add deleted child %s for output %d", child, c.Vout, aErr)
 		}
@@ -1599,7 +1601,7 @@ func (r *Repairer) markDeletedChildren(parent chainhash.Hash, children []Planned
 			return errors.NewStorageError("add deleted child %s for output %d: response %v", child, c.Vout, resp)
 		}
 
-		rec, aErr := ps.GetClient().Get(nil, key, fields.DeletedChildren.String())
+		rec, aErr := ps.GetClient().Get(util.GetAerospikeReadPolicy(r.settings), key, fields.DeletedChildren.String())
 		if aErr != nil {
 			return errors.NewStorageError("read back deleted children for output %d", c.Vout, aErr)
 		}
@@ -1681,7 +1683,7 @@ func (r *Repairer) findStaleChildRecords(parent chainhash.Hash, outputs int) ([]
 			return nil, errors.NewProcessingError("child record key %d for %s", n, parent.String(), err)
 		}
 
-		exists, err := ps.GetClient().Exists(nil, key)
+		exists, err := ps.GetClient().Exists(util.GetAerospikeReadPolicy(r.settings), key)
 		if err != nil {
 			return nil, errors.NewStorageError("check child record %d for %s", n, parent.String(), err)
 		}
@@ -1706,7 +1708,7 @@ func (r *Repairer) deleteStaleChildRecords(keys []*aerospike.Key) error {
 	}
 
 	for _, key := range keys {
-		if _, err := ps.GetClient().Delete(nil, key); err != nil && !errors.Is(err, aerospike.ErrKeyNotFound) {
+		if _, err := ps.GetClient().Delete(util.GetAerospikeWritePolicy(r.settings, 0), key); err != nil && !errors.Is(err, aerospike.ErrKeyNotFound) {
 			return errors.NewStorageError("delete stale child record %v", key, err)
 		}
 	}
