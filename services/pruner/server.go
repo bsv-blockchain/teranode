@@ -82,6 +82,8 @@ type Server struct {
 	blobStores           map[storetypes.BlobStoreType]blob.Store
 	blobNotify           chan pruneSignal
 	blobDeletionObserver BlobDeletionObserver
+	// blobDeletionObserverMu guards blobDeletionObserver, which a test sets while the worker runs.
+	blobDeletionObserverMu sync.Mutex
 
 	// The stamp worker. stamper is nil for a store that does not stamp, and then no worker
 	// runs. stampNotify holds one signal, the latest. stampRetry is the retry timer's
@@ -187,7 +189,7 @@ func (s *Server) Init(ctx context.Context) error {
 	// At lanes utxoset drops its tx_below partitions by the stored lane floors. It is given them
 	// here, before Start runs the prune worker.
 	if consumer, ok := utxo.As[pruner.LaneFloorConsumer](s.utxoStore); ok && s.blockchainClient != nil {
-		consumer.SetLaneFloorSource(boundedFloorClient{s.blockchainClient})
+		consumer.SetLaneFloorSource(newBoundedFloorClient(s.blockchainClient))
 	}
 
 	// The stamp worker, for a store whose UTXOs get their block from a deep pass.
@@ -592,5 +594,8 @@ func (s *Server) HealthGRPC(ctx context.Context, _ *pruner_api.EmptyMessage) (*p
 // SetBlobDeletionObserver sets an optional observer for blob deletion completion events.
 // This is primarily used for testing to synchronize test execution with deletion processing.
 func (s *Server) SetBlobDeletionObserver(observer BlobDeletionObserver) {
+	s.blobDeletionObserverMu.Lock()
+	defer s.blobDeletionObserverMu.Unlock()
+
 	s.blobDeletionObserver = observer
 }
