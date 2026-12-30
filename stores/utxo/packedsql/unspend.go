@@ -9,25 +9,62 @@ import (
 )
 
 // Unspend frees the outputs in one database transaction. An output that records another spend, or
-// none, is left as it is.
+// none, is left as it is. An output the store does not hold fails the call, and nothing changes.
 func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked ...bool) error {
 	setLocked := len(flagAsLocked) > 0 && flagAsLocked[0]
 
-	return s.inTx(ctx, "Unspend", func(dbTx pgx.Tx) error { return s.unspendIn(ctx, dbTx, spends, setLocked) })
+	return s.inTx(ctx, "Unspend", func(dbTx pgx.Tx) error {
+		if err := s.unspendIn(ctx, dbTx, spends, setLocked); err != nil {
+			return err
+		}
+
+		return s.requireOutputs(ctx, dbTx, spends)
+	})
 }
 
+// requireOutputs reports the first output that has no slot. The caller holds the parents' locks.
+func (s *Store) requireOutputs(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend) error {
+	for _, sp := range spends {
+		if sp == nil {
+			continue
+		}
+
+		var found bool
+
+		if err := dbTx.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM packed_txs WHERE hash = $1 AND $2::bigint = 0 AND octet_length(utxo_hashes) >= $3)
+			     OR EXISTS (SELECT 1 FROM packed_tx_pages WHERE hash = $1 AND page = $2::bigint AND octet_length(utxo_hashes) >= $3)`,
+			sp.TxID[:], int64(pageOfVout(sp.Vout, s.pageSize)),
+			(int(slotOfVout(sp.Vout, s.pageSize))+1)*slotHashSize).Scan(&found); err != nil {
+			return errors.NewStorageError("packedsql: failed to look for output %s:%d", sp.TxID, sp.Vout, err)
+		}
+
+		if !found {
+			return errors.NewNotFoundError("packedsql: output %s:%d not found", sp.TxID, sp.Vout)
+		}
+	}
+
+	return nil
+}
+
+// unspendIn frees the outputs and skips one the store does not hold: a caller that deletes the
+// spender's record too must not keep it because a parent is gone. A nil spend is skipped.
 func (s *Store) unspendIn(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend, setLocked bool) error {
 	for _, sp := range spends {
-		if sp == nil || sp.TxID == nil || sp.SpendingData == nil || sp.SpendingData.TxID == nil {
+		if sp != nil && (sp.TxID == nil || sp.SpendingData == nil || sp.SpendingData.TxID == nil) {
 			return errors.NewInvalidArgumentError("packedsql: unspend needs the outpoint and its spending data")
 		}
 	}
 
-	if err := lockParents(ctx, dbTx, spends); err != nil {
+	if err := lockMasters(ctx, dbTx, parentHashes(spends)); err != nil {
 		return err
 	}
 
 	for _, sp := range spends {
+		if sp == nil {
+			continue
+		}
+
 		if err := s.unspendOne(ctx, dbTx, sp, setLocked); err != nil {
 			return err
 		}

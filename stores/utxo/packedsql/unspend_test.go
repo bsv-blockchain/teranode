@@ -4,9 +4,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/stretchr/testify/require"
 )
 
@@ -135,4 +137,45 @@ func TestUnspendDeleteAtHeight(t *testing.T) {
 
 	require.ErrorIs(t, store.Unspend(ctx, []*utxo.Spend{{TxID: &chainhash.Hash{1}}}), errors.ErrInvalidArgument,
 		"a spend without its spending data cannot name its spender")
+}
+
+// TestUnspendOfAMissingOutput pins that an output with no record is reported, and an output that is
+// not spent by the caller is not: a caller must learn that its reversal found nothing to reverse.
+func TestUnspendOfAMissingOutput(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	parent, absent := newTxWithUnspendableFirstOutput(t, int(store.pageSize)), newExtendedTx(t, 1, 930_000)
+
+	_, err := createTx(ctx, store, parent, 100)
+	require.NoError(t, err)
+
+	last := uint32(len(parent.Outputs) - 1) //nolint:gosec
+
+	for _, tc := range []struct {
+		name    string
+		tx      *bt.Tx
+		vout    uint32
+		missing bool
+	}{
+		{"unspent", parent, 1, false},
+		{"unspent, overflow page", parent, last, false},
+		{"not a UTXO", parent, 0, false},
+		{"past the last output", parent, last + 1, true},
+		{"past the last page", parent, 10 * store.pageSize, true},
+		{"no record", absent, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := store.Unspend(ctx, []*utxo.Spend{nil, {
+				TxID: tc.tx.TxIDChainHash(), Vout: tc.vout, SpendingData: spendpkg.NewSpendingData(&chainhash.Hash{1}, 0),
+			}})
+
+			if tc.missing {
+				require.ErrorIs(t, err, errors.ErrNotFound)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
 }

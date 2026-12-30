@@ -70,12 +70,19 @@ func (s *Store) readOverrideState(ctx context.Context, dbTx pgx.Tx, sp *utxo.Spe
 }
 
 func lockParents(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend) error {
-	parents := make([][]byte, len(spends))
-	for i, sp := range spends {
-		parents[i] = sp.TxID[:]
+	return lockMasters(ctx, dbTx, parentHashes(spends))
+}
+
+func parentHashes(spends []*utxo.Spend) [][]byte {
+	parents := make([][]byte, 0, len(spends))
+
+	for _, sp := range spends {
+		if sp != nil && sp.TxID != nil {
+			parents = append(parents, sp.TxID[:])
+		}
 	}
 
-	return lockMasters(ctx, dbTx, parents)
+	return parents
 }
 
 func (s *Store) FreezeUTXOs(ctx context.Context, spends []*utxo.Spend, tSettings *settings.Settings) error {

@@ -44,7 +44,7 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 // DeleteCompleteAndUnspend deletes the transaction's record, when created, and frees the outputs
 // its spends took, in one database transaction, so both happen or neither does.
 //
-// It locks the parents first, in the order SpendAndCreate takes them. A create of the same
+// It locks the parents and the record in one hash order, as every writer does. A create of the same
 // transaction that spends them therefore finishes before the record is read, or starts after the
 // unwind commits and spends them again. With created false a record that exists belongs to
 // another submission: the call is refused and nothing changes.
@@ -63,7 +63,7 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 	err := pgtx.Run(ctx, s.pool, "DeleteCompleteAndUnspend", func(dbTx pgx.Tx) error {
 		unowned, absent = false, false
 
-		if err := lockParents(ctx, dbTx, spends); err != nil {
+		if err := lockMasters(ctx, dbTx, append(parentHashes(spends), hash[:])); err != nil {
 			return err
 		}
 

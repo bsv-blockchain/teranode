@@ -177,6 +177,9 @@ func TestWritersLockMastersInHashOrder(t *testing.T) {
 		{"RemoveBlockIDs", func() error {
 			return store.RemoveBlockIDs(ctx, []utxo.BlockIDsRemoval{{TxHash: &hashes[0], BlockIDs: []uint32{1}}, {TxHash: &hashes[1], BlockIDs: []uint32{1}}})
 		}},
+		{"DeleteCompleteAndUnspend, a record that sorts before its parent", func() error {
+			return store.DeleteCompleteAndUnspend(ctx, low.TxIDChainHash(), spendsOf(0)[:1], true)
+		}},
 	}
 
 	for _, tc := range cases {

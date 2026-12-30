@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -118,4 +119,28 @@ func TestPrunerProviderSingleton(t *testing.T) {
 	deleted, err := svc1.Prune(context.Background(), 200, "testblock")
 	require.NoError(t, err)
 	require.Zero(t, deleted)
+}
+
+// TestDeleteCompleteAndUnspendSkipsWhatIsNotThere pins that a nil spend and a parent with no record
+// do not stop the unwind: there is nothing to free, and the record must still go.
+func TestDeleteCompleteAndUnspendSkipsWhatIsNotThere(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	parent := newExtendedTx(t, 1, 940_000)
+
+	_, err := createTx(ctx, store, parent, 100)
+	require.NoError(t, err)
+
+	child := newSpendingTx(t, parent, 0)
+
+	_, spends, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+
+	gone := *spends[0]
+	gone.TxID = &chainhash.Hash{1}
+
+	require.NoError(t, store.DeleteCompleteAndUnspend(ctx, child.TxIDChainHash(), []*utxo.Spend{nil, &gone, spends[0]}, true))
+	require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, 0))
+	require.Zero(t, tableCount(t, store.pool, "packed_txs", child.TxIDChainHash()[:]))
 }
