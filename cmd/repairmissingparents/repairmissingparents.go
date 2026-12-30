@@ -1155,10 +1155,49 @@ func (r *Repairer) mapBlocks(ctx context.Context, pm *peerTxMeta) (infos []utxo.
 			continue
 		}
 
+		subtreeHash := ""
+		if len(pm.SubtreeHashes) == n {
+			subtreeHash = pm.SubtreeHashes[i]
+		}
+
+		if err := r.checkSubtree(ctx, pm.BlockHashes[i], pm.SubtreeIdxs[i], subtreeHash); err != nil {
+			return nil, nil, false, err
+		}
+
 		infos = append(infos, *info)
 	}
 
 	return infos, notes, false, nil
+}
+
+// checkSubtree checks the subtree the peer places the transaction in against our own copy
+// of the block: the index must exist, and the hash, when the peer gives one, must match.
+// It does not prove that the subtree contains the transaction. A block without subtrees
+// holds only its coinbase, at index 0.
+func (r *Repairer) checkSubtree(ctx context.Context, hashStr string, subtreeIdx int, subtreeHash string) error {
+	blockHash, err := chainhash.NewHashFromStr(hashStr)
+	if err != nil {
+		return errors.NewProcessingError("peer block hash %q", hashStr, err)
+	}
+
+	block, err := r.chain.GetBlock(ctx, blockHash)
+	if err != nil {
+		return errors.NewServiceError("read block %s", blockHash.String(), err)
+	}
+
+	if subtreeIdx >= len(block.Subtrees) {
+		if subtreeIdx == 0 {
+			return nil
+		}
+
+		return errors.NewProcessingError("block %s has %d subtrees here, peer says the transaction is in subtree %d", blockHash.String(), len(block.Subtrees), subtreeIdx)
+	}
+
+	if subtreeHash != "" && block.Subtrees[subtreeIdx].String() != subtreeHash {
+		return errors.NewProcessingError("subtree %d of block %s is %s here, peer says %q", subtreeIdx, blockHash.String(), block.Subtrees[subtreeIdx].String(), subtreeHash)
+	}
+
+	return nil
 }
 
 // resolveBlock maps one peer block to a local block on our current chain. A non-empty

@@ -32,8 +32,8 @@ type Peer interface {
 }
 
 // peerTxMeta is the subset of GET /api/v1/txmeta/:hash/json the repair reads.
-// blockHashes is aligned with blockHeights and subtreeIdxs; an empty hash means the
-// peer could not resolve that block ID. MainChainIndex points at the entry on the
+// blockHashes and subtreeHashes are aligned with blockHeights and subtreeIdxs; an empty
+// hash means the peer could not resolve that block ID or subtree index. MainChainIndex points at the entry on the
 // peer's main chain, or is -1 when the peer could not determine it; it is nil when
 // the peer predates the field. isCoinbase is deliberately not read: the store derives
 // it from the transaction.
@@ -41,6 +41,7 @@ type peerTxMeta struct {
 	BlockHeights   []uint32 `json:"blockHeights"`
 	BlockHashes    []string `json:"blockHashes"`
 	SubtreeIdxs    []int    `json:"subtreeIdxs"`
+	SubtreeHashes  []string `json:"subtreeHashes"`
 	MainChainIndex *int     `json:"mainChainIndex"`
 }
 

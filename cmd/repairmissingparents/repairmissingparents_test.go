@@ -133,6 +133,7 @@ func (f *fixture) meta() map[string]any {
 		"blockHeights":   []uint32{f.blockHeight},
 		"blockHashes":    []string{f.blockHash.String()},
 		"subtreeIdxs":    []int{3},
+		"subtreeHashes":  []string{chainhash.HashH([]byte{3}).String()},
 		"mainChainIndex": 0,
 	}
 }
@@ -256,6 +257,18 @@ func spendOf(h chainhash.Hash, vout uint32) any {
 	return mock.MatchedBy(func(s *utxo.Spend) bool { return s != nil && s.TxID.IsEqual(&want) && s.Vout == vout })
 }
 
+// blockWithSubtrees is a block of four subtrees. The fixture parent is in the last one.
+func blockWithSubtrees() *model.Block {
+	block := &model.Block{}
+
+	for i := range 4 {
+		h := chainhash.HashH([]byte{byte(i)})
+		block.Subtrees = append(block.Subtrees, &h)
+	}
+
+	return block
+}
+
 // chainFor is a blockchain client in FSM state whose one block is on the current chain.
 func chainFor(state blockchain.FSMStateType, blockHash chainhash.Hash, blockID, height uint32) *blockchain.Mock {
 	chain := &blockchain.Mock{}
@@ -266,6 +279,7 @@ func chainFor(state blockchain.FSMStateType, blockHash chainhash.Hash, blockID, 
 		Return(&model.BlockHeader{}, &model.BlockHeaderMeta{ID: blockID, Height: height}, nil)
 	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{blockID}).Return(true, nil)
 	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{blockID + 1}).Return(true, nil)
+	chain.On("GetBlock", mock.Anything, hashPtr(blockHash)).Return(blockWithSubtrees(), nil)
 
 	return chain
 }
@@ -870,6 +884,20 @@ func TestChainMismatchAbortsRecord(t *testing.T) {
 			detail:  "subtree index -1",
 			outcome: OutcomeFailed,
 		},
+		{
+			name:    "subtree index past the block's subtrees",
+			meta:    func(m map[string]any) { m["subtreeIdxs"] = []int{4} },
+			detail:  "has 4 subtrees here, peer says the transaction is in subtree 4",
+			outcome: OutcomeFailed,
+		},
+		{
+			name: "subtree hash differs from the block's",
+			meta: func(m map[string]any) {
+				m["subtreeHashes"] = []string{chainhash.HashH([]byte("other-subtree")).String()}
+			},
+			detail:  "subtree 3 of block",
+			outcome: OutcomeFailed,
+		},
 	}
 
 	for _, tt := range tests {
@@ -886,6 +914,7 @@ func TestChainMismatchAbortsRecord(t *testing.T) {
 				chain.On("GetBlockHeader", mock.Anything, hashPtr(f.blockHash)).
 					Return(&model.BlockHeader{}, &model.BlockHeaderMeta{ID: f.blockID, Height: f.blockHeight}, nil)
 				chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{f.blockID}).Return(true, nil)
+				chain.On("GetBlock", mock.Anything, hashPtr(f.blockHash)).Return(blockWithSubtrees(), nil)
 			}
 
 			p := f.peer(f.spentItems())
