@@ -3233,6 +3233,49 @@ func TestIntegration_PrunedSpenderIsRecordedAsDeletedChild(t *testing.T) {
 	require.Error(t, err, "the pruned spender must not come back")
 }
 
+// The pruned spender is itself rebuilt in the same run, so it is not a deleted child: the
+// marker would refuse a spend that belongs to a record the store holds again.
+func TestIntegration_SpenderRebuiltInTheSameRunIsNotADeletedChild(t *testing.T) {
+	client, store := startAerospike(t)
+	ctx := context.Background()
+
+	const height = uint32(675000)
+	const blockID = uint32(98)
+	blockHash := chainhash.HashH([]byte("block-675000"))
+
+	require.NoError(t, store.SetBlockHeight(height))
+
+	// The report order is by hash. P must sort before S, so writing in that order would
+	// mark S before S is rebuilt.
+	var p, s *bt.Tx
+
+	for sats := uint64(9000); p == nil || p.TxID() > s.TxID(); sats-- {
+		p = bt.NewTx()
+		require.NoError(t, p.From(chainhash.HashH([]byte("gp-rebuilt-spender")).String(), 0, "51", 10000))
+		require.NoError(t, p.PayToAddress(payAddress, sats))
+
+		s = bt.NewTx()
+		require.NoError(t, s.From(p.TxID(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+		require.NoError(t, s.PayToAddress(payAddress, 8000))
+	}
+
+	pr := peerFor([]*bt.Tx{p, s}, p, blockHash, height, []peerUTXO{{Vout: 0, Status: statusSpent, SpendingData: spend.NewSpendingData(s.TxIDChainHash(), 0)}})
+	pr.metas[s.TxID()] = minedMeta(blockHash, height)
+	pr.utxos[s.TxID()] = []peerUTXO{{Vout: 0, Status: statusOK}}
+
+	r, out := newIntegrationRepairer(t, store, idleChainFor(blockHash, blockID, height), pr.serve(t).URL, Options{TxIDs: []chainhash.Hash{*p.TxIDChainHash(), *s.TxIDChainHash()}})
+
+	report, err := r.Run(ctx)
+	require.NoError(t, err, out.String())
+	require.Len(t, report.Results, 2)
+	require.False(t, report.Failed(), out.String())
+	require.True(t, report.Results[0].Parent.IsEqual(p.TxIDChainHash()), "the report stays in hash order")
+
+	require.Nil(t, readBins(t, client, store, p.TxIDChainHash())[fields.DeletedChildren.String()])
+	require.Equal(t, statusSpent, peerItemsFromStore(t, store, p)[0].Status)
+	require.Equal(t, statusOK, peerItemsFromStore(t, store, s)[0].Status)
+}
+
 // A pruned spender that also spent another parent Q cannot be replayed: on the
 // surviving Q the store refuses the re-spend of a deleted child. The parent is refused
 // during planning, nothing is written, and Q is unchanged.

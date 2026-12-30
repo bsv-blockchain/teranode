@@ -367,7 +367,7 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 		fmt.Fprintln(r.opts.Stdout, "result:")
 	}
 
-	for _, p := range plans {
+	for _, p := range writeOrder(plans) {
 		if !r.opts.DryRun && p.res.Outcome == OutcomePlanned {
 			if ctx.Err() != nil {
 				p.res.Outcome, p.res.Detail = OutcomeFailed, joinDetail(p.res.Detail, "interrupted before write; nothing written for this parent")
@@ -375,13 +375,50 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 				p.res = r.write(ctx, p, currentHeight)
 			}
 		}
+	}
 
+	for _, p := range plans {
 		report.Results = append(report.Results, p.res)
 	}
 
 	report.Write(r.opts.Stdout)
 
 	return report, nil
+}
+
+// writeOrder puts a parent after any of its pruned spenders that this run rebuilds too.
+// By then the spender is held here again, and write does not record it as deleted.
+func writeOrder(plans []*plan) []*plan {
+	pending := make(map[chainhash.Hash]*plan, len(plans))
+	for _, p := range plans {
+		pending[p.res.Parent] = p
+	}
+
+	ordered := make([]*plan, 0, len(plans))
+
+	var visit func(p *plan)
+
+	visit = func(p *plan) {
+		if _, ok := pending[p.res.Parent]; !ok {
+			return
+		}
+
+		delete(pending, p.res.Parent)
+
+		for _, c := range p.deletedChildren {
+			if spender, ok := pending[c.Spender]; ok {
+				visit(spender)
+			}
+		}
+
+		ordered = append(ordered, p)
+	}
+
+	for _, p := range plans {
+		visit(p)
+	}
+
+	return ordered
 }
 
 // planAll walks the queue of parents and plans each one. A spender that is unmined
@@ -788,7 +825,7 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 	}
 
 	for _, d := range sp.deletedChildren {
-		p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("spender %s of output %d was pruned here; it is recorded as a deleted child", d.Spender.String(), d.Vout))
+		p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("spender %s of output %d was pruned here; it is recorded as a deleted child unless this run rebuilds it", d.Spender.String(), d.Vout))
 	}
 
 	stale, err := r.findStaleChildRecords(parent, len(view.tx.Outputs))
@@ -890,7 +927,23 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 		return fail(outcome, "spend by %s: %v", spender.tx.TxID(), err)
 	}
 
-	if err := r.markDeletedChildren(parent, p.deletedChildren); err != nil {
+	deleted := make([]PlannedSpend, 0, len(p.deletedChildren))
+
+	for _, c := range p.deletedChildren {
+		held, err := r.exists(ctx, c.Spender)
+		if err != nil {
+			return fail(OutcomeFailed, "deleted children: %v", err)
+		}
+
+		if held {
+			res.Detail = joinDetail(res.Detail, fmt.Sprintf("spender %s was rebuilt in this run and is not recorded as a deleted child", c.Spender.String()))
+			continue
+		}
+
+		deleted = append(deleted, c)
+	}
+
+	if err := r.markDeletedChildren(parent, deleted); err != nil {
 		return fail(OutcomeFailed, "deleted children: %v", err)
 	}
 
