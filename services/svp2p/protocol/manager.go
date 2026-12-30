@@ -2980,12 +2980,19 @@ func (m *PeerManager) addConfiguredIP(addr string, remote net.Addr) {
 	}
 }
 
-// DisconnectHost drops every connection of a host the operator banned.
+// DisconnectHost drops every connection of a host or subnet the operator banned.
 func (m *PeerManager) DisconnectHost(host string) {
 	m.disconnectHost(host, "banned by operator", nil)
 }
 
+// disconnectHost drops the connections host covers, an IP or a CIDR subnet as in
+// the ban list. A host the ban list refuses covers none.
 func (m *PeerManager) disconnectHost(host, reason string, except *Peer) {
+	banned, err := parseBanHost(host)
+	if err != nil {
+		return
+	}
+
 	m.mu.Lock()
 	peers := make([]*Peer, 0, len(m.peers))
 
@@ -2997,12 +3004,7 @@ func (m *PeerManager) disconnectHost(host, reason string, except *Peer) {
 	m.mu.Unlock()
 
 	for _, p := range peers {
-		peerHost, _, err := net.SplitHostPort(p.Info().Addr)
-		if err != nil {
-			peerHost = p.Info().Addr
-		}
-
-		if peerHost == host {
+		if ip := net.ParseIP(hostOf(p.cfg.Conn.RemoteAddr())); ip != nil && banned.matches(ip) {
 			p.Disconnect(reason)
 		}
 	}

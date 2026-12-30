@@ -1158,11 +1158,16 @@ func (s *Server) GetPeers(_ context.Context, _ *emptypb.Empty) (*peer_api.GetPee
 func (s *Server) BanPeer(_ context.Context, req *peer_api.BanPeerRequest) (*peer_api.BanPeerResponse, error) {
 	host := banHost(req.Addr)
 
-	if err := s.banList.Add(host, time.Unix(req.Until, 0)); err != nil {
+	err := s.banList.Add(host, time.Unix(req.Until, 0))
+
+	// A ban that cannot be saved is in force until the node restarts, so its
+	// connections go before the error is reported.
+	s.manager.DisconnectHost(host)
+
+	if err != nil {
 		return nil, err
 	}
 
-	s.manager.DisconnectHost(host)
 	s.logger.Infof("[svp2p] banned %s until %d", host, req.Until)
 
 	return &peer_api.BanPeerResponse{Ok: true}, nil

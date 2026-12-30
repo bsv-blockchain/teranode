@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -149,6 +151,61 @@ func TestServerBanUnbanRoundTrip(t *testing.T) {
 	banned, err = srv.IsBanned(ctx, &peer_api.IsBannedRequest{IpOrSubnet: "1.2.3.4"})
 	require.NoError(t, err)
 	require.False(t, banned.IsBanned)
+}
+
+// An operator's ban must end the open connections it covers, also for a subnet
+// and when the ban list cannot be saved, which is still reported.
+func TestServerBanPeerDropsOpenConnections(t *testing.T) {
+	cases := []struct {
+		name       string
+		ban        string
+		unwritable bool
+		wantErr    bool
+		wantDrop   bool
+	}{
+		{name: "address", ban: "127.0.0.1", wantDrop: true},
+		{name: "address and port", ban: "127.0.0.1:8333", wantDrop: true},
+		{name: "subnet", ban: "127.0.0.0/8", wantDrop: true},
+		{name: "another subnet", ban: "10.0.0.0/8"},
+		{name: "address, ban list not writable", ban: "127.0.0.1", unwritable: true, wantErr: true, wantDrop: true},
+		{name: "subnet, ban list not writable", ban: "127.0.0.0/8", unwritable: true, wantErr: true, wantDrop: true},
+		{name: "invalid host", ban: "not-an-address", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newTestServer(t)
+
+			cancel := startServer(t, srv)
+			defer cancel()
+
+			defer func() { require.NoError(t, srv.Stop(context.Background())) }()
+
+			nc, err := net.Dial("tcp", srv.manager.ListenAddrs()[0])
+			require.NoError(t, err)
+
+			defer func() { _ = nc.Close() }()
+
+			local := wire.NewNetAddressIPPort(net.IPv4(127, 0, 0, 1), 8333, 0)
+			require.NoError(t, wire.WriteMessage(nc, wire.NewMsgVersion(local, local, 4321, 0), wire.ProtocolVersion, srv.settings.ChainCfgParams.Net))
+			require.Eventually(t, func() bool { return srv.manager.ConnectedCount() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+			if tc.unwritable {
+				require.NoError(t, os.Mkdir(filepath.Join(srv.settings.Legacy.WorkingDir, "banlist.json"), 0o700))
+			}
+
+			_, err = srv.BanPeer(context.Background(), &peer_api.BanPeerRequest{Addr: tc.ban, Until: time.Now().Add(time.Hour).Unix()})
+			require.Equal(t, tc.wantErr, err != nil, "%v", err)
+
+			if tc.wantDrop {
+				require.Eventually(t, func() bool { return srv.manager.ConnectedCount() == 0 }, 5*time.Second, 10*time.Millisecond)
+
+				return
+			}
+
+			require.Never(t, func() bool { return srv.manager.ConnectedCount() == 0 }, 300*time.Millisecond, 10*time.Millisecond)
+		})
+	}
 }
 
 func TestServerClearBanned(t *testing.T) {
