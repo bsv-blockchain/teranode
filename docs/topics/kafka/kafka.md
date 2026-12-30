@@ -465,7 +465,7 @@ The consumer group ID is **not** a URL parameter — it is passed as an argument
 **Example Consumer URL:**
 
 ```text
-kafka://localhost:9092/transactions?partitions=4&replay=0
+kafka://localhost:9092/transactions?partitions=4&replay=0&flush_frequency=10ms
 ```
 
 ### Producer Configuration Parameters
@@ -478,14 +478,14 @@ When configuring Kafka producers via URL, the following query parameters are sup
 | `replication` | int | 1 | Replication factor for topic |
 | `retention` | string | "600000" | Message retention period (ms) |
 | `segment_bytes` | string | "1073741824" | Segment size in bytes (1GB) |
-| `flush_bytes` | int | varies | Flush threshold in bytes (1MB async, 1KB sync) |
-| `flush_messages` | int | 50000 | Number of messages before flush |
-| `flush_frequency` | string | "10s" | Time-based flush frequency |
+| `flush_bytes` | int | varies | Largest batch in bytes. Values below 1MB are raised to 1MB, which is also the effective default |
+| `flush_messages` | int | 50000 | Async only. Most messages the Kafka client holds unsent or unacknowledged at once. At `1`, each message waits for the one before it to be acknowledged. A lone message still waits for `flush_frequency`, even at `1` |
+| `flush_frequency` | string | "10s" | Async only. How long the Kafka client holds a message while it waits for more. This is what sends a lone message, so set it to a few milliseconds on topics such as `blocks` and `subtrees`. Leaving it out means 10 seconds |
 
 **Example Producer URL:**
 
 ```text
-kafka://localhost:9092/blocks?partitions=2&replication=3&retention=3600000&flush_frequency=5s
+kafka://localhost:9092/blocks?partitions=2&replication=3&retention=3600000&flush_frequency=5ms
 ```
 
 ### Advanced Consumer Parameters
@@ -510,7 +510,7 @@ Advanced URL parameters for fine-tuning consumer behavior and timeout configurat
 Services that process messages slowly (e.g., subtree validation with large datasets) need increased timeouts to prevent partition abandonment:
 
 ```text
-kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=90000&heartbeatInterval=20000
+kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=90000&heartbeatInterval=20000&flush_frequency=5ms
 ```
 
 This configuration:
@@ -524,10 +524,10 @@ Control how consumers handle offset out of range errors:
 
 ```text
 # Skip to latest on offset error (recommended for non-critical data)
-kafka://localhost:9092/txmeta?offsetReset=latest
+kafka://localhost:9092/txmeta?offsetReset=latest&flush_frequency=10ms
 
 # Reprocess from earliest on offset error (for critical data recovery)
-kafka://localhost:9092/blocks?offsetReset=earliest
+kafka://localhost:9092/blocks?offsetReset=earliest&flush_frequency=5ms
 ```
 
 **Offset Reset Strategies**:
@@ -599,7 +599,7 @@ validator_kafka_maxMessageBytes=1048576  # 1MB threshold
 #### Critical Processing Service (Block Validation)
 
 ```text
-kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&replay=0
+kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&flush_frequency=5ms&replay=0
 ```
 
 `autoCommit` is not a URL parameter and cannot be set via `kafka_blocksConfig` — Block Validation's consumer group is always constructed with `autoCommit=false` in code (`daemon/daemon_kafka.go`).
@@ -607,7 +607,7 @@ kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&replay=0
 #### Metadata Service (Subtree Validation)
 
 ```text
-kafka_txmetaConfig=kafka://localhost:9092/txmeta?partitions=2&replay=1
+kafka_txmetaConfig=kafka://localhost:9092/txmeta?partitions=2&replay=1&flush_frequency=10ms
 ```
 
 `autoCommit` is not a URL parameter here either — the txmeta consumer group is always constructed with `autoCommit=true` in code (`daemon/daemon_kafka.go`).
