@@ -511,7 +511,7 @@ func (r *Repairer) requirePeerOnOurChain(ctx context.Context) error {
 	theirs, err := r.peer.GetBlockHashAtHeight(ctx, tipMeta.Height)
 	if err != nil {
 		if errors.Is(err, errors.ErrNotFound) {
-			return errors.NewProcessingError("the peer has no block at our tip height %d (%s): it is behind this node, so it cannot be trusted for the outputs this node already records as spent; use a peer at or past our tip", tipMeta.Height, ours.String(), err)
+			return errors.NewProcessingError("the peer has no block at our tip height %d (%s): it is behind this node, or --peer is not the base URL of an asset service; use a peer at or past our tip", tipMeta.Height, ours.String(), err)
 		}
 
 		return errors.NewServiceError("failed to read the peer's block at our tip height %d", tipMeta.Height, err)
@@ -710,6 +710,11 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 	view, outcome := r.readPeer(ctx, parent, &p.res)
 	if outcome != "" {
 		p.res.Outcome = outcome
+
+		if present && outcome == OutcomePeerPruned {
+			p.res.Detail = joinDetail(p.res.Detail, "the record is present here but was not compared with a peer; use a peer that still holds it")
+		}
+
 		return p, nil
 	}
 
@@ -1229,14 +1234,14 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 		switch {
 		case !stored && (u.Status == statusOK || u.Status == statusNotFound):
 		case !stored:
-			problems = append(problems, fmt.Sprintf("output %d is unspendable but peer reports %s", vout, u.Status))
+			problems = append(problems, fmt.Sprintf("output %d is unspendable but peer reports %q", vout, u.Status))
 		case u.Status == statusOK || u.Status == statusImmature:
 		case u.Status == statusSpent && u.SpendingData != nil && u.SpendingData.TxID != nil:
 			spends = append(spends, PlannedSpend{Vout: u.Vout, Spender: *u.SpendingData.TxID, Vin: u.SpendingData.Vin})
 		case u.Status == statusSpent:
 			problems = append(problems, fmt.Sprintf("output %d is SPENT without spending data", vout))
 		default:
-			problems = append(problems, fmt.Sprintf("output %d is %s", vout, u.Status))
+			problems = append(problems, fmt.Sprintf("output %d is %q", vout, u.Status))
 		}
 	}
 

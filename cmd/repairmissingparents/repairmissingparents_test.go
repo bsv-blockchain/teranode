@@ -773,6 +773,22 @@ func TestNonExtendedSpenderIsRejected(t *testing.T) {
 	assertNoWrites(t, store)
 }
 
+// The peer cannot confirm a present record that it has pruned itself. The report says the
+// record is here, so the operator does not read it as a hole that cannot be rebuilt.
+func TestPresentRecordPrunedAtThePeerSaysItIsPresent(t *testing.T) {
+	f := newFixture(t)
+	other := chainhash.HashH([]byte("unknown-to-peer"))
+
+	store := baseStore()
+	store.On("Get", mock.Anything, hashPtr(other), mock.Anything).Return(&meta.Data{}, nil)
+
+	r, _ := newRepairer(t, store, idleChain(t, f), f.peerServer(t, f.spentItems()).URL, Options{TxIDs: []chainhash.Hash{other}})
+
+	res := runOne(t, r)
+	require.Equal(t, OutcomePeerPruned, res.Outcome)
+	require.Contains(t, res.Detail, "the record is present here but was not compared")
+}
+
 func TestChainMismatchAbortsRecord(t *testing.T) {
 	f := newFixture(t)
 	parentHash := *f.parent.TxIDChainHash()
@@ -930,12 +946,13 @@ func TestPeerOutputStateMustBeUnambiguous(t *testing.T) {
 		items  []peerUTXO
 		detail string
 	}{
-		{"frozen", []peerUTXO{{Vout: 0, Status: "FROZEN", SpendingData: spent}, {Vout: 1, Status: statusOK}}, "output 0 is FROZEN"},
-		{"conflicting", []peerUTXO{{Vout: 0, Status: "CONFLICTING"}, {Vout: 1, Status: statusOK}}, "output 0 is CONFLICTING"},
-		{"locked", []peerUTXO{{Vout: 0, Status: "LOCKED"}, {Vout: 1, Status: statusOK}}, "output 0 is LOCKED"},
-		{"not found (peer lookup failed)", []peerUTXO{{Vout: 0, Status: statusNotFound}, {Vout: 1, Status: statusOK}}, "output 0 is NOT_FOUND"},
+		{"frozen", []peerUTXO{{Vout: 0, Status: "FROZEN", SpendingData: spent}, {Vout: 1, Status: statusOK}}, `output 0 is "FROZEN"`},
+		{"conflicting", []peerUTXO{{Vout: 0, Status: "CONFLICTING"}, {Vout: 1, Status: statusOK}}, `output 0 is "CONFLICTING"`},
+		{"locked", []peerUTXO{{Vout: 0, Status: "LOCKED"}, {Vout: 1, Status: statusOK}}, `output 0 is "LOCKED"`},
+		{"not found (peer lookup failed)", []peerUTXO{{Vout: 0, Status: statusNotFound}, {Vout: 1, Status: statusOK}}, `output 0 is "NOT_FOUND"`},
 		{"spent without spending data", []peerUTXO{{Vout: 0, Status: statusSpent}, {Vout: 1, Status: statusOK}}, "SPENT without spending data"},
-		{"unknown status", []peerUTXO{{Vout: 0, Status: "WHATEVER"}, {Vout: 1, Status: statusOK}}, "output 0 is WHATEVER"},
+		{"unknown status", []peerUTXO{{Vout: 0, Status: "WHATEVER"}, {Vout: 1, Status: statusOK}}, `output 0 is "WHATEVER"`},
+		{"control characters", []peerUTXO{{Vout: 0, Status: "X\x1b[2J\nfake"}, {Vout: 1, Status: statusOK}}, `output 0 is "X\x1b[2J\nfake"`},
 		{"missing output", []peerUTXO{{Vout: 0, Status: statusOK}}, "state for 1 outputs, transaction has 2"},
 		{"duplicate output", []peerUTXO{{Vout: 0, Status: statusOK}, {Vout: 0, Status: statusOK}}, "duplicate or out-of-range output 0"},
 		{"out of range output", []peerUTXO{{Vout: 0, Status: statusOK}, {Vout: 7, Status: statusOK}}, "duplicate or out-of-range output 7"},
@@ -1310,26 +1327,31 @@ func TestInvalidPeerURLIsRefusedWithoutPrintingIt(t *testing.T) {
 	require.NotContains(t, err.Error(), "zzss")
 }
 
-func TestHTTPPeerRetriesTransientNotFound(t *testing.T) {
-	var calls atomic.Int32
+func TestHTTPPeerRetriesTransientFailures(t *testing.T) {
+	// 429 is the asset service's rate limiter, which a scan of many parents reaches.
+	for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) < 3 {
-			http.NotFound(w, r)
-			return
-		}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) < 3 {
+					w.WriteHeader(status)
+					return
+				}
 
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	t.Cleanup(srv.Close)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(srv.Close)
 
-	p := NewHTTPPeer(srv.URL, nil)
-	p.retryDelay = time.Millisecond
+			p := NewHTTPPeer(srv.URL, nil)
+			p.retryDelay = time.Millisecond
 
-	body, err := p.get(context.Background(), "/x")
-	require.NoError(t, err)
-	require.Equal(t, `{"ok":true}`, string(body))
-	require.Equal(t, int32(3), calls.Load())
+			body, err := p.get(context.Background(), "/x")
+			require.NoError(t, err)
+			require.Equal(t, `{"ok":true}`, string(body))
+			require.Equal(t, int32(3), calls.Load())
+		})
+	}
 }
 
 func TestHTTPPeerPersistentNotFoundIsNotFound(t *testing.T) {
@@ -1560,7 +1582,7 @@ func TestPeerNotOnOurChainIsRefused(t *testing.T) {
 		blocks func(f *fixture) map[uint32][]byte
 		want   string
 	}{
-		{"peer behind our tip", func(*fixture) map[uint32][]byte { return map[uint32][]byte{} }, "the peer has no block at our tip height"},
+		{"peer behind our tip", func(*fixture) map[uint32][]byte { return map[uint32][]byte{} }, "or --peer is not the base URL of an asset service"},
 		{"peer on another fork", func(f *fixture) map[uint32][]byte {
 			return map[uint32][]byte{f.blockHeight + tipAbove: forkBlock}
 		}, "the peer follows another chain"},
@@ -2499,7 +2521,7 @@ func TestUnspendableOutputWithAnyOtherStateIsRefused(t *testing.T) {
 
 			res := runOne(t, r)
 			require.Equal(t, OutcomePeerStateUnusable, res.Outcome)
-			require.Contains(t, res.Detail, "output 2 is unspendable but peer reports "+status)
+			require.Contains(t, res.Detail, "output 2 is unspendable but peer reports "+strconv.Quote(status))
 			assertNoWrites(t, store)
 		})
 	}

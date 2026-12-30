@@ -110,9 +110,9 @@ func NewHTTPPeer(baseURL string, client *http.Client) *HTTPPeer {
 	}
 }
 
-// get fetches path from the peer. A transport error, a 5xx or a 404 is retried with
-// a growing delay, so a peer that is restarting is not mistaken for one that has
-// pruned the record. A 404 that persists is returned as errors.ErrNotFound.
+// get fetches path from the peer. A transport error, a 5xx, a 429 or a 404 is retried
+// with a growing delay, so a peer that is restarting is not mistaken for one that has
+// pruned the record, and its rate limiter does not fail a long scan. A 404 that persists is returned as errors.ErrNotFound.
 func (p *HTTPPeer) get(ctx context.Context, path string) ([]byte, error) {
 	var lastErr error
 
@@ -165,7 +165,7 @@ func (p *HTTPPeer) getOnce(ctx context.Context, path string) ([]byte, bool, erro
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
 			return nil, true, errors.NewNotFoundError("peer has no record for %s", path)
-		case resp.StatusCode >= http.StatusInternalServerError:
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError:
 			return nil, true, errors.NewServiceError("peer %s returned %d: %q", path, resp.StatusCode, snippet)
 		default:
 			return nil, false, errors.NewServiceError("peer %s returned %d: %q", path, resp.StatusCode, snippet)
