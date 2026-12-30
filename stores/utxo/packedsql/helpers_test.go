@@ -22,7 +22,8 @@ func createTx(ctx context.Context, store *Store, tx *bt.Tx, blockHeight uint32, 
 
 // spendTx spends the inputs of tx without storing it.
 func spendTx(ctx context.Context, store *Store, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error) {
-	opts := []utxo.CreateOption{utxo.WithSpendOnly()}
+	opts := make([]utxo.CreateOption, 0, 1+len(ignoreFlags))
+	opts = append(opts, utxo.WithSpendOnly())
 
 	for _, ig := range ignoreFlags {
 		opts = append(opts, func(o *utxo.CreateOptions) { o.IgnoreFlags = ig })

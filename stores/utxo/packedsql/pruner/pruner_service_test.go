@@ -338,7 +338,7 @@ func TestPruneChecksVictimsAgainUnderTheirLocks(t *testing.T) {
 // OP_RETURN) and whose vout 1 is a real UTXO. page0_count is therefore 1 while the spend
 // slot that matters lives at index 1 — a defensive scan driven by page0_count would only
 // look at slot 0 and never see the spender.
-func newShiftedParentTx(t *testing.T) *bt.Tx {
+func newShiftedParentTx(t *testing.T, spendable int) *bt.Tx {
 	t.Helper()
 
 	tx := bt.NewTx()
@@ -356,7 +356,9 @@ func newShiftedParentTx(t *testing.T) *bt.Tx {
 		LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 0x01, 0x02}),
 	})
 
-	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 830_000))
+	for i := range spendable {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 2_000+uint64(i))) //nolint:gosec
+	}
 
 	return tx
 }
@@ -378,46 +380,55 @@ func newChildOfVout(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
 	return tx
 }
 
-// TestPruneDefensiveScansAllSlots pins that defensive pruning inspects every spend slot,
-// not just the first page0_count of them. With an unspendable output at vout 0 the spender
-// recorded at slot 1 must still hold the row back until the child is stably mined.
+// TestPruneDefensiveScansAllSlots pins that defensive pruning inspects every spend slot, not just
+// the first page0_count of them, and those of the overflow pages. A spender that is not stably mined
+// holds the row back wherever it is recorded.
 func TestPruneDefensiveScansAllSlots(t *testing.T) {
 	store, pool, tSettings := newStoreAndPool(t, true)
 	ctx := context.Background()
 
-	parent := newShiftedParentTx(t)
+	pageSize := tSettings.UtxoStore.PackedSQLPageSize
 
-	_, err := createTx(ctx, store, parent, 100,
-		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
-	require.NoError(t, err)
+	for _, tc := range []struct {
+		name       string
+		spendable  int
+		vout       uint32
+		page0Count int
+	}{
+		{"past an unspendable output", 1, 1, 1},
+		{"on an overflow page", pageSize, uint32(pageSize), pageSize - 1}, //nolint:gosec
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := newShiftedParentTx(t, tc.spendable)
 
-	var page0Count int
+			_, err := createTx(ctx, store, parent, 100,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+			require.NoError(t, err)
 
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT page0_count FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&page0Count))
-	require.Equal(t, 1, page0Count, "only vout 1 is a UTXO, so the spender slot sits past page0_count")
+			var page0Count int
 
-	child := newChildOfVout(t, parent, 1)
+			require.NoError(t, pool.QueryRow(ctx,
+				`SELECT page0_count FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&page0Count))
+			require.Equal(t, tc.page0Count, page0Count)
 
-	_, _, err = store.SpendAndCreate(ctx, child, 101)
-	require.NoError(t, err)
+			_, _, err = store.SpendAndCreate(ctx, newChildOfVout(t, parent, tc.vout), 101)
+			require.NoError(t, err)
 
-	// Tombstone the parent directly: the point under test is the defensive scan, not the
-	// path that sets delete_at_height.
-	_, err = pool.Exec(ctx,
-		`UPDATE packed_txs SET delete_at_height = 150 WHERE hash = $1`, parent.TxIDChainHash()[:])
-	require.NoError(t, err)
+			// Set the height directly: the point under test is the defensive scan, not the path that
+			// stamps it.
+			_, err = pool.Exec(ctx,
+				`UPDATE packed_txs SET delete_at_height = 150 WHERE hash = $1`, parent.TxIDChainHash()[:])
+			require.NoError(t, err)
 
-	svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool})
-	require.NoError(t, err)
+			svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool})
+			require.NoError(t, err)
 
-	deleted, err := svc.Prune(ctx, 200, "testblock")
-	require.NoError(t, err)
-	require.Zero(t, deleted, "parent spent by an unmined child must not be deleted")
+			deleted, err := svc.Prune(ctx, 200, "testblock")
+			require.NoError(t, err)
+			require.Zero(t, deleted, "parent spent by an unmined child must not be deleted")
 
-	var n int
-
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT count(*) FROM packed_txs WHERE hash = $1`, parent.TxIDChainHash()[:]).Scan(&n))
-	require.Equal(t, 1, n)
+			stored, _ := isStored(t, pool, parent)
+			require.True(t, stored)
+		})
+	}
 }
