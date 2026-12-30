@@ -465,7 +465,7 @@ The consumer group ID is **not** a URL parameter — it is passed as an argument
 **Example Consumer URL:**
 
 ```text
-kafka://localhost:9092/transactions?partitions=4&replay=0
+kafka://localhost:9092/transactions?partitions=4&replay=0&flush_frequency=10ms
 ```
 
 ### Producer Configuration Parameters
@@ -510,7 +510,7 @@ Advanced URL parameters for fine-tuning consumer behavior and timeout configurat
 Services that process messages slowly (e.g., subtree validation with large datasets) need increased timeouts to prevent partition abandonment:
 
 ```text
-kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=90000&heartbeatInterval=20000
+kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=90000&heartbeatInterval=20000&flush_frequency=5ms
 ```
 
 This configuration:
@@ -524,10 +524,10 @@ Control how consumers handle offset out of range errors:
 
 ```text
 # Skip to latest on offset error (recommended for non-critical data)
-kafka://localhost:9092/txmeta?offsetReset=latest
+kafka://localhost:9092/txmeta?offsetReset=latest&flush_frequency=10ms
 
 # Reprocess from earliest on offset error (for critical data recovery)
-kafka://localhost:9092/blocks?offsetReset=earliest
+kafka://localhost:9092/blocks?offsetReset=earliest&flush_frequency=5ms
 ```
 
 **Offset Reset Strategies**:
@@ -607,7 +607,7 @@ kafka_blocksConfig=kafka://localhost:9092/blocks?partitions=4&flush_frequency=5m
 #### Metadata Service (Subtree Validation)
 
 ```text
-kafka_txmetaConfig=kafka://localhost:9092/txmeta?partitions=2&replay=1
+kafka_txmetaConfig=kafka://localhost:9092/txmeta?partitions=2&replay=1&flush_frequency=10ms
 ```
 
 `autoCommit` is not a URL parameter here either — the txmeta consumer group is always constructed with `autoCommit=true` in code (`daemon/daemon_kafka.go`).

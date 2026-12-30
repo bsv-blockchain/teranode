@@ -84,7 +84,7 @@ memory://test_blocks?partitions=2
 **Example Consumer URL:**
 
 ```text
-kafka://localhost:9092/subtrees?partitions=8&sessionTimeout=15000&heartbeatInterval=5000
+kafka://localhost:9092/subtrees?partitions=8&sessionTimeout=15000&heartbeatInterval=5000&flush_frequency=5ms
 ```
 
 **Example Async Producer URL:**
@@ -278,7 +278,7 @@ kafka://localhost:9092/txmeta?partitions=8&replication=3&retention=3600000&flush
 ### Slow Processing Consumer
 
 ```text
-kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=60000&heartbeatInterval=20000
+kafka://localhost:9092/subtrees?partitions=4&sessionTimeout=60000&heartbeatInterval=20000&flush_frequency=5ms
 ```
 
 ### Low-Latency Producer
@@ -290,7 +290,7 @@ kafka://localhost:9092/blocks?partitions=1&flush_frequency=5ms
 ### Offset Reset Consumer
 
 ```text
-kafka://localhost:9092/blocks?partitions=2&offsetReset=latest&replay=0
+kafka://localhost:9092/blocks?partitions=2&offsetReset=latest&replay=0&flush_frequency=5ms
 ```
 
 ### TLS-Enabled Configuration
