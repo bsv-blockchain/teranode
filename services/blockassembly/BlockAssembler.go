@@ -6083,20 +6083,48 @@ func (b *BlockAssembler) laneViewOfBestChain(txHash chainhash.Hash, parentHash *
 	return snap.ViewOfIDs(bestBlockIDsMap), nil
 }
 
+// inputCheckIterator opens what the input check lists: the unmined scan, or at
+// utxostore_laneMigration lanes the lane window for the chain ids ending at header and height, loaded
+// without acting on the running cap. A missing external file fails it, as it fails the scan.
+func (b *BlockAssembler) inputCheckIterator(ctx context.Context, header *model.BlockHeader, height uint32, ids map[uint32]bool) (utxo.UnminedTxIterator, error) {
+	if b.settings == nil || b.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
+		return b.utxoStore.GetUnminedTxIterator()
+	}
+
+	rc, err := b.newReloadCap(ctx, header, height)
+	if err != nil {
+		return nil, err
+	}
+
+	if rc != nil {
+		rc.acts, rc.dryRun = false, true
+	}
+
+	it, err := b.openLaneWindowLoad(ctx, rc, ids, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return it, nil
+}
+
 // CheckInputValidation iterates all unmined transactions and checks whether their inputs
 // are still validly spent by those transactions, without modifying any state.
-// Unlike ResetWithInputValidation, this method is read-only — it does not mark
+// Unlike ResetWithInputValidation, this method is read-only: it does not mark
 // any transactions as conflicting. Returns the count of unmined transactions
 // found to have invalid inputs, or an error if the check cannot be performed.
+// The list is the store's unmined marker scan. At utxostore_laneMigration lanes, where
+// no block clears the marker or sets it again, it is the lane window judged by the rows.
 func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) {
-	bestBlockHeader, _ := b.CurrentBlock()
+	bestBlockHeader, bestBlockHeight := b.CurrentBlock()
 	if bestBlockHeader == nil {
 		return 0, errors.NewProcessingError("current block header is not initialized", nil)
 	}
 	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	headerCount := uint64(1000)
 	if atLanes {
-		headerCount = max(headerCount, uint64(b.settings.LaneDepth())+1)
+		// the lane window's view needs the whole chain, as the reload's does
+		headerCount = uint64(bestBlockHeight) + 1
 	}
 	bestBlockHeaderIDs, err := b.blockchainClient.GetBlockHeaderIDs(ctx, bestBlockHeader.Hash(), headerCount)
 	if err != nil {
@@ -6107,6 +6135,13 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	for _, id := range bestBlockHeaderIDs {
 		bestBlockHeaderIDsMap[id] = true
 	}
+
+	// Opened before the lane snapshot below is taken: at lanes this waits for the index to hold the tip.
+	it, err := b.inputCheckIterator(ctx, bestBlockHeader, bestBlockHeight, bestBlockHeaderIDsMap)
+	if err != nil {
+		return 0, errors.NewProcessingError(errGettingUnminedTxIterator, err)
+	}
+	defer it.Close()
 
 	// At utxostore_laneMigration lanes no mined write fills block IDs or clears unmined_since, so a
 	// transaction's own mined state comes from the lane rows of the best chain. One the index cannot
@@ -6121,12 +6156,6 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 			laneView, _ = laneSnap.ViewFrom(*bestBlockHeader.Hash())
 		}
 	}
-
-	it, err := b.utxoStore.GetUnminedTxIterator()
-	if err != nil {
-		return 0, errors.NewProcessingError(errGettingUnminedTxIterator, err)
-	}
-	defer it.Close()
 
 	invalidCount := 0
 	for {

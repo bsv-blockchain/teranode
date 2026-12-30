@@ -376,6 +376,9 @@ block that the rest of the network accepted.
 The node process must be stopped first, and the FSM state stored in the
 blockchain DB must read `IDLE`.
 
+The command refuses to run at `utxostore_laneMigration=lanes`, and no option
+overrides that. A node that needs a rewind there has to be reset.
+
 Options:
 
 - `--target-height`: Height to rewind to (default: `-1`, meaning read Block Assembly's persisted height from `state["BlockAssembler"]`)

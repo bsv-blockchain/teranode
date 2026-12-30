@@ -390,6 +390,23 @@ type lookupResult struct {
 	// batch's COMMIT reported failure, outside any get batch.
 	wantLane bool
 	lanes    map[chainhash.Hash]uint64
+
+	// identRows holds, at utxostore_laneMigration lanes, the transactions an identity row answered:
+	// the reclaim keeps their carried bodies, so they are looked for (readCarriedBodies).
+	identRows map[chainhash.Hash]struct{}
+}
+
+// noteIdentRow records that an identity row answered h. A read that leaves bodies out records nothing.
+func (r *lookupResult) noteIdentRow(h chainhash.Hash) {
+	if r.noBody {
+		return
+	}
+
+	if r.identRows == nil {
+		r.identRows = map[chainhash.Hash]struct{}{}
+	}
+
+	r.identRows[h] = struct{}{}
 }
 
 func newLookupResult(n int) lookupResult {
@@ -846,7 +863,9 @@ SELECT k.txid, c.raw_tx
 // mayHaveCarriedBody reports whether a record with no body could have one in tx_body_carry. It
 // is the reclaim rule's keep condition, read against the floor the reclaim itself recorded
 // (carryFloor): a waiting transaction keeps its carried body, and a mined one keeps it while one
-// of its blocks is above the floor. So a body the table still holds is always looked for, and
+// of its blocks is above the floor. At utxostore_laneMigration lanes the reclaim also keeps the
+// body of any identity row, which readCarriedBodies asks beside this (lookupResult.identRows). So a
+// body the table still holds is looked for, and
 // the probe stays off the common read: an old parent whose partition aged out in the ordinary way
 // is mined below the floor, and below the checkpoint, where bodies may never have been written
 // at all, nothing was ever carried.
@@ -909,7 +928,7 @@ func (s *Store) readCarriedBodies(ctx context.Context, hashes []chainhash.Hash, 
 			floor, haveFloor = f, true
 		}
 
-		if !s.mayHaveCarriedBody(d, floor) {
+		if _, kept := res.identRows[hashes[i]]; !kept && !s.mayHaveCarriedBody(d, floor) {
 			continue
 		}
 
@@ -1015,6 +1034,10 @@ func (s *Store) readIdentGroup(ctx context.Context, g leafBatch, res *lookupResu
 		}
 
 		res.found[h] = data
+
+		if s.laneRuleDecides() {
+			res.noteIdentRow(h)
+		}
 	}
 
 	if err := rows.Err(); err != nil {
@@ -1744,6 +1767,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 				}
 
 				res.found[h] = data
+
+				if s.laneRuleDecides() {
+					res.noteIdentRow(h)
+				}
 			}
 
 			return
@@ -1767,9 +1794,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 
 	lookupTier2Answered.Inc()
 
-	if !hasIdent && first.utxoZero {
+	if !hasIdent && first.utxoZero && !s.stopsMinedWrites() {
 		// Containment exists, so the transaction answers, and the UTXO at (0,0) with no
-		// identity row is a real break of invariant I1, counted.
+		// identity row is a real break of invariant I1, counted. At utxostore_laneMigration lanes
+		// it is how a retired transaction looks until its partition drops, so nothing is counted.
 		lookupI1Violations.Inc()
 	}
 
@@ -1797,6 +1825,10 @@ func (s *Store) settleTier2(h chainhash.Hash, rows []tier2Row, res *lookupResult
 		}
 
 		res.found[h] = data
+
+		if hasIdent && s.laneRuleDecides() {
+			res.noteIdentRow(h)
+		}
 	}
 
 	for _, m := range mined {

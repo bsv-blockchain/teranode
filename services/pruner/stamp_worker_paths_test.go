@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	blockassembly_api "github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/bsv-blockchain/teranode/util/chainancestry"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -574,4 +575,10 @@ func TestFindStamperIsNilWithoutAStoreOrWithAZeroWidthStamp(t *testing.T) {
 	require.Nil(t, (&Server{}).findStamper())
 	require.Nil(t, (&Server{utxoStore: stampingStore{stamp: nil}}).findStamper())
 	require.Nil(t, (&Server{utxoStore: stampingStore{stamp: pruner.NoStamp}}).findStamper())
+
+	// At lanes a store with nothing to stamp, as Aerospike's, still logs nothing.
+	logs := &infoRecorder{}
+	lanes := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationLanes}}
+	require.Nil(t, (&Server{logger: logs, settings: lanes, utxoStore: stampingStore{stamp: pruner.NoStamp}}).findStamper())
+	require.Empty(t, logs.lines)
 }

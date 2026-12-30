@@ -34,8 +34,11 @@ import (
 // reloadCap judges one reload's records against the running cap.
 type reloadCap struct {
 	// acts is settings.UtxoStoreSettings.RunningCapActs: the reload locks and drops what is over the
-	// cap; otherwise it only counts it
+	// cap; otherwise it only counts it. The input check clears it.
 	acts bool
+	// dryRun is set by the input check (CheckInputValidation): its window load runs no parent check
+	// and does not beat the heartbeat.
+	dryRun bool
 	// laneCap is the cap read, nil when the target is within the cap and nothing is over it.
 	laneCap *lane.Cap
 	// height is the reload target's height.

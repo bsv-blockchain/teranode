@@ -494,14 +494,16 @@ CREATE TABLE IF NOT EXISTS preserved_parent (
 --
 -- A row here does not mean the transaction is unmined. The marker, off_chain_since, says
 -- that: NULL means the last thing the store was told is that a main-chain block contains the
--- transaction. A row with a NULL marker is a mined transaction waiting for the deep stamp.
+-- transaction. A row with a NULL marker is a mined transaction waiting for the deep stamp, or
+-- at utxostore_laneMigration lanes for the pruner's lane rule.
 --
 -- Recording a block against a transaction does NOT move the row anywhere. Containment is one
 -- row per (transaction, block) in tx_mined and has that one home; the identity row stays
 -- until the stamp of build step 5 writes the block onto the transaction's UTXOs and deletes
--- it, or until Delete removes the transaction outright. Nothing else deletes an identity row,
--- and nothing but the unmined create inserts one. The packed block list this table used to
--- carry is gone with the move it drove.
+-- it, until Delete removes the transaction outright, or at utxostore_laneMigration lanes until
+-- the pruner's lane rule deletes it. Nothing else deletes an identity row, and nothing but the
+-- unmined create inserts one. The packed block list this table used to carry is gone with the
+-- move it drove.
 --
 -- Conflict bookkeeping used to pin a row here too, because it lived in a column of this table
 -- and tx_mined had nowhere to put it. It is a side table now (see conflict_children above),
@@ -602,8 +604,9 @@ CREATE TABLE IF NOT EXISTS tx_body (
 -- Keyed by txid alone, so a second carry of the same transaction is a conflict rather than a
 -- second row, and a read is one primary-key probe. The pruner writes it (carryUnminedBodies)
 -- and deletes from it (reclaimCarriedBodies); nothing on the block or validator path does. It
--- holds the transactions that waited longer than the body horizon, which an ordinary mempool
--- that keeps up leaves empty. NOT partitioned, for the reasons preserved_parent gives.
+-- holds the transactions that waited longer than the body horizon, the ones mined recently, and
+-- at utxostore_laneMigration lanes those that still have an identity row. NOT partitioned, for the
+-- reasons preserved_parent gives.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS tx_body_carry (
     txid    BYTEA PRIMARY KEY CHECK (length(txid) = 32),
@@ -613,8 +616,9 @@ CREATE TABLE IF NOT EXISTS tx_body_carry (
 -- The height below which the last reclaim of tx_body_carry deleted the carried bodies of mined
 -- transactions: the pruner's height, which is the block persister's archived height, less the
 -- body horizon. One row, held to one by CHECK (id = 0), written by the reclaim in the statement
--- that deletes. A carried body of a transaction that is not waiting exists only if one of its
--- blocks is above this height, so the lookup reads it to decide whether a body-less record is
+-- that deletes. A carried body of a transaction that is not waiting (at utxostore_laneMigration
+-- lanes, that has no identity row) exists only if one of its blocks is above this height, so the
+-- lookup reads it to decide whether a body-less record is
 -- worth a probe of the carry table, in place of the chain tip, which a lagging persister leaves
 -- arbitrarily far ahead of the reclaim. Absent until the first reclaim, which reads as 0.
 CREATE TABLE IF NOT EXISTS tx_body_carry_floor (

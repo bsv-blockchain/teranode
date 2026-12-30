@@ -900,7 +900,9 @@ func TestStampRefreshesStatisticsOnItsCadence(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.False(t, s.refreshStatistics(cancelled, 36), "a failed analyze is not a refresh that ran")
+	ran, err := s.refreshStatistics(cancelled, 36)
+	require.Error(t, err)
+	require.False(t, ran, "a failed analyze is not a refresh that ran")
 
 	// Statistics reach pg_stat_all_tables asynchronously, so wait for the one refresh, then make
 	// sure no other partition added a second.
