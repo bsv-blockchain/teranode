@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
-	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -2732,19 +2731,19 @@ func startAerospike(t *testing.T, tune ...func(*settings.Settings)) (*uaerospike
 	require.NoError(t, aeroErr)
 	t.Cleanup(client.Close)
 
-	// The namespace briefly rejects writes with FAIL_FORBIDDEN after the port opens.
+	// The namespace briefly rejects writes, or times out, after the port opens.
 	probe, err := aerospike.NewKey(aerospikeNamespace, aerospikeSet, []byte("__readiness_probe__"))
 	require.NoError(t, err)
 	wp := aerospike.NewWritePolicy(0, 0)
 	wp.RecordExistsAction = aerospike.REPLACE
 	require.Eventually(t, func() bool {
-		putErr := client.Put(wp, probe, aerospike.BinMap{"ready": true})
-		if putErr == nil {
-			_, _ = client.Delete(wp, probe)
-			return true
+		if putErr := client.Put(wp, probe, aerospike.BinMap{"ready": true}); putErr != nil {
+			return false
 		}
-		aErr, ok := putErr.(*aerospike.AerospikeError)
-		return !(ok && aErr.ResultCode == types.FAIL_FORBIDDEN)
+
+		_, _ = client.Delete(wp, probe)
+
+		return true
 	}, 15*time.Second, 200*time.Millisecond)
 
 	tSettings := test.CreateBaseTestSettings(t)
@@ -2755,7 +2754,15 @@ func startAerospike(t *testing.T, tune ...func(*settings.Settings)) (*uaerospike
 	storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://./data/externalStore", host, port, aerospikeNamespace, aerospikeSet))
 	require.NoError(t, err)
 
-	store, err := teranode_aerospike.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, storeURL)
+	// A fresh container can still stall the first reads for longer than the read timeout.
+	var store *teranode_aerospike.Store
+
+	for range 3 {
+		if store, err = teranode_aerospike.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, storeURL); err == nil {
+			break
+		}
+	}
+
 	require.NoError(t, err)
 	store.SetExternalStore(memory.New())
 
