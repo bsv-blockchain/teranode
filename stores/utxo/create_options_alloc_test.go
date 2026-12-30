@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"math"
 	"testing"
 	"unsafe"
 
@@ -114,13 +115,24 @@ func TestCreateOptionsStillSetWhatTheySay(t *testing.T) {
 	require.True(t, o.SpendOnly)
 }
 
+// CreatedAtAfter is now, or one millisecond past the floor when now has not passed it; zero is no floor.
+func TestCreatedAtAfter(t *testing.T) {
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, 0))
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, 999))
+	require.Equal(t, int64(1_001), CreatedAtAfter(1_000, 1_000))
+	require.Equal(t, int64(1_501), CreatedAtAfter(1_000, 1_500))
+	require.Equal(t, int64(1_000), CreatedAtAfter(1_000, math.MaxInt64))
+}
+
 // CreateOptions is allocated once per create, so a new field must not move it up a size class.
 func TestCreateOptionsSize(t *testing.T) {
-	// 136, in the 144-byte size class: the 112 it was plus ParentLanePositions' slice header, which
-	// a create with lane positions on fills and one with them off leaves nil. Carrying the parents'
+	// 152, in the 160-byte size class: the 112 it was plus ParentLanePositions' slice header, which a
+	// create with lane positions on fills and one with them off leaves nil, the SlotMovesOwed
+	// pointer, nil unless two validators raced, and CreatedAfter, the parents' latest createdAt,
+	// which moved it out of the 144-byte class because no padding was left. Carrying the parents'
 	// positions to the store needs some field here, and any field moves it past 112; the PR that
-	// added it measured the create benchmark before and after.
-	require.Equal(t, uintptr(136), unsafe.Sizeof(CreateOptions{}))
+	// added it measured the create benchmark before and after. One more 8-byte field fills 160.
+	require.Equal(t, uintptr(152), unsafe.Sizeof(CreateOptions{}))
 }
 
 // TestTakeDoesNotAllocate holds the point of taking lane positions in the store: with a source set,

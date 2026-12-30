@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index e0a187d..c4a42a3 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6590,7 +6590,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	for blockIdx, block := range slowForwardBlocks {
+ 		stp.reportProgressUnlessDone(ctx)
+ 
+-		resizeSubtrees := blockIdx == resizeStep
++		resizeSubtrees := blockIdx == len(slowForwardBlocks)-1 /* mutant: only the last forward block resizes, even when it is empty */
+ 		// we skip the notifications for now and do them all at the end
+ 		// transactionMap is returned so we can check which transactions need to be marked as on the longest chain
+ 		//

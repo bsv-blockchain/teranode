@@ -214,15 +214,14 @@ Message containing the state of the block assembly service.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | blockAssemblyState | [string](#string) |  | the state of the block assembly service |
-| subtreeProcessorState | [string](#string) |  | the state of the block assembly subtree processor |
 | subtreeCount | [uint32](#uint32) |  | the number of subtrees |
-| subtreeSize | [uint32](#uint32) |  | the size of each subtree |
 | txCount | [uint64](#uint64) |  | the number of transactions |
 | queueCount | [int64](#int64) |  | the size of the queue |
-| currentHeight | [uint32](#uint32) |  | the height of the chaintip |
-| currentHash | [string](#string) |  | the hash of the chaintip |
-| removeMapCount | [uint32](#uint32) |  | the number of transactions in the remove map |
-| subtrees | [string](#string) | repeated | the hashes of the current subtrees |
+| currentHeight | [uint32](#uint32) |  | the height of the current block, set when a move starts |
+| processedBlock | ProcessedBlockMessage |  | the block block assembly last finished moving to (height, hash, generation); unset until Start has published it |
+| reportsProcessedBlock | [bool](#bool) |  | true from a block assembly that sets processedBlock |
+
+Fields 2, 4, 8, 9, 10 and 11 (subtreeProcessorState, subtreeSize, currentHash, removeMapCount, subtrees, queueHeadAgeMillis) are reserved: nothing read them, and the subtree hashes made the call wait on the subtree processor's main loop. GetBlockAssemblyQueueStats reports the queue head age.
 
 
 
@@ -313,7 +312,7 @@ Responsible for assembling new blocks and managing the blockchain's block creati
 | SubmitMiningSolution | [SubmitMiningSolutionRequest](#blockassembly_api-SubmitMiningSolutionRequest) | [OKResponse](#blockassembly_api-OKResponse) | Submits a solved block to the network. Includes the proof-of-work solution and block details. |
 | ResetBlockAssembly | [EmptyMessage](#blockassembly_api-EmptyMessage) | [EmptyMessage](#blockassembly_api-EmptyMessage) | Resets the block assembly state. Useful for handling reorgs or recovering from errors. |
 | ResetBlockAssemblyFully | [EmptyMessage](#blockassembly_api-EmptyMessage) | [EmptyMessage](#blockassembly_api-EmptyMessage) | Performs a complete reset of the block assembly state. This includes clearing all transactions and resetting internal structures. This will traverse the whole UTXO set and is more intensive than a standard reset. |
-| GetBlockAssemblyState | [EmptyMessage](#blockassembly_api-EmptyMessage) | [StateMessage](#blockassembly_api-StateMessage) | Retrieves the current state of block assembly. Provides detailed information about the assembly process status. |
+| GetBlockAssemblyState | [EmptyMessage](#blockassembly_api-EmptyMessage) | [StateMessage](#blockassembly_api-StateMessage) | Retrieves the current state of block assembly. Every field is an atomic read, so it never waits on the subtree processor's main loop. |
 | GenerateBlocks | [GenerateBlocksRequest](#blockassembly_api-GenerateBlocksRequest) | [EmptyMessage](#blockassembly_api-EmptyMessage) | Creates new blocks (typically for testing purposes). Allows specification of block count and recipient address. |
 | CheckBlockAssembly | [EmptyMessage](#blockassembly_api-EmptyMessage) | [OKResponse](#blockassembly_api-OKResponse) | Checks the current state of block assembly. This verifies that the block assembly and subtree processor are functioning correctly. |
 | GetBlockAssemblyBlockCandidate | [EmptyMessage](#blockassembly_api-EmptyMessage) | [GetBlockAssemblyBlockCandidateResponse](#blockassembly_api-GetBlockAssemblyBlockCandidateResponse) | Retrieves the current block candidate from block assembly. This provides access to the raw block data being assembled. |

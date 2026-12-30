@@ -2,6 +2,7 @@ package txparse
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -48,6 +49,35 @@ func TestParseInputReferencesFromExtendedTx(t *testing.T) {
 		truncated := txBytes[:20]
 		_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(truncated))
 		require.Error(t, err)
+	})
+
+	// An input count read off the stream is bounded: past int32 it is refused, and a count larger
+	// than the stream holds fails at the first missing input instead of allocating every input.
+	t.Run("input count too large", func(t *testing.T) {
+		header := []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF}
+		for _, count := range [][]byte{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, {0xFE, 0xFF, 0xFF, 0xFF, 0x7F}} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(append(append([]byte{}, header...), count...)))
+			require.Error(t, err, "%x", count)
+
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "%x", count)
+		}
+	})
+
+	// A script length past int64 would skip nothing and leave the parser misaligned, so it is refused.
+	t.Run("script length too large", func(t *testing.T) {
+		tooLong := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+		input := append([]byte{1}, make([]byte, 36)...)
+		for name, tx := range map[string][]byte{
+			"unlocking": append(append([]byte{}, input...), tooLong...),
+			"previous":  append(append(append([]byte{}, input...), 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0), tooLong...),
+		} {
+			_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF}, tx...)))
+			require.ErrorContains(t, err, "too large", name)
+		}
 	})
 
 	t.Run("empty reader", func(t *testing.T) {

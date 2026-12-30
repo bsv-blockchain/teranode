@@ -61,3 +61,36 @@ func NewErrLockTime(lockTime uint32, blockHeight uint32, optionalErrs ...error) 
 
 	return errors.NewTxLockTimeError(errorString)
 }
+
+// setMinedOnlyMissingKey is set to true in the data of the outermost error SetMinedMulti returns when
+// every transaction it did not mark has no record (MarkSetMinedOnlyMissing).
+const setMinedOnlyMissingKey = "set_mined_only_missing_records"
+
+// MarkSetMinedOnlyMissing marks err, which SetMinedMulti is about to return, as reporting only
+// transactions that have no record: every other transaction of the call was marked in full, its
+// extra records' locked and creating cleared and its follow-up writes done. A store marks the error
+// only then. An err that is not an *errors.Error is returned unmarked.
+func MarkSetMinedOnlyMissing(err error) error {
+	e, ok := err.(*errors.Error) //nolint:errorlint // the mark goes on the outermost error only
+	if !ok {
+		return err
+	}
+
+	e.SetData(setMinedOnlyMissingKey, true)
+
+	return e
+}
+
+// SetMinedOnlyMissing reports whether err, as SetMinedMulti returned it, carries the mark of
+// MarkSetMinedOnlyMissing on its outermost error. A mark further down the chain does not count: an
+// error joined on top of a marked one is a failure the mark does not cover.
+func SetMinedOnlyMissing(err error) bool {
+	e, ok := err.(*errors.Error) //nolint:errorlint // only the outermost error carries the mark
+	if !ok {
+		return false
+	}
+
+	v, _ := e.GetData(setMinedOnlyMissingKey).(bool)
+
+	return v
+}

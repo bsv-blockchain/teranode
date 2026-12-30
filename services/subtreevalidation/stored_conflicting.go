@@ -53,7 +53,7 @@ func (u *Server) checkStoredTxAtHeight(ctx context.Context, txHash chainhash.Has
 		tx = stored.Tx
 	}
 
-	parents, err := validator.InputParents(ctx, u.utxoStore, tx)
+	parents, err := validator.InputParents(ctx, u.utxoStore, tx, validator.LaneCoinbaseHeights(u.settings, u.blockchainClient))
 	if err != nil {
 		return err
 	}

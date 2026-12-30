@@ -13,8 +13,11 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 )
 
@@ -30,6 +33,12 @@ const BestTipPositionStateKey = "BlockAssemblerBestTipPos"
 // A pending byte 1 may be followed by the 32-byte hashes of held transactions it still has to
 // mark off the longest chain (skippedForkHeldRepair).
 const SkippedForkMarkStateKey = "BlockAssemblerSkippedForkMark"
+
+// SkippedForkRecheckStateKey is the key under which block assembly records, at
+// utxostore_laneMigration lanes, the 32-byte hashes on skippedForkRecheck: transactions whose mark
+// off waits for the lane index to judge them, and which keep their markOwed stamp until it does. A
+// restart reads them back (finishSkippedForkMarkAtStart), so a stamp is not left on for good.
+const SkippedForkRecheckStateKey = "BlockAssemblerSkippedForkRecheck"
 
 const (
 	// bestTipPageSize is how many blocks one BlocksBetterThan call returns.
@@ -271,6 +280,14 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 	b.skippedForkMarkRan = true
 
 	defer func() {
+		// A hash this run deferred and could not record keeps the run pending, so a restart reads the
+		// readable fork blocks still above the floor again and defers it again. One only the held
+		// repair found in the pool, which is empty after a restart, or one whose block fell below the
+		// floor first, is recorded only by a successful write before a restart; after one it is lost.
+		if err == nil {
+			err = b.saveLaneRecheck(ctx)
+		}
+
 		if err == nil {
 			b.skippedForkMarkPending = false
 		}
@@ -324,7 +341,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		goneSet[*fb.header.Hash()] = struct{}{}
 	}
 
-	if err = b.recheckSkippedForkMarks(ctx); err != nil {
+	if _, err = b.recheckSkippedForkMarks(ctx); err != nil {
 		return err
 	}
 
@@ -518,10 +535,26 @@ func (b *BlockAssembler) skippedForkWorkOwed() bool {
 // reads would show it. That includes a failed write, which the stores do in chunks and may have
 // done in part. A restart's load of the unmined transactions marks such a transaction mined as
 // well.
+//
+// At utxostore_laneMigration lanes the mark off only removes create-first's markOwed stamp, and a
+// stamp removed from a transaction that is mined lets the creating sweep roll its record back. So
+// the hashes are judged against the best chain first (branchOnlyMeta): those on it are marked as on
+// it instead, and those the lane index cannot judge are left for the recheck, unmarked.
 func (b *BlockAssembler) markOffLongestChain(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	if err := b.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, false); err != nil {
-		b.addSkippedForkRecheck(hashes)
-		return nil, err
+	var judgedOnBest []chainhash.Hash
+
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		var err error
+		if hashes, judgedOnBest, err = b.judgeBeforeMarkOff(ctx, hashes); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(hashes) > 0 {
+		if err := b.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, false); err != nil {
+			b.addSkippedForkRecheck(hashes)
+			return nil, err
+		}
 	}
 
 	onBest, err := b.remarkOnBestChain(ctx, hashes)
@@ -530,7 +563,39 @@ func (b *BlockAssembler) markOffLongestChain(ctx context.Context, hashes []chain
 		return nil, err
 	}
 
-	return onBest, nil
+	return append(onBest, judgedOnBest...), nil
+}
+
+// judgeBeforeMarkOff splits hashes, at utxostore_laneMigration lanes, into those no block of the best
+// chain holds, which it returns to be marked off, and those one does, which it marks as on the
+// longest chain and returns second. One the lane index cannot judge is in neither: branchOnlyMeta
+// leaves it for the recheck.
+func (b *BlockAssembler) judgeBeforeMarkOff(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	best, _, err := b.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		b.addSkippedForkRecheck(hashes)
+		return nil, nil, errors.NewProcessingError("[markOffLongestChain] error getting the best block header", err)
+	}
+
+	kept, onBest, err := b.branchOnlyMeta(ctx, hashes, nil, best)
+	if err != nil {
+		b.addSkippedForkRecheck(hashes)
+		return nil, nil, err
+	}
+
+	if len(onBest) > 0 {
+		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, onBest, true); err != nil {
+			b.addSkippedForkRecheck(hashes)
+			return nil, nil, errors.NewProcessingError("[markOffLongestChain] error marking %d transactions of the best chain as mined", len(onBest), err)
+		}
+	}
+
+	offBest := make([]chainhash.Hash, len(kept))
+	for i, u := range kept {
+		offBest[i] = u.Hash
+	}
+
+	return offBest, onBest, nil
 }
 
 // remarkOnBestChain marks as on the longest chain each of the transactions a block of the best
@@ -556,10 +621,11 @@ func (b *BlockAssembler) remarkOnBestChain(ctx context.Context, hashes []chainha
 }
 
 // recheckSkippedForkMarks finishes the check against the best chain of transactions an earlier
-// mark wrote off it without finishing (skippedForkRecheck).
-func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
+// mark wrote off it without finishing (skippedForkRecheck). judged is false when it owed some and
+// could judge none of them.
+func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) (judged bool, err error) {
 	if len(b.skippedForkRecheck) == 0 {
-		return nil
+		return true, nil
 	}
 
 	hashes := make([]chainhash.Hash, 0, len(b.skippedForkRecheck))
@@ -567,11 +633,128 @@ func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
 		hashes = append(hashes, hash)
 	}
 
-	if _, err := b.remarkOnBestChain(ctx, hashes); err != nil {
-		return errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
+	// Cleared first, so a hash the check could not judge, which it adds back, stays owed. The record
+	// keeps them all until the check has finished (skippedForkRechecking).
+	b.skippedForkRecheck = nil
+	b.skippedForkRechecking = hashes
+
+	defer func() {
+		b.skippedForkRechecking = nil
+		_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
+	}()
+
+	// At utxostore_laneMigration lanes a hash may be owed because the lane index could not judge it
+	// before its mark off, so the recheck finishes that mark off once the index judges it off the best
+	// chain, and marks it as on the chain if a row of it took the hash.
+	check := b.remarkOnBestChain
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		check = b.markOffLongestChain
 	}
 
-	b.skippedForkRecheck = nil
+	if _, err = check(ctx, hashes); err != nil {
+		b.addSkippedForkRecheck(hashes)
+		return false, errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
+	}
+
+	return len(b.skippedForkRecheck) < len(hashes), nil
+}
+
+// takeDeferredMarkOffs moves onto skippedForkRecheck the transactions the subtree processor's reorg
+// left unmarked because the lane index could not judge them, so the recheck marks each off once the
+// index judges it off the best chain.
+func (b *BlockAssembler) takeDeferredMarkOffs(ctx context.Context) {
+	if d, ok := b.subtreeProcessor.(interface{ TakeDeferredMarkOffs() []chainhash.Hash }); ok {
+		if hashes := d.TakeDeferredMarkOffs(); len(hashes) > 0 {
+			b.addSkippedForkRecheck(hashes)
+			_ = b.saveLaneRecheck(ctx) // SetState writes it again before the tip
+		}
+	}
+}
+
+// saveLaneRecheck records, at utxostore_laneMigration lanes, the transactions skippedForkRecheck
+// owes and those a recheck is checking (SkippedForkRecheckStateKey). Below lanes a hash there
+// already had its stamp taken by the mark that failed after, as on main, so nothing is recorded. A
+// record that cannot be written is logged and returned; SetState writes it again before the tip, and
+// does not write the tip while it fails.
+func (b *BlockAssembler) saveLaneRecheck(ctx context.Context) error {
+	if b.settings == nil || b.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
+		return nil
+	}
+
+	list := make(map[chainhash.Hash]struct{}, len(b.skippedForkRecheck)+len(b.skippedForkRechecking))
+	for hash := range b.skippedForkRecheck {
+		list[hash] = struct{}{}
+	}
+
+	for _, hash := range b.skippedForkRechecking {
+		list[hash] = struct{}{}
+	}
+
+	// A list the record already holds is not written again, so a recheck that judges nothing, which
+	// runs on every pass while one is owed, writes nothing.
+	if len(list) == len(b.skippedForkRecorded) {
+		same := true
+
+		for hash := range list {
+			if _, ok := b.skippedForkRecorded[hash]; !ok {
+				same = false
+				break
+			}
+		}
+
+		if same {
+			return nil
+		}
+	}
+
+	value := make([]byte, 0, chainhash.HashSize*len(list))
+	for hash := range list {
+		value = append(value, hash[:]...)
+	}
+
+	if err := b.blockchainClient.SetState(ctx, SkippedForkRecheckStateKey, value); err != nil {
+		b.logger.Errorf("[BlockAssembler] error recording %d transactions whose mark off waits for the lane index; the tip is not recorded until they are: %v", len(list), err)
+		return errors.NewStorageError("[BlockAssembler] error writing state[%s]", SkippedForkRecheckStateKey, err)
+	}
+
+	b.skippedForkRecorded = list
+
+	return nil
+}
+
+// loadLaneRecheck puts back on skippedForkRecheck, at utxostore_laneMigration lanes, the
+// transactions the previous process recorded (saveLaneRecheck). A record that cannot be read fails
+// the start: their stamps would otherwise stay on for good.
+func (b *BlockAssembler) loadLaneRecheck(ctx context.Context) error {
+	if b.settings == nil || b.settings.UtxoStore.LaneMigration != settings.LaneMigrationLanes {
+		return nil
+	}
+
+	data, err := b.blockchainClient.GetState(ctx, SkippedForkRecheckStateKey)
+
+	switch {
+	case err != nil && isStateNotFound(err):
+		return nil
+	case err != nil:
+		return errors.NewStorageError("[BlockAssembler] error reading state[%s]", SkippedForkRecheckStateKey, err)
+	case len(data)%chainhash.HashSize != 0:
+		return errors.NewStorageError("[BlockAssembler] state[%s] of %d bytes is not a list of 32-byte transaction hashes; clear it to start without the mark offs it lists", SkippedForkRecheckStateKey, len(data))
+	}
+
+	hashes := make([]chainhash.Hash, 0, len(data)/chainhash.HashSize)
+	for i := 0; i < len(data); i += chainhash.HashSize {
+		hashes = append(hashes, chainhash.Hash(data[i:i+chainhash.HashSize]))
+	}
+
+	b.skippedForkRecorded = make(map[chainhash.Hash]struct{}, len(hashes))
+	for _, hash := range hashes {
+		b.skippedForkRecorded[hash] = struct{}{}
+	}
+
+	if len(hashes) > 0 {
+		b.logger.Warnf("[BlockAssembler] %d transactions whose mark off waited for the lane index before the restart are owed again", len(hashes))
+		b.addSkippedForkRecheck(hashes)
+	}
 
 	return nil
 }
@@ -933,6 +1116,10 @@ func (b *BlockAssembler) applyHeldRepair(ctx context.Context, best *model.BlockH
 // be loaded without the transactions it owes. Block validation starts alongside block assembly,
 // so a fork block it is still finishing is waited for and the run tried once more first.
 func (b *BlockAssembler) finishSkippedForkMarkAtStart(ctx context.Context) error {
+	if err := b.loadLaneRecheck(ctx); err != nil {
+		return err
+	}
+
 	data, err := b.blockchainClient.GetState(ctx, SkippedForkMarkStateKey)
 
 	switch {
@@ -1017,11 +1204,19 @@ func (b *BlockAssembler) runOwedSkippedForkWork(ctx context.Context) {
 
 	// Only a recheck is owed, for example after the replay's restamp failed: it needs no run of
 	// the mark, and not block assembly on the best tip.
-	if err := b.recheckSkippedForkMarks(ctx); err != nil {
+	judged, err := b.recheckSkippedForkMarks(ctx)
+	if err != nil {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_mark_unfinished").Inc()
 		b.noteSkippedForkMarkFailure(time.Now())
 		b.logger.Errorf("[BlockAssembler] recheck of skipped fork transactions unfinished, retrying at %s: %v", b.skippedForkMarkRetryAt.Format(time.RFC3339), err)
 
+		return
+	}
+
+	// A recheck that could judge none of them waits out the back-off rather than run on every idle
+	// tick: at utxostore_laneMigration lanes a stamped record with no lane position may never be judged.
+	if !judged {
+		b.noteSkippedForkMarkFailure(time.Now())
 		return
 	}
 
@@ -1770,11 +1965,30 @@ func (b *BlockAssembler) branchOnlyTxs(ctx context.Context, hashes []chainhash.H
 // branchOnlyMeta is branchOnlyTxs returning each transaction's record, read with its block ids
 // and the extra fields asked for, and also the hashes whose transaction a block of the best chain
 // contains.
+//
+// At utxostore_laneMigration lanes no mined write fills block ids, so a transaction is also on the
+// best chain when a lane row of that chain takes its lane position. One the lane index cannot judge,
+// or one stamped markOwed with no lane position, is in neither result: it goes to skippedForkRecheck, whose recheck marks it on the longest chain
+// once the index finds it there, and nothing marks it off meanwhile.
 func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader, extra ...fields.FieldName) ([]*utxo.UnresolvedMetaData, []chainhash.Hash, error) {
 	kept := make([]*utxo.UnresolvedMetaData, 0, len(hashes))
-	var mined []chainhash.Hash
+	var mined, undecided []chainhash.Hash
 	requested := append([]fields.FieldName{fields.BlockIDs}, extra...)
 	onBest := make(map[uint32]bool)
+
+	var (
+		laneSnap *lane.IndexSnapshot
+		laneView *lane.ChainView
+	)
+
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if atLanes {
+		requested = append(requested, fields.LanePosition, fields.MarkOwed)
+
+		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
+			laneView, _ = laneSnap.ViewFrom(*best.Hash())
+		}
+	}
 
 	for start := 0; start < len(hashes); start += resetExistenceChunkSize {
 		b.heartbeat.BeatIfStarted()
@@ -1822,8 +2036,32 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 				}
 			}
 
+			if atLanes && u.Data != nil {
+				// A record with no lane position has only its block IDs to go by, which lanes does not
+				// write: one stamped markOwed is not marked off on them, as one the index cannot judge.
+				taken, judged := false, !u.Data.MarkOwed
+				if lane.Valid(u.Data.LanePosition) {
+					taken, judged = lanereader.JudgeTaken(laneSnap, laneView, u.Data.LanePosition)
+				}
+
+				switch {
+				case taken:
+					mined = append(mined, chunk[i])
+					continue next
+				case !judged:
+					undecided = append(undecided, chunk[i])
+					continue next
+				}
+			}
+
 			kept = append(kept, u)
 		}
+	}
+
+	if len(undecided) > 0 {
+		b.logger.Warnf("[branchOnlyMeta] the lane index cannot judge %d of %d transactions against the best chain %s, first %s: left for the recheck", len(undecided), len(hashes), best.Hash(), undecided[0])
+		b.addSkippedForkRecheck(undecided)
+		_ = b.saveLaneRecheck(ctx) // markSkippedForkTxs and SetState write it again
 	}
 
 	return kept, mined, nil

@@ -58,6 +58,10 @@ type Options struct {
 	ExtendOnly bool
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
+
+	// FormatVersion selects the header magic a write gives the file (fileformat.NewHeaderVersion).
+	// Zero is each file type's default magic.
+	FormatVersion int
 	// PersistSubDir is a subdirectory for persistent storage in tiered storage models
 	PersistSubDir string
 	// LongtermStoreURL is the URL for a longterm storage backend in tiered storage models
@@ -267,6 +271,17 @@ func WithAllowOverwrite(allowOverwrite bool) FileOption {
 	}
 }
 
+// WithFormatVersion makes a write give the file the header of format version for its file type
+// (fileformat.NewHeaderVersion). The file, memory and S3 stores refuse the write when the file type
+// has no such version. The file store skips the header, and this check, for a write with
+// WithSkipHeader; the memory and S3 stores write and check the header either way.
+// It sets only the header: the caller writes the body that version describes.
+func WithFormatVersion(version int) FileOption {
+	return func(s *Options) {
+		s.FormatVersion = version
+	}
+}
+
 // WithSkipHeader configures whether to skip writing the file header for easier CLI readability.
 func WithSkipHeader(skipHeader bool) FileOption {
 	return func(s *Options) {
@@ -372,8 +387,17 @@ func FileOptionsToQuery(fileType fileformat.FileType, opts ...FileOption) url.Va
 		query.Set("filename", options.Filename)
 	}
 
+	if options.FormatVersion != fileformat.FormatVersionDefault {
+		query.Set(FormatVersionQueryParam, strconv.Itoa(options.FormatVersion))
+	}
+
 	return query
 }
+
+// FormatVersionQueryParam carries WithFormatVersion to an HTTP blob server, so the file it writes
+// has the header of the body it was sent. A server that predates it ignores it and writes the
+// default header; whole readers still read that file, and it is never read by position.
+const FormatVersionQueryParam = "formatVersion"
 
 // ExtendDAHQueryParam is the query key an HTTP blob client sends, in place of "dah", for an
 // extend-only SetDAH. A blob server that predates extend-only knows only "dah" and answers 400 to
@@ -423,6 +447,14 @@ func QueryToFileOptions(query url.Values) ([]FileOption, error) {
 		}
 
 		opts = append(opts, WithFilename(filename))
+	}
+
+	if version := query.Get(FormatVersionQueryParam); version != "" {
+		if version != strconv.Itoa(fileformat.FormatVersion2) {
+			return nil, errors.NewInvalidArgumentError("%s %q is not a format version this server writes", FormatVersionQueryParam, version)
+		}
+
+		opts = append(opts, WithFormatVersion(fileformat.FormatVersion2))
 	}
 
 	return opts, nil

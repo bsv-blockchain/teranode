@@ -752,6 +752,122 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 		batchSize = max(n, 1)
 	}
 
+	pairs := make([]txPair, 0, batchSize)
+	ptrs := make([]*utxo.UnminedTransaction, 0, batchSize)
+	heights := make([]uint32, 0, batchSize)
+
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		ptrs = ptrs[:0]
+		for i := range pairs {
+			pairs[i].tx.Node = &pairs[i].node
+			ptrs = append(ptrs, &pairs[i].tx)
+		}
+
+		err := fn(ptrs, heights)
+		pairs = pairs[:0]
+		heights = heights[:0]
+
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	err := s.merge(func(e *entry) error {
+		if len(pairs) >= batchSize && e.createdAt != int64(pairs[len(pairs)-1].tx.CreatedAt) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+
+		inpoints, err := e.decodeInpoints()
+		if err != nil {
+			return err
+		}
+
+		pairs = append(pairs, txPair{
+			tx: utxo.UnminedTransaction{
+				TxInpoints:   inpoints,
+				CreatedAt:    int(e.createdAt),
+				LanePosition: e.position,
+			},
+			node: e.node,
+		})
+		heights = append(heights, e.validatedHeight)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(pairs) > 0 {
+		return flush()
+	}
+
+	return nil
+}
+
+// scanCheckEvery is how many records Scan emits between checks of its context.
+const scanCheckEvery = 1 << 16
+
+// Scan calls fn with every added transaction in the order Drain emits them,
+// without consuming them: it may be called any number of times before Drain,
+// and reads the spilled runs again each time. fn must not retain tx or its
+// Node after it returns, as both are reused for the next transaction; its
+// TxInpoints is a fresh allocation and may be retained. Each transaction's
+// CreatedAt and LanePosition are set; its validated height is not passed.
+func (s *Sorter) Scan(ctx context.Context, fn func(tx *utxo.UnminedTransaction) error) error {
+	if s.drained {
+		return errors.NewProcessingError("unminedsort: Scan after Drain")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := s.waitSpill(); err != nil {
+		return err
+	}
+
+	var (
+		pair txPair
+		n    int
+	)
+
+	pair.tx.Node = &pair.node
+
+	return s.merge(func(e *entry) error {
+		if n++; n%scanCheckEvery == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
+		inpoints, err := e.decodeInpoints()
+		if err != nil {
+			return err
+		}
+
+		pair.node = e.node
+		pair.tx.TxInpoints = inpoints
+		pair.tx.CreatedAt = int(e.createdAt)
+		pair.tx.LanePosition = e.position
+
+		return fn(&pair.tx)
+	})
+}
+
+// merge reads every added transaction, from the spilled runs and the buffer
+// being filled, and calls emit with each in (CreatedAt, insertion) order. The
+// entry is reused for the next transaction. It checks that it read every
+// transaction added before it returns.
+func (s *Sorter) merge(emit func(e *entry) error) error {
 	srcs := make([]source, 0, len(s.runs)+1)
 
 	defer func() {
@@ -788,62 +904,16 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 
 	heap.Init(rm)
 
-	pairs := make([]txPair, 0, batchSize)
-	ptrs := make([]*utxo.UnminedTransaction, 0, batchSize)
-	heights := make([]uint32, 0, batchSize)
 	emitted := 0
-
-	flush := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		ptrs = ptrs[:0]
-		for i := range pairs {
-			pairs[i].tx.Node = &pairs[i].node
-			ptrs = append(ptrs, &pairs[i].tx)
-		}
-
-		err := fn(ptrs, heights)
-		pairs = pairs[:0]
-		heights = heights[:0]
-
-		return err
-	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 
 	for rm.Len() > 0 {
 		top := rm.h[0]
-		e := srcs[top].current()
-
-		if len(pairs) >= batchSize && e.createdAt != int64(pairs[len(pairs)-1].tx.CreatedAt) {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-
-		inpoints := &subtreepkg.TxInpoints{}
-		if len(e.inpoints) > 0 {
-			var err error
-			if *inpoints, err = subtreepkg.NewTxInpointsFromBytes(e.inpoints); err != nil {
-				return errors.NewProcessingError("unminedsort: decoding inpoints for %s", e.node.Hash, err)
-			}
-		}
 
 		emitted++
 
-		pairs = append(pairs, txPair{
-			tx: utxo.UnminedTransaction{
-				TxInpoints:   inpoints,
-				CreatedAt:    int(e.createdAt),
-				LanePosition: e.position,
-			},
-			node: e.node,
-		})
-		heights = append(heights, e.validatedHeight)
+		if err := emit(srcs[top].current()); err != nil {
+			return err
+		}
 
 		ok, err := srcs[top].next()
 		if err != nil {
@@ -858,16 +928,27 @@ func (s *Sorter) Drain(ctx context.Context, batchSize int, fn func(batch []*utxo
 	}
 
 	// Every source ended cleanly; check nothing went missing between Add and
-	// here before the last batch goes out.
+	// here.
 	if emitted != s.Len() {
 		return errors.NewProcessingError("unminedsort: drained %d of %d transactions", emitted, s.Len())
 	}
 
-	if len(pairs) > 0 {
-		return flush()
+	return nil
+}
+
+// decodeInpoints returns the entry's inpoints as a fresh TxInpoints, empty when
+// it carries none.
+func (e *entry) decodeInpoints() (*subtreepkg.TxInpoints, error) {
+	inpoints := &subtreepkg.TxInpoints{}
+
+	if len(e.inpoints) > 0 {
+		var err error
+		if *inpoints, err = subtreepkg.NewTxInpointsFromBytes(e.inpoints); err != nil {
+			return nil, errors.NewProcessingError("unminedsort: decoding inpoints for %s", e.node.Hash, err)
+		}
 	}
 
-	return nil
+	return inpoints, nil
 }
 
 // Close removes the sorter's run files. It is safe to call more than once.

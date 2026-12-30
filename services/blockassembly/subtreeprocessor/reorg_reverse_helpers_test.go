@@ -61,6 +61,8 @@ func (p plainBlob) blob() *blob_memory.Memory { return p.s }
 // skips nil/missing entries without erroring, never reports the coinbase
 // placeholder, and does no store reads at all when there is nothing to look up.
 func TestFindReMinedInMoveForward(t *testing.T) {
+	t.Parallel()
+
 	t.Run("nil block list returns empty set, no errors", func(t *testing.T) {
 		store := blob_memory.New()
 		stp := newReverseHelpersStp(t, plainBlob{store})
@@ -404,6 +406,8 @@ func (f *moveBackFixture) requireNothingChanged(t *testing.T) {
 // nothing reads the moveForward subtrees until the moveForward step, so this is what
 // checkMoveForwardSubtreesOpen is for: without it both coinbases are deleted before the failure.
 func TestMoveForwardSubtreeMissingChangesNothing(t *testing.T) {
+	t.Parallel()
+
 	for _, unreadable := range []bool{false, true} {
 		for _, viaReset := range []bool{false, true} {
 			for _, withConflict := range []bool{false, true} {
@@ -441,6 +445,8 @@ func TestMoveForwardSubtreeMissingChangesNothing(t *testing.T) {
 // The pure rewind, a reorg with nothing to move forward, runs the same read: before it did, block 2
 // was moved back and its coinbase deleted before block 1's missing subtree was found.
 func TestMoveBackSubtreeMissingChangesNothing(t *testing.T) {
+	t.Parallel()
+
 	runs := []struct {
 		name string
 		run  func(t *testing.T, f *moveBackFixture) error
@@ -472,6 +478,8 @@ func TestMoveBackSubtreeMissingChangesNothing(t *testing.T) {
 // that the new chain mines again: the winner keeps the output and the loser stays conflicting, as
 // TestReorgBlocks_PartialRemineAfterAcceptedHeal checks for reorgBlocks.
 func TestResetSkipsReverseOfReMinedWinner(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	stp, store, subtreeStore, chain := newResetWALTestProcessor(t, false)
 

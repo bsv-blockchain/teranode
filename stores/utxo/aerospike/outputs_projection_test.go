@@ -194,7 +194,7 @@ func TestGetOutputsProjection_ExternalParent(t *testing.T) {
 					require.NoError(t, err)
 					got = resp.Tx
 				} else {
-					got, err = store.GetOutpointsFromExternalStore(ctx, *parent.TxIDChainHash(), height)
+					got, err = store.ExternalParentOutputsForTest(ctx, *parent.TxIDChainHash(), height)
 					require.NoError(t, err)
 				}
 

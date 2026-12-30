@@ -3,6 +3,7 @@ package subtreevalidation
 import (
 	"bytes"
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -295,6 +296,18 @@ func TestCheckBlockSubtrees_AssembledPath_SkipLevelAndMixedParent(t *testing.T) 
 			}
 		}).
 		Return(nil).Maybe()
+	// The level prefetch's read answers the same way: Gext mined at 99, the rest not in the store.
+	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).
+		Return(func(outpoints []utxo.Outpoint) []utxo.ParentOutput {
+			answers := parentsNotFound(outpoints)
+			for i, outpoint := range outpoints {
+				if outpoint.TxID.Equal(gextHash) {
+					answers[i] = utxo.ParentOutput{Status: utxo.ParentOutputMined, Height: 99, Satoshis: 1000, LockingScript: bscript.NewFromBytes([]byte{0x51})}
+				}
+			}
+
+			return answers
+		}, nil).Maybe()
 
 	// Recording validator client — captures the resolved Options per tx
 	// so the test can inspect UnconfirmedParentsAtCandidateHeight after
@@ -355,6 +368,13 @@ func TestCheckBlockSubtrees_AssembledPath_SkipLevelAndMixedParent(t *testing.T) 
 				"%s call #%d must carry UnconfirmedParentsAtCandidateHeight — the block-validation path relies on it to resolve in-block parents at the candidate height; a missing flag on either pipeline rejects legitimate blocks with bad-txns-unconfirmed-input-in-block", tc.name, i)
 		}
 	}
+
+	// The level loop hands C the prefetched answer for its external parent.
+	gextOutpoint := utxo.Outpoint{TxID: gextHash, Vout: 0}
+	require.True(t, slices.ContainsFunc(rec.recordedOptions(cHash), func(opts *validator.Options) bool {
+		answer, ok := opts.PrefetchedOutputs[gextOutpoint]
+		return ok && answer.Status == utxo.ParentOutputMined && answer.Height == 99
+	}), "C must reach the validator with Gext's prefetched answer")
 }
 
 // buildAssembledPathTx constructs a standard-wire bt.Tx with the supplied

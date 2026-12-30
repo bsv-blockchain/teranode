@@ -16,10 +16,18 @@ import (
 //
 // The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
 // (only when the request carries when the announcement pass started), pending, tx_map, queue;
-// then for each forward step: remainder, hits, last_hit_position (-1 when none of the nodes the
-// block mined is among them) and drain_queue (unless the step skips the drain), then d2; then
+// then for each forward step: remainder, hits, last_hit_position (the index of the last node the
+// block mined in the remainder pass's input: the chained subtrees minus the ones the block shares,
+// then the current subtree; -1 when there is none) and drain_queue (unless the step skips the drain), then d2; then
 // mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
 // last_hit_position, so every d2 has a preceding count group in the same order.
+//
+// The fast path's final drain runs after the reorg has answered and has its own timer, op
+// "reorgDrain", with one phase and one count, fast_drain_queue (the queue length when the drain
+// starts). The phase is fast_drain, or after_last_phase when the drain itself returns an error; a
+// disk tx map write failure seen by the flush after it still records fast_drain. A fork reorg the
+// fast path applied has no drain_queue in its own summary line: the fast path does not run the
+// forward steps that record it.
 //
 // While such an operation runs, the processor holds its timer in stp.phases, so the steps it calls
 // (moveForwardBlock, the remainder pass) report their sub-phases without new parameters. Outside one
@@ -86,8 +94,10 @@ func (p *phaseTimer) done(phase string) {
 }
 
 // fail records the time since the last phase as after_last_phase, once. A failed operation calls
-// it before cleanup that runs inside the timed span, so the cleanup does not count as the phase
-// that failed.
+// it before the cleanup that follows a failure (disk_map_cleanup in a reorg, the drain's bookkeeping
+// in reorgDrain), which does not count as the phase that failed. A failing forward step's own
+// deferred rollback (moveForwardBlockDeferringDrain) runs before fail is reached, so
+// after_last_phase includes it.
 func (p *phaseTimer) fail() {
 	if p == nil || p.failed {
 		return

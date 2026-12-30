@@ -27,11 +27,10 @@ func TestCreationHeightFromBlockHeights(t *testing.T) {
 	require.Equal(t, uint32(700000), creationHeightFromBlockHeights([]uint32{700002, 700000, 700001}, genesis), "earliest mining height")
 }
 
-// TestGetExternalOutpoints_EraAware verifies the external-tx outpoint
-// reconstruction nils exactly the provably-unspendable outputs for the parent's
-// creation-height era — matching ShouldStoreOutputAsUTXO (era-aware,
-// value-agnostic) so the reconstructed set agrees with what create stored.
-func TestGetExternalOutpoints_EraAware(t *testing.T) {
+// TestDecodedExternalOutputs_EraAware verifies the decoding reader drops exactly the
+// outputs ShouldStoreOutputAsUTXO drops for the parent's creation-height era, so the
+// outputs kept agree with what create stored.
+func TestDecodedExternalOutputs_EraAware(t *testing.T) {
 	ctx := context.Background()
 	chainParams := chaincfg.RegressionNetParams
 	tSettings := &settings.Settings{}
@@ -73,22 +72,22 @@ func TestGetExternalOutpoints_EraAware(t *testing.T) {
 	preGenesis, postGenesis := genesis-1, genesis+1
 
 	t.Run("post-genesis", func(t *testing.T) {
-		got, n, err := s.getExternalOutpoints(ctx, txHash, postGenesis)
+		got, n, err := s.decodedExternalOutputs(ctx, txHash, postGenesis)
 		require.NoError(t, err)
-		require.NotNil(t, got.Outputs[0], "p2pkh kept")
-		require.NotNil(t, got.Outputs[1], "post-Genesis bare OP_RETURN is spendable -> kept (the fix)")
-		require.Nil(t, got.Outputs[2], "OP_FALSE OP_RETURN burned -> nil'd")
-		require.NotNil(t, got.Outputs[3], "OP_FALSE OP_TRUE is not OP_RETURN -> kept")
+		require.NotNil(t, got.output(0), "p2pkh kept")
+		require.NotNil(t, got.output(1), "post-Genesis bare OP_RETURN is spendable -> kept (the fix)")
+		require.Nil(t, got.output(2), "OP_FALSE OP_RETURN burned -> nil'd")
+		require.NotNil(t, got.output(3), "OP_FALSE OP_TRUE is not OP_RETURN -> kept")
 		require.Equal(t, 3, n)
 	})
 
 	t.Run("pre-genesis", func(t *testing.T) {
-		got, n, err := s.getExternalOutpoints(ctx, txHash, preGenesis)
+		got, n, err := s.decodedExternalOutputs(ctx, txHash, preGenesis)
 		require.NoError(t, err)
-		require.NotNil(t, got.Outputs[0], "p2pkh kept")
-		require.Nil(t, got.Outputs[1], "pre-Genesis bare OP_RETURN is unspendable -> nil'd")
-		require.Nil(t, got.Outputs[2], "OP_FALSE OP_RETURN burned -> nil'd")
-		require.NotNil(t, got.Outputs[3], "OP_FALSE OP_TRUE is not OP_RETURN -> kept")
+		require.NotNil(t, got.output(0), "p2pkh kept")
+		require.Nil(t, got.output(1), "pre-Genesis bare OP_RETURN is unspendable -> nil'd")
+		require.Nil(t, got.output(2), "OP_FALSE OP_RETURN burned -> nil'd")
+		require.NotNil(t, got.output(3), "OP_FALSE OP_TRUE is not OP_RETURN -> kept")
 		require.Equal(t, 2, n)
 	})
 }

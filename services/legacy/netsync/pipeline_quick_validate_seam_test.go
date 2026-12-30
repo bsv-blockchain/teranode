@@ -186,8 +186,8 @@ func newSettingsForSeam(t *testing.T, route seamRoute) *settingsForSeam {
 }
 
 // seamRoute is one way block validation can take a proven legacy block below the checkpoint:
-// full validation, or quick validation reading parent outputs (Aerospike's only mode, and the
-// default) or spending by outpoint (the SQL stores' opt-in).
+// full validation, or quick validation reading parent outputs (the default) or spending by
+// outpoint (the opt-in, on SQL and on an Aerospike server that proved the skip).
 type seamRoute struct {
 	quick, outpointOnly bool
 
@@ -302,7 +302,9 @@ func runSeam(t *testing.T, route seamRoute) {
 		wantQuick = 1
 	}
 
-	if route.quick && route.outpointOnly && !route.aerospike {
+	// Aerospike spends by outpoint only where its server proved the skip at start-up.
+	spendsByOutpoint := route.quick && route.outpointOnly && utxo.OutpointOnlySpendReady(stack.utxos)
+	if spendsByOutpoint {
 		wantOutpointOnly = 1
 	}
 
@@ -337,7 +339,7 @@ func runSeam(t *testing.T, route seamRoute) {
 		require.NoError(t, err, "%s must have been created by block validation", tx.TxIDChainHash())
 		require.Contains(t, md.BlockIDs, meta.ID, "%s must be stamped with the block that mined it", tx.TxIDChainHash())
 
-		if route.quick && route.outpointOnly && !route.aerospike {
+		if spendsByOutpoint {
 			require.Zero(t, md.Fee, "%s: the outpoint-only mode reads no parent, so it records fee 0", tx.TxIDChainHash())
 		} else {
 			require.Equal(t, f.feeOf[*tx.TxIDChainHash()], md.Fee, "%s: reading the parents records the real fee", tx.TxIDChainHash())

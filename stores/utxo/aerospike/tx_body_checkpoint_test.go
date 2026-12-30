@@ -167,6 +167,7 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		{"catch-up checkpoint configured", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){overridden}, false},
 		{"a catch-up height without its hash", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){heightOnly}, true},
 		{"no checkpoint proof from the caller", true, 500, []utxo.CreateOption{minedAtUnproven(500)}, nil, false},
+		{"creating", true, 500, []utxo.CreateOption{minedAt(500), utxo.WithCreating(true)}, nil, false},
 	}
 
 	for _, tc := range cases {
@@ -196,6 +197,27 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		data, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
 		require.NoError(t, err)
 		require.Equal(t, tx.TxIDChainHash(), data.Tx.TxIDChainHash())
+	})
+
+	// A create without parent outputs that splits into page records keeps its file, so it keeps the
+	// marker that reads its inputs back without a parent output.
+	t.Run("paged create without parent outputs", func(t *testing.T) {
+		store := newBodyTestStore(t, true, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = 2 })
+		tx := bodyTestTx(t)
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
+		tx.Inputs[0].PreviousTxScript = nil
+		tx.Inputs[0].PreviousTxSatoshis = 0
+
+		_, err := store.Create(context.Background(), tx, 500, minedAt(500), utxo.WithSkipExtendedInputs(true))
+		require.NoError(t, err)
+
+		bins := rawBins(t, store, tx.TxIDChainHash())
+		require.Equal(t, true, bins[fields.External.String()])
+		require.Equal(t, true, bins[binNoParentOutputs])
+
+		data, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Nil(t, data.Tx.Inputs[0].PreviousTxScript)
 	})
 }
 

@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -24,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	testutil "github.com/bsv-blockchain/teranode/test"
+	utxo2 "github.com/bsv-blockchain/teranode/test/longtest/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -42,7 +45,7 @@ func TestStore_GetBinsToStore(t *testing.T) {
 
 	t.Run("TestStore_GetBinsToStore empty", func(t *testing.T) {
 		tx := &bt.Tx{}
-		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.Error(t, err)
 		require.Nil(t, bins)
 	})
@@ -57,7 +60,7 @@ func TestStore_GetBinsToStore(t *testing.T) {
 		tx, err := bt.NewTxFromString(string(txHex))
 		require.NoError(t, err)
 
-		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.NoError(t, err)
 		require.NotNil(t, bins)
 
@@ -138,7 +141,7 @@ func TestStore_GetBinsToStore(t *testing.T) {
 		// external should be set by the aerospike create function for huge txs
 		external := len(tx.ExtendedBytes()) > teranodeaerospike.MaxTxSizeInStoreInBytes
 
-		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, external, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, external, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.NoError(t, err)
 		require.NotNil(t, bins)
 	})
@@ -156,7 +159,7 @@ func TestStore_GetBinsToStore(t *testing.T) {
 		// external should be set by the aerospike create function for huge txs
 		external := len(tx.ExtendedBytes()) > teranodeaerospike.MaxTxSizeInStoreInBytes
 
-		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, external, tx.TxIDChainHash(), true, true, true, lane.None, nil)
+		bins, err := s.GetBinsToStore(tx, 0, nil, nil, nil, external, tx.TxIDChainHash(), true, true, true, false, lane.None, nil)
 		require.NoError(t, err)
 		require.NotNil(t, bins)
 
@@ -248,7 +251,7 @@ func TestStore_GetBinsToStore_UnspendableTransactionExpires(t *testing.T) {
 
 		bins, err := s.GetBinsToStore(tx, minedHeight,
 			[]uint32{1}, []uint32{minedHeight}, []int{0},
-			false, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+			false, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.NoError(t, err)
 
 		dah, ok := findBin(t, bins, fields.DeleteAtHeight.String())
@@ -264,7 +267,7 @@ func TestStore_GetBinsToStore_UnspendableTransactionExpires(t *testing.T) {
 
 		bins, err := s.GetBinsToStore(tx, minedHeight,
 			nil, nil, nil,
-			false, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+			false, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.NoError(t, err)
 
 		_, ok := findBin(t, bins, fields.DeleteAtHeight.String())
@@ -282,7 +285,7 @@ func TestStore_GetBinsToStore_UnspendableTransactionExpires(t *testing.T) {
 
 		bins, err := s.GetBinsToStore(tx, minedHeight,
 			[]uint32{1}, []uint32{minedHeight}, []int{0},
-			false, tx.TxIDChainHash(), false, false, false, lane.None, nil)
+			false, tx.TxIDChainHash(), false, false, false, false, lane.None, nil)
 		require.NoError(t, err)
 
 		_, ok := findBin(t, bins, fields.DeleteAtHeight.String())
@@ -492,8 +495,11 @@ func BenchmarkStore_Create(b *testing.B) {
 }
 
 // BatchStoreItem is allocated once per create, so a new field must not make it bigger.
+// The create-first attempt token (attempt, 24 bytes) took it from 144 to 168 bytes. The creating
+// flag beside it fits in the padding of the other flags.
 func TestBatchStoreItemSize(t *testing.T) {
-	require.Equal(t, uintptr(144), unsafe.Sizeof(teranodeaerospike.BatchStoreItem{}))
+	// 176, the whole of the 176-byte size class it was already in at 168; createdAfter took the rest.
+	require.Equal(t, uintptr(176), unsafe.Sizeof(teranodeaerospike.BatchStoreItem{}))
 }
 
 // BenchmarkStore_CreateLanePosition is BenchmarkStore_Create with the store taking a position from
@@ -558,7 +564,7 @@ func BenchmarkStore_GetBinsToStoreLanePosition(b *testing.B) {
 			b.ReportAllocs()
 
 			for i := 0; i < b.N; i++ {
-				if _, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, c.pos, nil); err != nil {
+				if _, err := s.GetBinsToStore(tx, 0, nil, nil, nil, false, tx.TxIDChainHash(), false, false, false, false, c.pos, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -1041,4 +1047,191 @@ func TestCreateMinedReportsCreatingNotCleared(t *testing.T) {
 		_, err = store.Get(ctx, parent.TxIDChainHash())
 		require.ErrorIs(t, err, errors.ErrTxNotFound, "the failed lock write stores nothing")
 	})
+}
+
+// TestCreateMinedReportsCreatingNotCleared_WithCreateFirstOn is the repeat case of
+// TestCreateMinedReportsCreatingNotCleared with utxostore_useCreateFirstOrder on. The records of
+// a mined create carry no attempt token: no create-first attempt wrote them, and no healer of
+// create-first reaches them. The repeat must clear them, and must report a clear that fails,
+// whatever the setting says.
+func TestCreateMinedReportsCreatingNotCleared_WithCreateFirstOn(t *testing.T) {
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 4
+	tSettings.UtxoStore.UseCreateFirstOrder = true
+
+	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+	cleanDB(t, client)
+
+	const (
+		blockHeight = 604315
+		blockID     = 11
+		spendHeight = blockHeight + 1_000
+	)
+
+	var left atomic.Int32
+
+	left.Store(2)
+
+	store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		if write, ok := records[0].(*aerospike.BatchWrite); ok && write.Policy != nil &&
+			write.Policy.RecordExistsAction == aerospike.UPDATE_ONLY && left.Add(-1) >= 0 {
+			return &aerospike.AerospikeError{ResultCode: types.SERVER_NOT_AVAILABLE}
+		}
+
+		return client.BatchOperate(policy, records)
+	})
+	t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+	parent := createTransactionWithOutputs(10)
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: blockID, BlockHeight: blockHeight})
+
+	for try := 0; try < 2; try++ {
+		_, err := store.Create(ctx, parent, blockHeight, mined)
+		require.Error(t, err, "try %d", try)
+		require.NotErrorIs(t, err, errors.ErrTxExists, "try %d: a failed clear must not read as a finished create", try)
+		require.True(t, errors.IsRetryableError(err), "try %d: the caller must repeat the create: %v", try, err)
+	}
+
+	_, err := store.Create(ctx, parent, blockHeight, mined)
+	require.ErrorIs(t, err, errors.ErrTxExists, "the repeat finds the records and finishes the clear")
+
+	for idx := uint32(0); idx <= 2; idx++ {
+		key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(parent.TxIDChainHash(), idx))
+		require.NoError(t, keyErr)
+
+		rec, getErr := client.Get(nil, key)
+		require.NoError(t, getErr)
+		require.NotContains(t, rec.Bins, fields.Creating.String(), "record %d must lose the creating bin", idx)
+	}
+
+	out := parent.Outputs[9]
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(parent.TxIDChainHash().String(), 9, out.LockingScript.String(), out.Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00, 0x48, 0x30, 0x45})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", out.Satoshis-100))
+
+	_, err = store.Spend(ctx, child, spendHeight)
+	require.NoError(t, err, "an output on an extra record must be spendable")
+}
+
+// TestCreateWithoutParentOutputs: a below-checkpoint create (utxo.WithSkipExtendedInputs) needs no
+// parent output. It writes fee 0 and the outputs' own utxo hashes, inline or external.
+func TestCreateWithoutParentOutputs(t *testing.T) {
+	t.Parallel()
+
+	for _, external := range []bool{false, true} {
+		t.Run(fmt.Sprintf("external %t", external), func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.ExternalizeAllTransactions = external
+
+			_, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			t.Cleanup(deferFn)
+
+			fx := newTxFixtures(t)
+
+			_, err := store.Create(ctx, fx.tx, 100)
+			require.NoError(t, err)
+
+			// A create with parent outputs reads back with them.
+			parentBack, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.True(t, parentBack.Tx.IsExtended())
+
+			child := fx.spendTx.Clone()
+			for _, input := range child.Inputs {
+				input.PreviousTxScript = nil
+				input.PreviousTxSatoshis = 0
+			}
+
+			child.SetExtended(false)
+			require.False(t, child.IsExtended())
+
+			_, err = store.Create(ctx, child, 101)
+			require.Error(t, err, "without the option a create needs the parent outputs")
+
+			created, err := store.Create(ctx, child, 101, utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), created.Fee)
+
+			stored, err := store.Get(ctx, child.TxIDChainHash(), fields.Fee)
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), stored.Fee)
+
+			// Read back, the inputs carry no parent output, so decorating fetches the real one
+			// (rewind and conflict handling hash it), as on the SQL store.
+			readBack, err := store.Get(ctx, child.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.Nil(t, readBack.Tx.Inputs[0].PreviousTxScript)
+
+			for _, read := range [][]fields.FieldName{{fields.Inputs, fields.Outputs}, {fields.Outputs, fields.Inputs}} {
+				parts, partsErr := store.Get(ctx, child.TxIDChainHash(), read...)
+				require.NoError(t, partsErr)
+				require.NotEmpty(t, parts.Tx.Inputs, "read %v", read)
+				require.Nil(t, parts.Tx.Inputs[0].PreviousTxScript, "read %v", read)
+			}
+
+			require.NoError(t, store.PreviousOutputsDecorate(ctx, readBack.Tx))
+			require.Equal(t, fx.tx.Outputs[0].LockingScript.Bytes(), readBack.Tx.Inputs[0].PreviousTxScript.Bytes())
+			require.Equal(t, fx.tx.Outputs[0].Satoshis, readBack.Tx.Inputs[0].PreviousTxSatoshis)
+
+			// Conflict handling hashes the same parent output.
+			madeBy, err := store.SpendsMadeBy(ctx, *child.TxIDChainHash())
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, madeBy[0].UTXOHash)
+
+			// A hashed spend of the child's output passes the hash check, so the record holds the
+			// output's own utxo hash.
+			_, err = store.Spend(ctx, utxo2.GetSpendingTx(child, 0), 102)
+			require.NoError(t, err)
+
+			affected, _, err := store.SetConflicting(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true)
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, affected[0].UTXOHash)
+		})
+	}
+}
+
+// The create stamps createdAt after the parents' latest createdAt it is given, so a child sorts
+// after its parent on the unmined reload even when the parent's stamp is ahead of this clock.
+func TestCreateStampsAfterCreatedAfter(t *testing.T) {
+	client, store, ctx, deferFn := initAerospike(t, test.CreateBaseTestSettings(t), ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	newTx := func(t *testing.T, vout uint32) *bt.Tx {
+		tx := bt.NewTx()
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: tests.Tx.TxIDChainHash(), Vout: vout, LockingScript: tests.Tx.Inputs[0].PreviousTxScript, Satoshis: tests.Tx.Inputs[0].PreviousTxSatoshis}))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+
+		return tx
+	}
+
+	createdAt := func(t *testing.T, tx *bt.Tx) int64 {
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash().CloneBytes())
+		require.NoError(t, err)
+
+		rec, aErr := client.Get(nil, key, fields.CreatedAt.String())
+		require.NoError(t, aErr)
+
+		return int64(rec.Bins[fields.CreatedAt.String()].(int))
+	}
+
+	ahead := time.Now().Add(time.Minute).UnixMilli()
+	parent := newTx(t, 9)
+	_, err := store.Create(ctx, parent, 0, utxo.WithCreatedAfter(ahead))
+	require.NoError(t, err)
+	require.Equal(t, ahead+1, createdAt(t, parent), "a floor ahead of this clock sets the stamp")
+
+	answers, err := store.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.Equal(t, ahead+1, answers[0].CreatedAt, "the parent read returns the createdAt a child's create is given")
+
+	before := time.Now().UnixMilli()
+	other := newTx(t, 10)
+	_, err = store.Create(ctx, other, 0, utxo.WithCreatedAfter(1))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, createdAt(t, other), before, "a floor in the past leaves this clock's stamp")
 }

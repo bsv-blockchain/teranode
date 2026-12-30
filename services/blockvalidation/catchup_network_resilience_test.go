@@ -293,7 +293,7 @@ func TestCatchup_ConnectionDropMidTransfer(t *testing.T) {
 
 // TestCatchup_FlappingPeer tests behavior with peers that alternate between success and failure
 func TestCatchup_FlappingPeer(t *testing.T) {
-	t.Run("CircuitBreakerStabilizes", func(t *testing.T) {
+	t.Run("FlappingPeerKeepsItsBreakerClosed", func(t *testing.T) {
 		config := &testhelpers.CatchupServerConfig{
 			SecretMiningThreshold:   100,
 			MaxRetries:              3,
@@ -344,14 +344,15 @@ func TestCatchup_FlappingPeer(t *testing.T) {
 		httpMock := testhelpers.NewHTTPMockSetup(t)
 		defer httpMock.Deactivate()
 
-		requestCount := int32(0)
+		// Whole calls alternate: every request of a failing call fails, so the client's own
+		// retries cannot turn it into a success.
+		var failing atomic.Bool
 		httpMock.RegisterResponse(
 			`=~^http://flapping-peer/headers_from_common_ancestor/.*`,
 			&testhelpers.HTTPMockResponse{
 				StatusCode: 200,
 				Validator: func(req *http.Request) error {
-					count := atomic.AddInt32(&requestCount, 1)
-					if count%2 == 1 {
+					if failing.Load() {
 						return errors.NewError("connection timeout")
 					}
 					return nil
@@ -361,29 +362,31 @@ func TestCatchup_FlappingPeer(t *testing.T) {
 		)
 		httpMock.Activate()
 
-		successCount := 0
-		failCount := 0
+		suite.Server.settings.BlockValidation.CatchupRetryBackoff = time.Millisecond
+
+		const peerID = "peer-flapping-002"
+		breaker := suite.Server.peerCircuitBreakers.GetBreaker(peerID)
+		successCount, failCount := 0, 0
 
 		for i := 0; i < 6; i++ {
-			_, _, err := suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, "peer-flapping-002", "http://flapping-peer")
+			failing.Store(i%2 == 0)
+
+			_, _, err := suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, peerID, "http://flapping-peer")
 			if err != nil {
 				failCount++
 			} else {
 				successCount++
 			}
 
-			time.Sleep(100 * time.Millisecond)
+			state, failures, _, _ := breaker.GetStats()
+			require.Equal(t, catchup.StateClosed, state, "call %d: a peer that keeps succeeding between failures was cut off", i+1)
+			require.Equal(t, (i+1)%2, failures, "call %d: a failing call records one failure and a successful call resets the count", i+1)
 		}
 
-		assert.Greater(t, successCount, 0, "Should have some successes")
+		// Three failures reach the threshold only if they are consecutive; each success resets the count.
+		require.Equal(t, 3, failCount)
+		require.Equal(t, 3, successCount)
 
-		// Note: peerMetrics field has been removed from Server struct
-		// (peer reputation checks disabled)
-		_ = failCount // Silence unused variable warning
-
-		breaker := suite.Server.peerCircuitBreakers.GetBreaker("peer-flapping-001")
-		finalState, _, _, _ := breaker.GetStats()
-		t.Logf("Final circuit breaker state: %v", finalState)
 	})
 
 	t.Run("PeerEventuallyMarkedUnreliable", func(t *testing.T) {

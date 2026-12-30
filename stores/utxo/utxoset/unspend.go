@@ -148,7 +148,7 @@ WITH items AS (
 ),
 taken AS (
     DELETE FROM spend_journal j USING items i
-     WHERE j.ukey          = i.ukey
+     WHERE j.ukey         >= i.ukey AND j.ukey <= i.ukey
        AND j.txid          = i.ptxid
        AND j.spending_txid = i.stxid
     RETURNING j.ukey, j.txid, j.satoshis, j.script, j.created_height,
@@ -165,20 +165,22 @@ one AS (
      ORDER BY t.ukey, t.txid, t.mined_height DESC
 ),
 won AS (
-    SELECT t.ukey, t.txid, c.n, c.mined_height, c.block_id,
-           EXISTS (SELECT 1 FROM tx_ident i
+    -- Carry the repair result with each output so the insert and verdicts share one probe,
+    -- without joining two statement-built sets once for every output.
+    SELECT t.*, c.n, c.mined_height AS repair_height, c.block_id AS repair_block_id,
+           CASE WHEN t.mined_height = 0 THEN EXISTS (SELECT 1 FROM tx_ident i
                     WHERE i.leaf = (get_byte(t.txid, 0) & 7)::smallint
-                      AND i.txid = t.txid) AS has_ident
+                      AND i.txid = t.txid) ELSE false END AS has_ident
       FROM one t
      CROSS JOIN LATERAL (
        SELECT count(*) AS n, min(m.mined_height) AS mined_height, min(m.block_id) AS block_id
          FROM tx_mined m
         WHERE m.txid = t.txid
+          AND t.mined_height = 0
           AND m.mined_height >= $5::int
           AND m.mined_height <  $6::int
        OFFSET 0
      ) AS c
-     WHERE t.mined_height = 0
 ),
 restored AS (
     INSERT INTO utxo (leaf, txid, ukey, satoshis, script, created_height,
@@ -193,11 +195,10 @@ restored AS (
            | $4::smallint,
            t.hash_override,
            CASE WHEN t.mined_height > 0 THEN t.mined_height
-                WHEN w.n = 1 THEN w.mined_height ELSE 0 END,
+                WHEN t.n = 1 THEN t.repair_height ELSE 0 END,
            CASE WHEN t.mined_height > 0 THEN t.block_id
-                WHEN w.n = 1 THEN w.block_id ELSE 0 END
-      FROM one t
-      LEFT JOIN won w ON w.ukey = t.ukey AND w.txid = t.txid
+                WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END
+      FROM won t
      CROSS JOIN LATERAL (
        SELECT count(*) > 0 AS known, coalesce(bool_or((x.flags & $7::smallint) <> 0), false) AS conflicting,
               coalesce(bool_or((x.flags & $9::smallint) <> 0 AND x.h >= $8::int), false) AS locked
@@ -217,8 +218,9 @@ restored AS (
      WHERE NOT EXISTS (
            SELECT 1 FROM utxo u
             WHERE u.leaf = (get_byte(t.txid, 0) & 7)::smallint
-              AND u.ukey = t.ukey
-              AND u.txid = t.txid)
+              AND u.ukey >= t.ukey AND u.ukey <= t.ukey
+              AND u.txid = t.txid
+           OFFSET 0)
     RETURNING ukey
 ),
 live_before AS (
@@ -257,7 +259,7 @@ held AS (
       FROM live_before b
      WHERE $4::smallint <> 0
        AND u.leaf = b.leaf
-       AND u.ukey = b.ukey
+       AND u.ukey >= b.ukey AND u.ukey <= b.ukey
        AND u.txid = b.ptxid
 ),
 other_owner AS (
@@ -280,11 +282,11 @@ SELECT (SELECT count(*) FROM restored),
        (SELECT count(*) FROM items),
        (SELECT count(*) FROM live_before),
        (SELECT count(*) FROM other_owner),
-       (SELECT count(*) FROM won WHERE n = 1),
-       (SELECT count(*) FROM won WHERE n = 0 AND NOT has_ident),
-       (SELECT count(*) FROM won WHERE n > 1),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n = 1),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n = 0 AND NOT has_ident),
+       (SELECT count(*) FROM won WHERE mined_height = 0 AND n > 1),
        (SELECT string_agg(encode(txid, 'hex'), ',')
-          FROM (SELECT DISTINCT txid FROM won WHERE (n = 0 AND NOT has_ident) OR n > 1 LIMIT 10) AS bad)`
+          FROM (SELECT DISTINCT txid FROM won WHERE mined_height = 0 AND ((n = 0 AND NOT has_ident) OR n > 1) LIMIT 10) AS bad)`
 
 // Unspend restores previously spent UTXOs from the spend journal.
 //
@@ -388,7 +390,7 @@ func (s *Store) unspendOnce(ctx context.Context, req unspendRequest) (unspendRes
 var unspendLaneSQL = laneStatement(unspendSQL,
 	"j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id\n),", "j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id, j.lane_position\n),",
 	"spendable_from, flags, hash_override, mined_height, block_id)\n    SELECT (get_byte", "spendable_from, flags, hash_override, mined_height, block_id, lane_position)\n    SELECT (get_byte",
-	"WHEN w.n = 1 THEN w.block_id ELSE 0 END\n      FROM one t", "WHEN w.n = 1 THEN w.block_id ELSE 0 END,\n           t.lane_position\n      FROM one t",
+	"WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END\n      FROM won t", "WHEN t.n = 1 THEN t.repair_block_id ELSE 0 END,\n           t.lane_position\n      FROM won t",
 )
 
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
@@ -457,10 +459,21 @@ func (s *Store) restoreIn(ctx context.Context, dbTx pgx.Tx, req unspendRequest) 
 		stmt = unspendLaneSQL
 	}
 
+	// The dropped floor, the stamp fence and the lookup floor bound the tx_mined partitions the
+	// statement reads, so they are written into its text (inline).
+	stmt = inline(stmt, lit{5, int64(fence.droppedFloor)}, lit{6, int64(fence.fence)}, lit{8, int64(s.lookupFloor())})
+
 	if err := dbTx.QueryRow(ctx, stmt, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
-		int32(fence.droppedFloor), int32(fence.fence), FlagConflicting, s.lookupFloor(), FlagLocked). //nolint:gosec // heights fit int32
+		FlagConflicting, FlagLocked). //nolint:gosec // heights fit int32
 		Scan(&res.restored, &res.requested, &res.alreadyLive, &res.otherOwner, &res.repaired, &noSource, &ambiguous, &offending); err != nil {
 		return unspendResult{}, errors.NewStorageError("[utxoset][Unspend] restore", err)
+	}
+
+	// At utxostore_laneMigration lanes a UTXO restored at (0,0) with no containment row and no
+	// identity row is a settled transaction's, which nothing stamps and the lookup answers with no
+	// block (readUTXOFacts), so it is restored as it is.
+	if s.stopsMinedWrites() {
+		noSource = 0
 	}
 
 	// One bad UTXO fails the whole call, before the commit, so no UTXO of the call is restored

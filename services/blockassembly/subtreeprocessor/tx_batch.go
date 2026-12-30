@@ -23,6 +23,8 @@ type TxBatch struct {
 	// against when it arrived, so placement checks it only against sets kept after that. 0 for a
 	// batch queued without that check.
 	checkedSeq uint64
-	time       int64                   // Single timestamp for the entire batch
-	next       atomic.Pointer[TxBatch] // Pointer to next batch in queue
+	// minedChecked is allocated only when a kept set waits for this queued batch.
+	minedChecked *atomic.Bool
+	time         int64                   // Single timestamp for the entire batch
+	next         atomic.Pointer[TxBatch] // Pointer to next batch in queue
 }

@@ -458,7 +458,7 @@ func TestProcessTxMetaUsingStore_UnbatchedRunsCounterConflictingCheck(t *testing
 	txHashes := []chainhash.Hash{*conflictingTx.TxIDChainHash()}
 	metaSlice := make([]metaSliceItem, len(txHashes))
 
-	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, metaSlice, map[uint32]bool{ancestorBlockID: true}, false, false, false)
+	_, err := server.processTxMetaUsingStore(context.Background(), txHashes, metaSlice, map[uint32]bool{ancestorBlockID: true}, nil, false, false, false)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrTxInvalid), "a counter-spend on the ancestry must surface as tx-invalid, got: %v", err)
 }

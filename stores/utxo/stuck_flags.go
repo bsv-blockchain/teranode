@@ -19,12 +19,13 @@ import (
 // creating flags"). Today the mined write clears both flags on every record of every mined
 // transaction, and is the backstop when the path that normally clears one fails: the unlock after
 // block assembly takes a transaction, the end of a multi-record create, quick validation's unlock.
-// The lanes design drops the mined write at utxostore_laneMigration lanes, which this build refuses.
+// At utxostore_laneMigration lanes the mined write stops, and these checks are the repair.
 // teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags, and so does RefusedSpendCheck, which
 // the validator and block validation run on a spend the store refused for a stuck flag.
 //
-// The rule: clear only when the transaction is mined on the main chain and no process holds its
-// creation lock. Nothing is cleared before the transaction is mined, which is today's behaviour.
+// The rule: clear only when the transaction is mined on the main chain, no process holds its
+// creation lock, and its record is not that of a create-first attempt that has not ended. Nothing
+// is cleared before the transaction is mined, which is today's behaviour.
 
 // Flags a record can be stuck with.
 const (
@@ -45,10 +46,17 @@ const (
 	// so it may still be working under it; block assembly's replay of a resolution that died
 	// (replayConflictIntent) finishes or rolls it back, and either releases the lock.
 	StuckFlagConflictLockHeld = "conflict_lock_held"
+	// StuckFlagCreateFirst: the master is the record of a create-first attempt that has not ended. Its
+	// inputs may be unspent, so its creating flag is what keeps its outputs from being spent. The
+	// roll-forward, the creating sweep and the mined write complete or undo the attempt.
+	StuckFlagCreateFirst = "create_first"
 	// StuckFlagNoPosition: the rows judge, and the transaction has no lane position.
 	StuckFlagNoPosition = "no_position"
 	// StuckFlagNotReady: the rows judge, and the process's lane index has not loaded the chain yet.
 	StuckFlagNotReady = "not_ready"
+	// StuckFlagNotLoaded: the rows judge, and a row the lane index spilled past its budget is not in
+	// memory (its read queued or failed), so the index cannot judge the transaction.
+	StuckFlagNotLoaded = "not_loaded"
 	// StuckFlagNotFound: the transaction's master record does not exist.
 	StuckFlagNotFound = "not_found"
 	// StuckFlagChanged: every attempt's store reported a record changed since its read (StuckFlagsChangedError).
@@ -131,6 +139,9 @@ type StuckFlagState struct {
 	ConflictLockHeld bool
 	// RawDataMissing is whether an externally stored transaction has no raw data in the blob store.
 	RawDataMissing bool
+	// CreateFirst is whether the master is the record of a create-first attempt that has not ended:
+	// creating with an attempt token, or rolling back (Aerospike).
+	CreateFirst bool
 }
 
 // Stuck reports whether any record has either flag.
@@ -213,7 +224,8 @@ type StuckFlagClearer interface {
 // StuckFlagJudge decides whether a transaction is mined on the main chain.
 type StuckFlagJudge interface {
 	// MinedOnMainChain reports whether the transaction state describes is mined on the main chain;
-	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady).
+	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady,
+	// StuckFlagNotLoaded).
 	MinedOnMainChain(ctx context.Context, state *StuckFlagState) (mined bool, reason string, err error)
 	// Basis names what the judge decides on (StuckFlagBasisBlockIDs or StuckFlagBasisRows).
 	Basis() string
@@ -343,6 +355,10 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 
 		if state.ConflictLockHeld {
 			return &StuckFlagRefusal{Reason: StuckFlagConflictLockHeld}
+		}
+
+		if state.CreateFirst {
+			return &StuckFlagRefusal{Reason: StuckFlagCreateFirst}
 		}
 
 		mined, reason, err := judge.MinedOnMainChain(ctx, state)
@@ -873,7 +889,7 @@ func initStuckFlagMetrics() {
 				Namespace: "teranode",
 				Subsystem: "utxo",
 				Name:      "stuck_flags_total",
-				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
+				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, not_loaded, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
 			},
 			[]string{"outcome", "flag", "record", "caller", "reason"},
 		)

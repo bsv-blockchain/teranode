@@ -214,6 +214,8 @@ func TestParentsFirstOrdersAChainWhateverTheInputOrder(t *testing.T) {
 // the checkpoint-trusted fast-forward branch, must recreate the txs it deleted with the block's
 // coinbase.
 func TestResetRecreatesChainDeletedWhenTheSameBlockIsMovedBackAndForward(t *testing.T) {
+	t.Parallel()
+
 	for _, fastForward := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fastForward=%v", fastForward), func(t *testing.T) {
 			ctx := context.Background()
@@ -241,6 +243,8 @@ func TestResetRecreatesChainDeletedWhenTheSameBlockIsMovedBackAndForward(t *test
 // A reset that moves a block back and forward again must not fail for a saved tx that another tx
 // now conflicts with.
 func TestResetSkipsASavedTxWhoseInputIsNowSpent(t *testing.T) {
+	t.Parallel()
+
 	for _, fastForward := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fastForward=%v", fastForward), func(t *testing.T) {
 			ctx := context.Background()
@@ -275,6 +279,8 @@ func TestResetSkipsASavedTxWhoseInputIsNowSpent(t *testing.T) {
 
 // A reset that cannot read the saved txs must fail rather than report success with records missing.
 func TestResetFailsWhenTheSavedFileIsUnreadable(t *testing.T) {
+	t.Parallel()
+
 	for _, fastForward := range []bool{false, true} {
 		t.Run(fmt.Sprintf("fastForward=%v", fastForward), func(t *testing.T) {
 			ctx := context.Background()
@@ -366,6 +372,8 @@ func TestDecodeReorgDeletedTxsRejectsTruncatedData(t *testing.T) {
 // A tx that was mined when it was deleted must come back with its block IDs and without unmined_since,
 // or block assembly would take it for an unmined tx and mine it again.
 func TestRestoreReorgDeletedTxsGivesBackTheMinedState(t *testing.T) {
+	t.Parallel()
+
 	for _, offChain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("offLongestChain=%v", offChain), func(t *testing.T) {
 			ctx := context.Background()
@@ -598,6 +606,8 @@ func TestRestoreReorgDeletedTxsSkipsASavedTxWhoseParentIsMissing(t *testing.T) {
 // The chain state of a restored tx comes from the chain as it is now, not from the state the tx had
 // when it was deleted: a block that has left the chain no longer mines the tx.
 func TestRestoreReorgDeletedTxsRecalculatesTheChainState(t *testing.T) {
+	t.Parallel()
+
 	for _, blockOnChain := range []bool{false, true} {
 		t.Run(fmt.Sprintf("blockOnChain=%v", blockOnChain), func(t *testing.T) {
 			ctx := context.Background()
@@ -1173,6 +1183,8 @@ func answerChainChecks(stp *SubtreeProcessor, blockIDs []uint32, answers ...chai
 }
 
 func TestRestoreReorgDeletedTxsFailsWhenTheRepairOfAnExistingTxFails(t *testing.T) {
+	t.Parallel()
+
 	injected := errors.NewStorageError("injected")
 
 	tests := []struct {
@@ -1826,6 +1838,8 @@ func (s *lanePositionAnsweringStore) BatchDecorate(ctx context.Context, items []
 // recreated record holds with it. Under strict lane input a record without one fails the requeue
 // and asks for a reset.
 func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) {
+	t.Parallel()
+
 	cases := []struct {
 		name     string
 		strict   bool
@@ -1899,7 +1913,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 		create, back, forward settings.LaneMigration
 		blockID               uint32
 		apply                 bool
-		before, after         []uint64
+		// oldCoinbase, when set, is the position of a coinbase record stored before the coinbase lane.
+		oldCoinbase   uint64
+		before, after []uint64
 	}{
 		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
@@ -1913,6 +1929,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 			before: []uint64{none, none, none}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 		{name: "saved at shadow, moved forward at off", create: shadow, back: shadow, forward: off, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{none, none, none}},
+		{name: "a coinbase stored before the coinbase lane keeps its position until a reorg recreates it", create: shadow, back: shadow, forward: shadow, blockID: 42,
+			oldCoinbase: lane.Pack(3, 900),
+			before:      []uint64{lane.Pack(3, 900), lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 	}
 
 	for _, store := range reorgLaneStores(t) {
@@ -1956,6 +1975,13 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 				}
 
 				setMode(c.create)
+
+				if c.oldCoinbase != lane.None {
+					_, _, err := stp.utxoStore.SpendAndCreate(ctx, block.CoinbaseTx, block.Height, utxostore.WithCreateOnly(),
+						utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height}),
+						utxostore.WithCaller(utxostore.CallerBlockAssembly), utxostore.WithLanePosition(c.oldCoinbase))
+					require.NoError(t, err)
+				}
 
 				first, second := createCoinbaseChain(t, ctx, stp, block)
 				txs = append(txs, first, second)

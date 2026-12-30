@@ -25,8 +25,10 @@ const (
 
 // ExtractCoinbaseHeight extracts the block height from a coinbase transaction's input script.
 // The height is encoded at the beginning of the coinbase script according to BIP 34.
+// It reads only the height push, never the bytes after it, so its cost does not grow with the
+// script, which matters to callers that run before the block is validated.
 func ExtractCoinbaseHeight(coinbaseTx *bt.Tx) (uint32, error) {
-	height, _, err := extractCoinbaseHeightAndText(*coinbaseTx.Inputs[0].UnlockingScript, false)
+	height, _, err := coinbaseHeightPrefix(*coinbaseTx.Inputs[0].UnlockingScript)
 	return height, err
 }
 
@@ -70,26 +72,37 @@ func ExtractCoinbaseMinerRaw(coinbaseTx *bt.Tx, raw bool) (string, error) {
 // returned alongside the error (best-effort) so ExtractCoinbaseMinerRaw — which suppresses
 // ErrBlockCoinbaseMissingHeight — can still surface a miner tag for legacy non-canonical coinbases.
 func extractCoinbaseHeightAndText(sigScript bscript.Script, raw bool) (uint32, string, error) {
-	value, consumed, err := decodeCoinbaseHeightPush(sigScript)
-	if err != nil {
+	height, consumed, err := coinbaseHeightPrefix(sigScript)
+	if consumed == 0 {
 		return 0, "", err
 	}
 
-	arbitraryText := textForMode(string(sigScript[consumed:]), raw)
+	return height, textForMode(string(sigScript[consumed:]), raw), err
+}
+
+// coinbaseHeightPrefix parses the BIP34 height push at the start of sigScript and returns the
+// height and the number of script bytes the push occupied. On a range or encoding failure it still
+// returns that count, so extractCoinbaseHeightAndText can return the text after the push; on a
+// decode failure the count is 0.
+func coinbaseHeightPrefix(sigScript bscript.Script) (uint32, int, error) {
+	value, consumed, err := decodeCoinbaseHeightPush(sigScript)
+	if err != nil {
+		return 0, 0, err
+	}
 
 	// Reject negative or out-of-range heights. OP_1NEGATE and sign-bit CScriptNums decode negative;
 	// a value above MaxUint32 can never match a real block height and would overflow the cast below.
 	if value < 0 || value > math.MaxUint32 {
-		return 0, arbitraryText, errors.NewBlockCoinbaseMissingHeightError("the coinbase signature script block height is not a valid height")
+		return 0, consumed, errors.NewBlockCoinbaseMissingHeightError("the coinbase signature script block height is not a valid height")
 	}
 
 	// Enforce canonical minimal encoding (SV Node prefix-equality parity): the consumed prefix must
 	// equal CScript() << value byte-for-byte. value is guaranteed to be in [0, MaxUint32] here.
 	if !bytes.Equal(EncodeCoinbaseHeightPush(uint32(value)), sigScript[:consumed]) {
-		return 0, arbitraryText, errors.NewBlockCoinbaseMissingHeightError("the coinbase signature script block height is not minimally encoded")
+		return 0, consumed, errors.NewBlockCoinbaseMissingHeightError("the coinbase signature script block height is not minimally encoded")
 	}
 
-	return uint32(value), arbitraryText, nil
+	return uint32(value), consumed, nil
 }
 
 // textForMode returns the coinbase arbitrary text either raw or run through the miner sanitizer.

@@ -38,6 +38,7 @@ func TestNativeMarkResult(t *testing.T) {
 	}{
 		{"ok", record(ok, nil), nativeMarkOK},
 		{"key not found is missing", record(nil, aeroErr(types.KEY_NOT_FOUND_ERROR)), nativeMarkMissing},
+		{"filtered out is on the chain already", record(nil, aeroErr(types.FILTERED_OUT)), nativeMarkOnChainAlready},
 		{"TX_NOT_FOUND status is missing", record(notFound, nil), nativeMarkMissing},
 		{"parameter error is unsupported", record(nil, aeroErr(types.PARAMETER_ERROR)), nativeMarkUnsupported},
 		{"other record error fails", record(nil, aeroErr(types.TIMEOUT)), nativeMarkFailed},

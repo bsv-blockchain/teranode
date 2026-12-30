@@ -61,7 +61,8 @@ func TestAerospikeConflictRecovery(t *testing.T) {
 		{"RollbackStepFailures", func(t *testing.T) { tests.ConflictRecoveryRollbackStepFailures(t, conflictRecoveryStore(t)) }},
 		{"RollbackRetryTwoWinners", func(t *testing.T) { tests.ConflictRecoveryRollbackRetryTwoWinners(t, conflictRecoveryStore(t)) }},
 		{"ReplanThenHeal", func(t *testing.T) { tests.ConflictRecoveryReplanThenHeal(t, conflictRecoveryStore(t)) }},
-		{"ConfirmedLoserNotDemoted", func(t *testing.T) { tests.ConflictRecoveryConfirmedLoserNotDemoted(t, conflictRecoveryStore(t)) }},
+		{"ConfirmedLoserNotDemoted", func(t *testing.T) { tests.ConflictRecoveryConfirmedLoserNotDemoted(t, conflictRecoveryStore(t), false) }},
+		{"ConfirmedLoserNotDemotedNoParents", func(t *testing.T) { tests.ConflictRecoveryConfirmedLoserNotDemoted(t, conflictRecoveryStore(t), true) }},
 		{"ConfirmedLoserOwnsWinningInput", func(t *testing.T) { tests.ConflictRecoveryConfirmedLoserOwnsWinningInput(t, conflictRecoveryStore(t)) }},
 		{"ConfirmedLoserMixedChains", func(t *testing.T) { tests.ConflictRecoveryConfirmedLoserMixedChains(t, conflictRecoveryStore(t)) }},
 	}

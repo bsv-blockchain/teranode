@@ -1,0 +1,19 @@
+Undoes bsv-blockchain/teranode#2495 at quick_lane_rows.go:commitMinedLaneRows: mined_set is
+written under the catch-up run's cancellable context, so a cancel after the rows leaves them unmarked.
+Mutant-Package: ./services/blockvalidation
+Mutant-Run: ^TestQuickValidateCancelledAtEveryStoreCall$
+Mutant-Expect: rows stored without mined_set
+Mutant-Timeout: 15m
+diff --git a/services/blockvalidation/quick_lane_rows.go b/services/blockvalidation/quick_lane_rows.go
+index 8e8970ba45..a43eea33e3 100644
+--- a/services/blockvalidation/quick_lane_rows.go
++++ b/services/blockvalidation/quick_lane_rows.go
+@@ -488,7 +488,7 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
+ 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
+ 	err := u.storeMinedLaneRows(stepCtx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil, false)
+ 	if err == nil {
+-		err = u.blockchainClient.SetBlockMinedSet(stepCtx, block.Hash(), 0)
++		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
+ 	}
+
+ 	if err != nil {

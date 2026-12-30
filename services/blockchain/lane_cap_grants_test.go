@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -20,19 +21,19 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// capGrantsStore answers LaneCapGrants with fixed grants, or err, and records the height it was
-// asked for.
+// capGrantsStore answers LaneCap with a fixed cap, or err, and records what it was asked for.
 type capGrantsStore struct {
 	blockchain_store.Store
-	grants []lane.CapGrant
+	cap    *lane.Cap
 	err    error
+	target *chainhash.Hash
 	height uint32
 }
 
-func (s *capGrantsStore) LaneCapGrants(_ context.Context, height uint32) ([]lane.CapGrant, error) {
-	s.height = height
+func (s *capGrantsStore) LaneCap(_ context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	s.target, s.height = target, height
 
-	return s.grants, s.err
+	return s.cap, s.err
 }
 
 // rawCapGrants answers GetLaneCapGrants with a fixed response, as a server that sent it would.
@@ -55,73 +56,94 @@ func (c *capGrantsServer) GetLaneCapGrants(ctx context.Context, in *blockchain_a
 	return c.server.GetLaneCapGrants(ctx, in)
 }
 
-// Block assembly in a process of its own reads the grants through the server and a client: each
-// field arrives as the store gave it, the hand-out time to the nanosecond, and a grant out of range
-// is refused.
+// Block assembly in a process of its own reads the cap through the server and a client: the target
+// reaches the store, each field arrives as the store gave it, times to the nanosecond, and a reply
+// out of range or from a service too old to date the cap is refused.
 func TestGetLaneCapGrantsRoundTrip(t *testing.T) {
 	tc := setup(t)
 
 	handedAt := time.Unix(1_700_000_000, 123_456_789)
-	store := &capGrantsStore{Store: tc.server.store, grants: []lane.CapGrant{
-		{Lane: 3, First: 2_001, Height: 996, HandedAt: handedAt},
-		{Lane: 255, First: lane.MaxPosition, Height: 1_000, HandedAt: handedAt.Add(time.Minute)},
+	capTime := handedAt.Add(-time.Hour)
+	target := chainhash.Hash{0x42}
+
+	store := &capGrantsStore{Store: tc.server.store, cap: &lane.Cap{
+		Height: 995, Time: capTime, ScanHeight: 990, Unknown: []uint8{7, 200},
+		Grants: []lane.CapGrant{
+			{Lane: 3, First: 2_001, Height: 996, HandedAt: handedAt},
+			{Lane: 255, First: lane.MaxPosition, Height: 1_000, HandedAt: handedAt.Add(time.Minute)},
+		},
 	}}
 	tc.server.store = store
 
 	c := &Client{client: &capGrantsServer{server: tc.server}, logger: tc.logger}
 
-	got, err := c.LaneCapGrants(context.Background(), 995)
+	got, err := c.LaneCap(context.Background(), &target, 995)
 	require.NoError(t, err)
 	require.Equal(t, uint32(995), store.height)
-	require.Len(t, got, 2)
+	require.Equal(t, target, *store.target)
+	require.Equal(t, uint32(995), got.Height)
+	require.True(t, capTime.Equal(got.Time), "%s, want %s", got.Time, capTime)
+	require.Equal(t, uint32(990), got.ScanHeight)
+	require.Equal(t, []uint8{7, 200}, got.Unknown)
+	require.Len(t, got.Grants, 2)
 
-	for i, want := range store.grants {
-		require.Equal(t, want.Lane, got[i].Lane)
-		require.Equal(t, want.First, got[i].First)
-		require.Equal(t, want.Height, got[i].Height)
-		require.True(t, want.HandedAt.Equal(got[i].HandedAt), "%s, want %s", got[i].HandedAt, want.HandedAt)
+	for i, want := range store.cap.Grants {
+		require.Equal(t, want.Lane, got.Grants[i].Lane)
+		require.Equal(t, want.First, got.Grants[i].First)
+		require.Equal(t, want.Height, got.Grants[i].Height)
+		require.True(t, want.HandedAt.Equal(got.Grants[i].HandedAt), "%s, want %s", got.Grants[i].HandedAt, want.HandedAt)
 	}
 
-	// A lane that caps nothing has First lane.FirstPosition, and it crosses the wire with its height and time.
-	store.grants = []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 996, HandedAt: handedAt}}
-
-	got, err = c.LaneCapGrants(context.Background(), 995)
+	// Without a target, as an older client sends, the store is asked with none.
+	_, err = c.LaneCap(context.Background(), nil, 995)
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Equal(t, lane.FirstPosition, got[0].First)
-	require.Equal(t, uint32(996), got[0].Height)
-	require.True(t, handedAt.Equal(got[0].HandedAt))
+	require.Nil(t, store.target)
 
-	store.grants, store.err = nil, context.DeadlineExceeded
+	_, err = tc.server.GetLaneCapGrants(context.Background(), &blockchain_api.GetLaneCapGrantsRequest{Height: 995, Target: []byte{1, 2}})
+	require.Error(t, err, "a target that is not a hash")
 
-	_, err = c.LaneCapGrants(context.Background(), 995)
+	store.cap, store.err = nil, context.DeadlineExceeded
+
+	_, err = c.LaneCap(context.Background(), &target, 995)
 	require.Error(t, err, "the store's error reaches the client")
 
-	// A client refuses a grant whose lane or first position does not fit, whatever sent it.
-	for name, g := range map[string]*blockchain_api.LaneCapGrant{
-		"lane above 255":       {Lane: lane.MaxLane + 1, First: 1},
-		"first above the lane": {Lane: 1, First: lane.MaxPosition + 1},
-		"first 0":              {Lane: 1, First: 0},
-	} {
-		raw := &Client{client: &rawCapGrants{resp: &blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{g}}}, logger: tc.logger}
+	// A client refuses a reply that does not fit, whatever sent it.
+	ok := func(r *blockchain_api.GetLaneCapGrantsResponse) *blockchain_api.GetLaneCapGrantsResponse {
+		r.CapTimeNanos = capTime.UnixNano()
+		r.ScanHeight = 990
 
-		_, err = raw.LaneCapGrants(context.Background(), 995)
+		return r
+	}
+
+	for name, resp := range map[string]*blockchain_api.GetLaneCapGrantsResponse{
+		"lane above 255":       ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: lane.MaxLane + 1, First: 1}}}),
+		"first above the lane": ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: 1, First: lane.MaxPosition + 1}}}),
+		"first 0":              ok(&blockchain_api.GetLaneCapGrantsResponse{Grants: []*blockchain_api.LaneCapGrant{{Lane: 1, First: 0}}}),
+		"unknown lane 256":     ok(&blockchain_api.GetLaneCapGrantsResponse{UnknownLanes: []uint32{256}}),
+		"scan above the cap":   {CapTimeNanos: capTime.UnixNano(), ScanHeight: 996},
+		"no cap time":          {ScanHeight: 990},
+	} {
+		raw := &Client{client: &rawCapGrants{resp: resp}, logger: tc.logger}
+
+		_, err = raw.LaneCap(context.Background(), &target, 995)
 		require.Error(t, err, name)
 	}
 }
 
-// A block assembly in the blockchain service's process reads the grants from the store directly,
-// at the height it asks for.
-func TestLocalClientLaneCapGrants(t *testing.T) {
+// A block assembly in the blockchain service's process reads the cap from the store directly, for
+// the target and height it asks for.
+func TestLocalClientLaneCap(t *testing.T) {
 	tc := setup(t)
 
-	store := &capGrantsStore{Store: tc.server.store, grants: []lane.CapGrant{{Lane: 3, First: 9, Height: 7}}}
+	target := chainhash.Hash{0x42}
+	store := &capGrantsStore{Store: tc.server.store, cap: &lane.Cap{Height: 7, Grants: []lane.CapGrant{{Lane: 3, First: 9, Height: 7}}}}
 	c := &LocalClient{store: store}
 
-	got, err := c.LaneCapGrants(context.Background(), 7)
+	got, err := c.LaneCap(context.Background(), &target, 7)
 	require.NoError(t, err)
-	require.Equal(t, store.grants, got)
+	require.Same(t, store.cap, got)
 	require.Equal(t, uint32(7), store.height)
+	require.Equal(t, target, *store.target)
 }
 
 // conversionStore is a real blockchain store with the two conversion reads observed: it records the
@@ -256,6 +278,9 @@ func TestLaneConversionFinished(t *testing.T) {
 					require.Error(t, err, name)
 					require.False(t, got, name)
 
+					var unsupported *LaneConversionUnsupportedError
+					require.False(t, errors.As(err, &unsupported), "%s: a store error is not an older service", name)
+
 					continue
 				}
 
@@ -263,8 +288,79 @@ func TestLaneConversionFinished(t *testing.T) {
 				require.Equal(t, tt.want, got, name)
 				require.Equal(t, tt.wantChecked, store.checked, "%s asks about the newest segment only", name)
 			}
+
+			// A tool that opens the store itself refuses off after the conversion, and stops when it cannot tell.
+			err := RefuseOffAfterLaneConversion(context.Background(), store, "the seeder")
+
+			switch {
+			case tt.segmentErr != nil || tt.completeErr != nil:
+				require.ErrorContains(t, err, "could not read whether the historical lane conversion has finished")
+			case tt.want:
+				require.ErrorContains(t, err, "convert-lane-history --reopen")
+			default:
+				require.NoError(t, err)
+			}
 		})
 	}
+}
+
+// A service too old to have the call is LaneConversionUnsupportedError. A server with no blockchain
+// service (a wrong address) and a store error from a current service are not.
+func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
+	// An older service's descriptor: the blockchain service without the conversion method.
+	older := blockchain_api.BlockchainAPI_ServiceDesc
+	older.Methods = nil
+
+	for _, method := range blockchain_api.BlockchainAPI_ServiceDesc.Methods {
+		if method.MethodName != "GetLaneConversionFinished" {
+			older.Methods = append(older.Methods, method)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		register        func(*grpc.Server)
+		wantUnsupported bool
+	}{
+		{"an older blockchain service", func(s *grpc.Server) { s.RegisterService(&older, &blockchain_api.UnimplementedBlockchainAPIServer{}) }, true},
+		{"a server with no blockchain service", func(*grpc.Server) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			grpcServer := grpc.NewServer()
+			tc.register(grpcServer)
+
+			go grpcServer.Serve(lis) //nolint:errcheck // ends with Stop
+
+			t.Cleanup(grpcServer.Stop)
+
+			conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = conn.Close() })
+
+			client := &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: ulogger.TestLogger{}}
+
+			got, err := client.LaneConversionFinished(context.Background())
+			require.False(t, got)
+			require.Error(t, err)
+
+			var unsupported *LaneConversionUnsupportedError
+			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
+		})
+	}
+
+	var unsupported *LaneConversionUnsupportedError
+
+	tc := setup(t)
+	tc.server.store = &conversionStore{Store: recordConversion(t, "store error", 0, nil), segmentErr: context.DeadlineExceeded}
+
+	current := &LocalClient{store: tc.server.store}
+	_, err := current.LaneConversionFinished(context.Background())
+	require.Error(t, err)
+	require.False(t, errors.As(err, &unsupported), "a store error is not an older service")
 }
 
 // The decision read from the store's own records: false with no segment, false until the newest
@@ -301,4 +397,15 @@ func TestLaneConversionFinishedFromTheStore(t *testing.T) {
 
 	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, segment(2, 1_000_004, 1_000_004)))
 	require.False(t, finished(), "a newer segment has started")
+
+	// An empty segment, as a store synced at shadow records, finishes the conversion once complete.
+	empty := lane.ConversionSegment{
+		ID: 3, First: 1_000_005, PrefixLast: 1_000_004, Last: 1_000_004,
+		SourceTipBlockID: 900_001, SourceTipHash: chainhash.Hash{0xEF}, ManifestDigest: chainhash.Hash{3},
+	}
+	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, empty))
+	require.False(t, finished(), "the empty segment is not complete yet")
+
+	require.NoError(t, tc.server.store.CompleteLaneConversionSegment(ctx, 3, chainhash.Hash{3}))
+	require.True(t, finished(), "the empty segment is complete")
 }

@@ -32,7 +32,7 @@
 | ConcurrencyGetUtxo | int | 0 | asset_concurrency_get_utxo | Rate limit for GetUtxo |
 | ConcurrencyGetLegacyBlockReader | int | 0 | asset_concurrency_get_legacy_block_reader | Concurrent legacy block streams for anonymous callers (default: unlimited; the cap is opt-in because the permit is held for the whole stream) |
 | ConcurrencyGetLegacyBlockReaderPeer | int | 0 | asset_concurrency_get_legacy_block_reader_peer | Concurrent legacy block streams for this node's own legacy peer server (pushBlockMsg); only used when asset_legacyPeerPoolToken is set (default: unlimited) |
-| LegacyPeerPoolToken | string | "" | asset_legacyPeerPoolToken | Shared secret the legacy service sends in X-Teranode-Internal-Token to use the peer pool; set the same value on legacy and Asset. Empty disables the peer pool. Redacted in settings output |
+| LegacyPeerPoolToken | string | "" | asset_legacyPeerPoolToken | Shared secret the legacy service sends in X-Teranode-Internal-Token to use the peer pool; set the same value on legacy and Asset. A matching token also skips the per-IP heavy rate limit on GET /block_legacy/:hash?wire=1. Empty disables both. Redacted in settings output |
 | SubtreeDataStreamingChunkSize | int | 10000 | asset_subtreeDataStreamingChunkSize | Records per subtree data streaming chunk |
 | SubtreeDataStreamingConcurrency | int | 2 | asset_subtreeDataStreamingConcurrency | Parallel workers for subtree data streaming |
 
@@ -51,7 +51,7 @@
 | HTTPPeerRateMultiplier | int | 5 | asset_httpPeerRateMultiplier | Authenticated peers get base × this rate |
 | HTTPMinerRateLimit | int | 0 | asset_httpMinerRateLimit | Per-peer req/s cap for miner tier; 0 = fully exempt |
 | HTTPBodyLimit | string | "100MB" | asset_httpBodyLimit | Max request body size (Echo BodyLimit, returns 413) |
-| TrustedProxyCIDRs | string | "" | asset_trustedProxyCIDRs | Pipe-separated CIDRs trusted for X-Forwarded-For and X-Forwarded-Proto extraction (fails Init if non-empty but unparseable) |
+| TrustedProxyCIDRs | string | "" | asset_trustedProxyCIDRs | `direct`, or pipe-separated CIDRs trusted for X-Forwarded-For and X-Forwarded-Proto extraction; overrides the global `http_trustedProxies` for Asset when set, empty follows it (fails Init on any other value) |
 | PeerAuthAllowlist | string | "" | asset_peerAuthAllowlist | Pipe-separated libp2p peer IDs eligible for tier elevation; empty = no peer is elevated |
 | PeerMinerReputationThreshold | float64 | 50.0 | asset_peerMinerReputationThreshold | Min reputation score for tierMiner classification |
 

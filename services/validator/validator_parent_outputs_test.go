@@ -176,6 +176,8 @@ func TestGetUtxoBlockHeightsAndExtendTx_ParentOutputFailures(t *testing.T) {
 		name     string
 		override func([]utxostore.ParentOutput) ([]utxostore.ParentOutput, error)
 		callErr  error
+		// twoInputs spends outputs 0 and 1 of the parent, for a fault behind another verdict.
+		twoInputs bool
 	}{
 		{name: "a store fault is a processing error", override: func(a []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
 			a[0] = utxostore.ParentOutput{Err: errors.NewStorageError("timeout")}
@@ -188,14 +190,27 @@ func TestGetUtxoBlockHeightsAndExtendTx_ParentOutputFailures(t *testing.T) {
 		{name: "a short answer list is a processing error", override: func([]utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
 			return []utxostore.ParentOutput{}, nil
 		}},
+		{name: "a long answer list is a processing error", override: func(a []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
+			return append(a, a[0]), nil
+		}},
 		{name: "a call-level error is a processing error", callErr: errors.NewServiceUnavailableError("down")},
+		{name: "a fault behind a missing parent is still a processing error", twoInputs: true, override: func(a []utxostore.ParentOutput) ([]utxostore.ParentOutput, error) {
+			a[0] = utxostore.ParentOutput{Status: utxostore.ParentOutputTxNotFound}
+			a[1] = utxostore.ParentOutput{Err: errors.NewStorageError("timeout")}
+			return a, nil
+		}},
 	}
 
 	for _, tc := range injected {
 		t.Run(tc.name, func(t *testing.T) {
 			base := parentOutputsStore(t)
 			parent := storedParent(t, base, 4, 120, script)
-			tx := parentOutputsChild(t, []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0})
+			hashes, vouts := []chainhash.Hash{*parent.TxIDChainHash()}, []uint32{0}
+			if tc.twoInputs {
+				hashes, vouts = append(hashes, *parent.TxIDChainHash()), append(vouts, 1)
+			}
+
+			tx := parentOutputsChild(t, hashes, vouts)
 
 			store := &countingParentStore{Store: base, override: tc.override, callErr: tc.callErr}
 
@@ -207,8 +222,7 @@ func TestGetUtxoBlockHeightsAndExtendTx_ParentOutputFailures(t *testing.T) {
 	}
 }
 
-// Prefetched parents are read from the map and never sent to the store; they
-// report the lowest recorded height, as the store does.
+// Prefetched outpoints are read from the map and never sent to the store.
 func TestGetUtxoBlockHeightsAndExtendTx_PrefetchedAndStoreMix(t *testing.T) {
 	ctx := context.Background()
 	base := parentOutputsStore(t)
@@ -224,7 +238,7 @@ func TestGetUtxoBlockHeightsAndExtendTx_PrefetchedAndStoreMix(t *testing.T) {
 
 	store := &countingParentStore{Store: base}
 
-	heights, err := parentOutputsValidator(t, store).getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetched)
+	heights, err := parentOutputsValidator(t, store).getUtxoBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), prefetchedOutputs(tx, prefetched))
 	require.NoError(t, err)
 	require.Equal(t, []uint32{125, 90}, heights)
 	require.Equal(t, uint64(1000), tx.Inputs[0].PreviousTxSatoshis)

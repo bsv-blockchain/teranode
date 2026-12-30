@@ -965,8 +965,8 @@ func handleSendRawTransaction(ctx context.Context, s *RPCServer, cmd interface{}
 		// fields first; removing the IsExtended gate alone would still trust them.
 		// The validator re-reads the parents for consensus validation. This read
 		// must happen before submission so an excessive fee can reject the call.
-		// PreviousOutputsDecorate does not return the parent metadata needed to
-		// reuse this lookup through Options.PrefetchedParents.
+		// PreviousOutputsDecorate does not return the parent-output answers needed
+		// to reuse this lookup through Options.PrefetchedOutputs.
 		for _, input := range tx.Inputs {
 			if input == nil {
 				continue

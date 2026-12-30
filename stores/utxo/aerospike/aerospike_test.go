@@ -756,6 +756,17 @@ func TestStore_Initialization(t *testing.T) {
 		require.ErrorContains(t, err, "utxostore_externalOutputsCacheMaxBytes")
 	})
 
+	// A URL with no namespace is refused before the client connects; New used to panic on it.
+	t.Run("NewRefusesAURLWithNoNamespace", func(t *testing.T) {
+		for _, raw := range []string{"aerospike://localhost:3000", "aerospike://localhost:3000/"} {
+			storeURL, err := url.Parse(raw)
+			require.NoError(t, err)
+
+			_, err = New(t.Context(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), storeURL)
+			require.ErrorContains(t, err, "names no namespace", raw)
+		}
+	})
+
 	t.Run("PartiallyInitializedStore", func(t *testing.T) {
 		store := &Store{
 			namespace:     "partial",

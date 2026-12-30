@@ -1,0 +1,40 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index c5d9aaf43..d8b0b070f 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -247,15 +247,15 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks,
+ 	suppressed := make(map[chainhash.Hash]struct{})
+ 	effective := make([]reorgDeltaNode, 0, len(plan.delta.D1))
+ 
+ 	for _, node := range plan.delta.D1 {
+ 		if stp.currentTxMap.Exists(node.Hash) {
+ 			suppressed[node.Hash] = struct{}{}
+-		} else {
+-			effective = append(effective, node)
+ 		}
++
++		effective = append(effective, node) // mutant: raw D1 is built, not effective D1
+ 	}
+ 
+ 	found, survivors, deletes := stp.flagPending(plan, suppressed, workers)
+ 
+ 	stp.phases.done("fast_flags")
+ 
+@@ -486,15 +486,14 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
+ 	for i := range plan.d1Nodes {
+ 		var d1Position uint64
+ 		if d1Positions != nil {
+ 			d1Position = d1Positions[i]
+ 		}
+ 
+-		if _, inserted := stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position); !inserted {
+-			return nil, errors.NewProcessingError("[reorgInPlace][%s] effective D1 transaction %s is already in the tx map", lost.String(), plan.d1Nodes[i].Hash.String())
+-		}
++		// mutant: an already pending transaction is built a second time, silently
++		stp.currentTxMap.SetIfNotExistsAt(plan.d1Nodes[i].Hash, &plan.d1Inpoints[i], d1Position)
+ 	}
+ 
+ 	stp.flushDiskTxMapWriters()
+ 
+ 	if mapErr := stp.diskTxMapErr(); mapErr != nil {
+ 		return nil, errors.NewStorageError("[reorgInPlace][%s] disk tx map storage error after inserting D1", lost.String(), mapErr)

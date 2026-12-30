@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"testing"
 	"time"
 
@@ -21,12 +22,17 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
+	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -681,6 +687,110 @@ func TestHandleKafkaTxMessage_EarlyHeldShedIsNotInvalidAndCountedOnce(t *testing
 	}
 }
 
+// declaredHugeScriptTx is a 46-byte transaction whose only input declares an
+// unlocking script just under go-bt's 1 GiB cap and then ends. A parser that
+// allocates the declared length before reading turns these bytes into a 1 GiB
+// allocation.
+func declaredHugeScriptTx() []byte {
+	tx := []byte{0x01, 0x00, 0x00, 0x00, 0x01}    // version, one input
+	tx = append(tx, make([]byte, 36)...)          // previous outpoint
+	tx = append(tx, 0xfe, 0xff, 0xff, 0xff, 0x3f) // script length (1<<30)-1, then nothing
+
+	return tx
+}
+
+// allocatedDuring reports the bytes allocated while fn runs.
+func allocatedDuring(fn func()) uint64 {
+	var before, after runtime.MemStats
+
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	fn()
+
+	runtime.ReadMemStats(&after)
+
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// TestIngestion_DeclaredScriptLengthIsNotAllocated sends the same short
+// transaction declaring a near-1-GiB script through every validator ingestion
+// path. Each must reject it without allocating the declared length and without
+// reaching validation. The bound is far above what a handler allocates and far
+// below the gigabyte the declaration asks for.
+func TestIngestion_DeclaredScriptLengthIsNotAllocated(t *testing.T) {
+	initPrometheusMetrics()
+
+	const bound = 64 << 20
+
+	ctx := context.Background()
+	raw := declaredHugeScriptTx()
+
+	validated := 0
+	server := &Server{
+		logger: &ulogger.TestLogger{},
+		validator: &MockValidator{
+			ValidateFunc: func(context.Context, *bt.Tx) (*meta.Data, error) {
+				validated++
+				return &meta.Data{}, nil
+			},
+		},
+		settings:   test.CreateBaseTestSettings(t),
+		httpServer: echo.New(),
+	}
+
+	e := echo.New()
+
+	t.Run("kafka", func(t *testing.T) {
+		msg := kafkaTxMessageFor(t, raw)
+
+		var err error
+
+		allocated := allocatedDuring(func() { err = server.handleKafkaTxMessage(ctx, msg) })
+
+		require.Error(t, err)
+		require.Less(t, allocated, uint64(bound))
+	})
+
+	t.Run("grpc", func(t *testing.T) {
+		req := &validator_api.ValidateTransactionRequest{TransactionData: raw}
+
+		var (
+			resp *validator_api.ValidateTransactionResponse
+			err  error
+		)
+
+		allocated := allocatedDuring(func() { resp, err = server.ValidateTransaction(ctx, req) })
+
+		require.Error(t, err)
+		require.False(t, resp.GetValid())
+		require.Less(t, allocated, uint64(bound))
+	})
+
+	for _, tc := range []struct {
+		path    string
+		handler echo.HandlerFunc
+	}{
+		{path: "/tx", handler: server.handleSingleTx(ctx)},
+		{path: "/txs", handler: server.handleMultipleTx(ctx)},
+	} {
+		t.Run("http"+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c := e.NewContext(httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(raw)), rec)
+
+			var err error
+
+			allocated := allocatedDuring(func() { err = tc.handler(c) })
+
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
+			require.Less(t, allocated, uint64(bound))
+		})
+	}
+
+	require.Zero(t, validated, "a transaction that does not parse must not reach validation")
+}
+
 // nettingSettings returns test settings for a utxoset node on a network whose
 // only checkpoint is at height 100.
 func nettingSettings(t *testing.T) *settings.Settings {
@@ -693,4 +803,100 @@ func nettingSettings(t *testing.T) *settings.Settings {
 	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
 
 	return tSettings
+}
+
+// TestValidateTransaction_BlockPathSpendsLockedParent sends a block transaction to a remote
+// validator over the gRPC request, spending a parent whose two-phase-commit unlock never
+// landed. The block path ignores the lock; a request that drops it refuses the block for good.
+func TestValidateTransaction_BlockPathSpendsLockedParent(t *testing.T) {
+	cases := []struct {
+		name         string
+		ignoreLocked bool
+		wantErr      error
+	}{
+		{name: "block path: the child spends the locked parent", ignoreLocked: true},
+		{name: "lock not ignored: refused as locked", ignoreLocked: false, wantErr: errors.ErrTxLocked},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Validator.TxLockedMaxRetries = 0
+
+			storeURL, err := url.Parse("sqlitememory:///block_path_locked_parent")
+			require.NoError(t, err)
+
+			store, err := utxosql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = store.Close(ctx) })
+
+			const height = uint32(101)
+
+			require.NoError(t, store.SetBlockHeight(height-1))
+			require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			parent, child := txs[1], txs[2]
+
+			// The parent was validated and delivered, but its unlock failed: still locked, not mined.
+			_, err = store.Create(ctx, parent, height, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			srv := NewServer(ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil, nil)
+			srv.validator = &Validator{
+				logger:      ulogger.TestLogger{},
+				utxoStore:   store,
+				settings:    tSettings,
+				txValidator: NewTxValidator(ulogger.TestLogger{}, tSettings),
+				stats:       gocore.NewStat("validator"),
+			}
+
+			// The options CheckBlockSubtrees validates a block's transactions with.
+			opts := ProcessOptions(
+				WithSkipPolicyChecks(true),
+				WithInBlock(true),
+				WithCreateConflicting(true),
+				WithIgnoreLocked(tc.ignoreLocked),
+				WithCandidateBlockTime(1700000600),
+				WithCandidateParentMedianTime(1700000000),
+				WithUnconfirmedParentsAtCandidateHeight(true),
+				WithAddTXToBlockAssembly(false),
+			)
+
+			wire, err := proto.Marshal(buildValidateTxRequest(child.SerializeBytes(), height, opts))
+			require.NoError(t, err)
+
+			req := &validator_api.ValidateTransactionRequest{}
+			require.NoError(t, proto.Unmarshal(wire, req))
+
+			_, validateErr := srv.ValidateTransaction(ctx, req)
+
+			parentHash := *parent.TxIDChainHash()
+
+			utxoHash, err := util.UTXOHashFromInput(child.Inputs[0])
+			require.NoError(t, err)
+
+			spend, getErr := store.GetSpend(ctx, &utxo.Spend{
+				TxID:     &parentHash,
+				Vout:     child.Inputs[0].PreviousTxOutIndex,
+				UTXOHash: utxoHash,
+			})
+			require.NoError(t, getErr)
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, errors.UnwrapGRPC(validateErr), tc.wantErr)
+				require.Nil(t, spend.SpendingData, "a refused child must not spend the parent")
+
+				return
+			}
+
+			require.NoError(t, validateErr)
+			require.NotNil(t, spend.SpendingData, "the child must have spent the locked parent")
+			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
+	}
 }

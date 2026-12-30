@@ -67,7 +67,11 @@ func (stp *SubtreeProcessor) maintainStoredPrefix(now time.Time) {
 	set.Retain(keep)
 
 	if stp.storeQueue != nil {
+		stp.storeQueue.retainAnnounceFailed(keep)
 		stp.storeQueue.retainAnnouncements(keep)
+	}
+
+	if stp.storeQueue != nil {
 		stp.runDroppedCleanups()
 	}
 
@@ -178,6 +182,9 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 
 			return false
 		}
+
+		// a request that was to announce and failed for good announces when this one stores
+		req.SkipNotification = !stp.storeQueue.announceWasLost(st)
 
 		stp.storeQueue.Push(req)
 	} else {

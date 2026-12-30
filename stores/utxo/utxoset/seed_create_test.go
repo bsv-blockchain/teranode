@@ -10,7 +10,6 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -145,20 +144,8 @@ func TestCreateBatchPanicAnswersEveryCaller(t *testing.T) {
 func openSeedingStore(t *testing.T, base *Store) *Store {
 	t.Helper()
 
-	dsn := storeDSN(t, base)
-	u, err := url.Parse(dsn)
-	require.NoError(t, err)
-
-	q := u.Query()
-	q.Set("seeding", "true")
-	u.RawQuery = q.Encode()
-
-	s, err := New(context.Background(), ulogger.TestLogger{}, base.settings, u)
-	require.NoError(t, err, "seeding=true must not reach the Postgres driver")
-
-	closeOnCleanup(t, s)
-	rememberDSN(t, s, dsn)
-
+	// New fails if seeding=true reaches the Postgres driver.
+	s := openPeerStore(t, base, func(q url.Values) { q.Set("seeding", "true") })
 	require.True(t, s.seeding)
 
 	return s

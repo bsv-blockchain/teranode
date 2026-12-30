@@ -37,8 +37,8 @@ Block validation can then reject blocks that the rest of the network accepts.
 
 Lane data needs nothing more. At `utxostore_laneMigration=shadow`, the
 blockchain store holds the lane grants (the ranges of lane positions it hands
-to each process) and the lane map rows. A subtree's lane bitmaps file, where it
-has one, lives in the subtree blob store. So the same-point rule covers them. A record's lane
+to each process) and the lane map rows. A subtree's lane bitmaps file and a
+block's proof file, where they exist, live in the subtree blob store. So the same-point rule covers them. A record's lane
 position, like the block IDs it carries, comes from the blockchain store. A
 blockchain store from an earlier point than the UTXO store hands both out
 again, to other records.

@@ -384,6 +384,126 @@ func TestBanReconsiderBadPeers_ReturnsCount(t *testing.T) {
 	require.Equal(t, 3, count)
 }
 
+// An outstanding ban score does not block recovery, so a repeat offender's score
+// carries into its next strike and reaches the ban threshold.
+func TestBanReconsiderBadPeers_OutstandingBanScoreDoesNotBlockRecovery(t *testing.T) {
+	r := NewCentralizedPeerRegistry(DefaultBanConfig())
+
+	r.Register(&PeerInfo{ID: "invalid-block-peer"})
+	r.UpdateMetrics("invalid-block-peer", 0, 0, 0, false, false, true, 0)
+	r.AddBanScore("invalid-block-peer", "invalid_block", 0)
+
+	before, _ := r.Get("invalid-block-peer")
+	require.Less(t, before.ReputationScore, 20.0)
+	require.Positive(t, before.BanScore)
+
+	r.mu.Lock()
+	r.peers["invalid-block-peer"].LastInteractionFailure = time.Now().Add(-2 * time.Hour)
+	r.mu.Unlock()
+
+	require.Equal(t, 1, r.ReconsiderBadPeers(1*time.Hour))
+
+	after, _ := r.Get("invalid-block-peer")
+	require.GreaterOrEqual(t, after.ReputationScore, 20.0)
+	require.Equal(t, before.BanScore, after.BanScore, "recovery must not clear the ban score")
+}
+
+// TestBanReconsiderBadPeers_SkipsBannedPeers ensures an actively banned peer is
+// never handed back a usable reputation by the recovery sweep.
+func TestBanReconsiderBadPeers_SkipsBannedPeers(t *testing.T) {
+	r := NewCentralizedPeerRegistry(DefaultBanConfig())
+
+	r.Register(&PeerInfo{ID: "banned-peer"})
+	r.UpdateMetrics("banned-peer", 0, 0, 0, false, false, true, 0)
+
+	_, banned := r.AddBanScore("banned-peer", "test", DefaultBanConfig().Threshold)
+	require.True(t, banned)
+
+	r.mu.Lock()
+	r.peers["banned-peer"].LastInteractionFailure = time.Now().Add(-2 * time.Hour)
+	r.mu.Unlock()
+
+	require.Equal(t, 0, r.ReconsiderBadPeers(1*time.Hour))
+}
+
+// TestBanReconsiderBadPeers_SkipsActiveBanWithZeroScore covers the Banned clause of
+// the recovery gate on its own. With the default config a banned peer sits at
+// score 0 for most of its 24h ban, so the score clause cannot be what refuses it.
+func TestBanReconsiderBadPeers_SkipsActiveBanWithZeroScore(t *testing.T) {
+	r := NewCentralizedPeerRegistry(DefaultBanConfig())
+
+	r.Register(&PeerInfo{ID: "banned-zero-score"})
+	r.UpdateMetrics("banned-zero-score", 0, 0, 0, false, false, true, 0)
+
+	r.mu.Lock()
+	r.banScores["banned-zero-score"] = &banEntry{Banned: true, Score: 0, BanUntil: time.Now().Add(time.Hour), LastDecay: time.Now()}
+	r.peers["banned-zero-score"].LastInteractionFailure = time.Now().Add(-2 * time.Hour)
+	r.mu.Unlock()
+
+	require.Equal(t, 0, r.ReconsiderBadPeers(1*time.Hour), "an active ban must keep the peer out even at score 0")
+
+	got, _ := r.Get("banned-zero-score")
+	require.Less(t, got.ReputationScore, 20.0, "reputation must stay unchanged")
+}
+
+// TestBanReconsiderBadPeers_RecoversAfterBanExpiry covers an expired ban that no
+// other call has swept yet: the recovery sweep must clear it, not stay blocked.
+func TestBanReconsiderBadPeers_RecoversAfterBanExpiry(t *testing.T) {
+	r := NewCentralizedPeerRegistry(DefaultBanConfig())
+
+	r.Register(&PeerInfo{ID: "expired-ban"})
+	r.UpdateMetrics("expired-ban", 0, 0, 0, false, false, true, 0)
+
+	r.mu.Lock()
+	r.banScores["expired-ban"] = &banEntry{Banned: true, Score: 0, BanUntil: time.Now().Add(-time.Minute), LastDecay: time.Now().Add(-25 * time.Hour)}
+	r.peers["expired-ban"].LastInteractionFailure = time.Now().Add(-2 * time.Hour)
+	r.mu.Unlock()
+
+	require.Equal(t, 1, r.ReconsiderBadPeers(1*time.Hour), "an expired ban must not block recovery")
+}
+
+// A peer that strikes again after each recovery accrues ban score across the
+// recoveries, is banned at the threshold, and is then refused recovery.
+func TestBanScoreAccumulatesAcrossRecoveriesToBan(t *testing.T) {
+	cfg := DefaultBanConfig()
+	cfg.DecayInterval = time.Hour
+	r := NewCentralizedPeerRegistry(cfg)
+
+	r.Register(&PeerInfo{ID: "repeat-invalid"})
+
+	points := cfg.ReasonPoints["invalid_block"]
+	require.Positive(t, points)
+
+	backdateFailure := func() {
+		r.mu.Lock()
+		r.peers["repeat-invalid"].LastInteractionFailure = time.Now().Add(-2 * time.Hour)
+		r.peers["repeat-invalid"].LastReputationReset = time.Time{}
+		r.mu.Unlock()
+	}
+
+	banned := false
+	strikes := 0
+
+	for strikes < int(cfg.Threshold/points)+1 && !banned {
+		r.UpdateMetrics("repeat-invalid", 0, 0, 0, false, false, true, 0)
+		_, banned = r.AddBanScore("repeat-invalid", "invalid_block", 0)
+		strikes++
+
+		if banned {
+			break
+		}
+
+		backdateFailure()
+		require.Equal(t, 1, r.ReconsiderBadPeers(1*time.Hour), "strike %d: the peer is recovered, its score stays", strikes)
+	}
+
+	require.True(t, banned, "the peer must be banned after %d strikes", strikes)
+	require.True(t, r.IsBannedPeer("repeat-invalid"))
+
+	backdateFailure()
+	require.Equal(t, 0, r.ReconsiderBadPeers(1*time.Hour), "a banned peer is not recovered")
+}
+
 // ---------------------------------------------------------------------------
 // decayBanScores
 // ---------------------------------------------------------------------------

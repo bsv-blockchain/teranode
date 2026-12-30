@@ -28,7 +28,7 @@ const setFlagsSQL = `
 UPDATE utxo u
    SET flags = (u.flags | $4::smallint) & $5::smallint
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $6::bytea[]) AS k(leaf, ukey, txid, hash)
- WHERE u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid
+ WHERE u.leaf = k.leaf AND u.ukey >= k.ukey AND u.ukey <= k.ukey AND u.txid = k.txid
    AND (u.hash_override IS NULL OR u.hash_override = k.hash)`
 
 // FreezeUTXOs marks outputs unspendable.
@@ -127,7 +127,7 @@ func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendRespon
 
 	ukey := Pack(sp.TxID[:], sp.Vout)
 
-	rows, err := s.pool.Query(ctx, getSpendSQL, LeafFor(sp.TxID[:]), ukey, sp.TxID[:])
+	rows, err := s.pool.Query(ctx, inline(getSpendSQL, lit{1, int64(LeafFor(sp.TxID[:]))}), ukey, sp.TxID[:])
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][GetSpend]", err)
 	}

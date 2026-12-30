@@ -438,6 +438,12 @@ func (s *Store) DeleteComplete(ctx context.Context, hash *chainhash.Hash) error 
 	return s.Delete(ctx, hash)
 }
 
+// DeleteCompleteAndUnspend runs the delete and the reversal as separate batches
+// (utxo.DeleteCompleteThenUnspend).
+func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Hash, spends []*utxo.Spend, created bool) error {
+	return utxo.DeleteCompleteThenUnspend(ctx, s, hash, spends, created)
+}
+
 func (s *Store) stageDelete(batch *pebble.Batch, hash []byte) error {
 	snap, release, err := s.snapshot()
 	if err != nil {

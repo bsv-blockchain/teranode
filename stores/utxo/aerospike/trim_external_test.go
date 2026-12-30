@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"testing"
 
@@ -153,7 +154,7 @@ func requireTrimmedShape(t *testing.T, store *Store, tx *bt.Tx, height uint32, k
 	ctx := context.Background()
 	hash := tx.TxIDChainHash()
 
-	parent, err := store.GetOutpointsFromExternalStore(ctx, *hash, height)
+	parent, err := store.ExternalParentOutputsForTest(ctx, *hash, height)
 	require.NoError(t, err)
 
 	wantLen := 1 // an outputs file with nothing in it still reads as one empty slot
@@ -288,6 +289,23 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			})
 		}
 	}
+
+	// A creating record's inputs are not spent yet, and the roll-forward that completes it reads its
+	// body back, so it keeps .tx. A data output before a spendable one would read back as a nil slot.
+	t.Run("keeps .tx for a creating record", func(t *testing.T) {
+		store := newTrimTestStore(t, true)
+		tx := largeTx(t, []trimOutput{dataOutput, payOutput})
+
+		_, err := store.Create(context.Background(), tx, 500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 500}), utxo.WithCheckpointProven(), utxo.WithCreating(true))
+		require.NoError(t, err)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+
+		readBack, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Equal(t, tx.TxIDChainHash().String(), readBack.Tx.TxIDChainHash().String(), "the roll-forward finds the record by the hash of what it reads")
+		require.Len(t, readBack.Tx.Inputs, len(tx.Inputs))
+	})
 
 	// The real limit: 1,024 inputs keep their references, 1,025 get the marker.
 	for _, inputs := range []int{maxTrimmedInputReferences, maxTrimmedInputReferences + 1} {
@@ -533,6 +551,7 @@ func TestTrimExternalTx(t *testing.T) {
 				require.True(t, writes.sets[0].RequireDurable, ".outputs is written durably before .tx goes")
 				require.True(t, writes.sets[0].AllowOverwrite, "an .outputs file left by an earlier run is replaced")
 				require.Zero(t, writes.sets[0].DAH, ".outputs lives as long as the record")
+				require.Equal(t, fileformat.FormatVersion2, writes.sets[0].FormatVersion, ".outputs carries an output index")
 				requireCallOrder(t, writes.calls, "set "+fileformat.FileTypeOutputs.String(), "get "+fileformat.FileTypeOutputs.String(), "del "+fileformat.FileTypeTx.String())
 
 				outcome, err = store.TrimExternalTx(ctx, hash, trimTestCheckpoints, false)
@@ -939,6 +958,17 @@ func (s *optionsRecordingStore) Get(ctx context.Context, key []byte, fileType fi
 	}
 
 	return s.Store.Get(ctx, key, fileType, opts...)
+}
+
+// SetFromReader records as Set does: the store streams a 2.0 file through it.
+func (s *optionsRecordingStore) SetFromReader(ctx context.Context, key []byte, fileType fileformat.FileType, reader io.ReadCloser, opts ...options.FileOption) error {
+	s.calls = append(s.calls, "set "+fileType.String())
+
+	if fileType == fileformat.FileTypeOutputs {
+		s.sets = append(s.sets, options.NewFileOptions(opts...))
+	}
+
+	return s.Store.SetFromReader(ctx, key, fileType, reader, opts...)
 }
 
 func (s *optionsRecordingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {

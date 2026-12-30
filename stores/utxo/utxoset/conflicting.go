@@ -224,7 +224,7 @@ UPDATE utxo u
              WHERE x.leaf = $1::smallint AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
             OFFSET 0
           ) AS c))
-   AND u.txid = ANY ($2::bytea[])
+   AND (u.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
    AND ((u.flags & $6::smallint) <> 0) <> $5::boolean`
 
 // setConflictingIdentSQL is the identity arm of SetConflicting, run once per leaf group before
@@ -500,7 +500,7 @@ func (s *Store) readConflictingInputs(ctx context.Context,
 // answers into out.
 func (s *Store) readInputsForLeaf(ctx context.Context, g leafBatch,
 	out map[chainhash.Hash]subtree.TxInpoints) error {
-	rows, err := s.pool.Query(ctx, conflictingInputsSQL, g.leaf, g.txids)
+	rows, err := s.pool.Query(ctx, inline(conflictingInputsSQL, lit{1, int64(g.leaf)}), g.txids)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][SetConflicting] read inputs", err)
 	}
@@ -649,8 +649,8 @@ func (s *Store) runConflictingPlan(ctx context.Context, q querier, p *conflictin
 	// the UTXO rows, so each UTXO update takes its snapshot after any wait on a restore's share
 	// lock (see setConflictingSQL).
 	for _, g := range p.leaves {
-		if _, err := q.Exec(ctx, setConflictingIdentSQL,
-			g.leaf, g.txids, value, FlagConflicting); err != nil {
+		if _, err := q.Exec(ctx, inline(setConflictingIdentSQL, lit{1, int64(g.leaf)}),
+			g.txids, value, FlagConflicting); err != nil {
 			return nil, nil, errors.NewStorageError("[utxoset][SetConflicting] set ident", err)
 		}
 	}
@@ -660,8 +660,8 @@ func (s *Store) runConflictingPlan(ctx context.Context, q querier, p *conflictin
 	}
 
 	for _, g := range p.leaves {
-		if _, err := q.Exec(ctx, setConflictingSQL,
-			g.leaf, g.txids, g.lo, g.hi, value, FlagConflicting); err != nil {
+		if _, err := q.Exec(ctx, inline(setConflictingSQL, lit{1, int64(g.leaf)}),
+			g.txids, g.lo, g.hi, value, FlagConflicting); err != nil {
 			return nil, nil, errors.NewStorageError("[utxoset][SetConflicting] set", err)
 		}
 	}

@@ -65,6 +65,8 @@ func TestProcessRemainderTxHashes_DropsDescendantsOfConflictingTxs(t *testing.T)
 // The pass works a window at a time. A child in a later window than its
 // conflicting parent, and a grandchild later still, must still go.
 func TestDropConflictingDescendants_CascadesAcrossWindows(t *testing.T) {
+	t.Parallel()
+
 	const lookupChunk = 16 << 10 // one worker: one window
 
 	parent := chainhash.HashH([]byte("window-conflicting-parent"))

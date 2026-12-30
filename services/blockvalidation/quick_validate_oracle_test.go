@@ -88,7 +88,7 @@ func TestAdoptionPhase_SignatureInvalidTx_NotBlessedFromCachedMetadata(t *testin
 		SubtreeHash: *served.RootHash(),
 		BaseURL:     "legacy",
 		TxHashes:    []chainhash.Hash{subtreepkg.CoinbasePlaceholderHashValue, *child.TxIDChainHash()},
-	}, preBindHeight, nil)
+	}, preBindHeight, nil, nil)
 
 	require.Error(t, err, "a subtree carrying a signature-invalid transaction must be rejected")
 	require.Positive(t, validateCalls.Load(), "the validator must be consulted, not bypassed from cached metadata")
