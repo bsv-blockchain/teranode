@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -126,7 +128,7 @@ func TestReadExtraRecordCounts(t *testing.T) {
 
 	missing := chainhash.Hash{0xde, 0xad}
 
-	items, err := store.readExtraRecordCounts([]chainhash.Hash{missing, *single.TxIDChainHash(), *paginated.TxIDChainHash()})
+	items, err := store.readExtraRecordCounts(context.Background(), []chainhash.Hash{missing, *single.TxIDChainHash(), *paginated.TxIDChainHash()})
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	require.Equal(t, *paginated.TxIDChainHash(), *items[0].txID)
@@ -135,14 +137,14 @@ func TestReadExtraRecordCounts(t *testing.T) {
 
 	require.NoError(t, client.PutBins(nil, recordKey(t, store, single.TxIDChainHash(), 0), aerospike.NewBin(fields.Creating.String(), true)))
 
-	items, err = store.readExtraRecordCounts([]chainhash.Hash{*single.TxIDChainHash()})
+	items, err = store.readExtraRecordCounts(context.Background(), []chainhash.Hash{*single.TxIDChainHash()})
 	require.NoError(t, err)
 	require.Equal(t, []lockClearItem{{txID: single.TxIDChainHash(), master: true}}, items)
 
 	// A creating master without a count gets no item: its extra records are unknown.
 	require.NoError(t, client.PutBins(nil, recordKey(t, store, single.TxIDChainHash(), 0), aerospike.NewBin(fields.TotalExtraRecs.String(), nil)))
 
-	items, err = store.readExtraRecordCounts([]chainhash.Hash{*single.TxIDChainHash()})
+	items, err = store.readExtraRecordCounts(context.Background(), []chainhash.Hash{*single.TxIDChainHash()})
 	require.ErrorIs(t, err, errors.ErrStorageError)
 	require.ErrorContains(t, err, single.TxIDChainHash().String()+"] the master has creating but no extra record count")
 	require.Empty(t, items)
@@ -326,11 +328,46 @@ func TestApplyLockClearWorkReportsFailures(t *testing.T) {
 			}
 		})
 	}
+
+	// The mined write has landed by then, so a cancelled caller must not leave the extra records closed.
+	t.Run("a cancelled context still clears the extra records and the master", func(t *testing.T) {
+		store, client := setupStoreForLockTest(t)
+		store.utxoBatchSize = 4
+
+		tx := txWithOutputs(t, 10)
+		hash := tx.TxIDChainHash()
+
+		_, err := store.Create(context.Background(), tx, 100)
+		require.NoError(t, err)
+
+		for idx := uint32(0); idx <= 2; idx++ {
+			require.NoError(t, client.PutBins(nil, recordKey(t, store, hash, idx), aerospike.NewBin(fields.Creating.String(), true)))
+		}
+
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		require.NoError(t, store.applyLockClearWork(cancelled, lockClearWork{items: []lockClearItem{{txID: hash, childCount: 2, master: true}}}))
+
+		for idx := uint32(0); idx <= 2; idx++ {
+			require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d must lose creating", idx)
+			require.NoError(t, client.PutBins(nil, recordKey(t, store, hash, idx), aerospike.NewBin(fields.Creating.String(), true)))
+		}
+
+		// A FILTERED_OUT transaction has its extra record count read first, which the cancel must not stop either.
+		err = store.applyLockClearWork(cancelled, lockClearWork{fullUnlock: []chainhash.Hash{*hash}})
+		require.ErrorContains(t, err, "failed to unlock 1 FILTERED_OUT txs", "only the unlock follows the cancel")
+		require.NotContains(t, err.Error(), "readExtraRecordCounts")
+
+		for idx := uint32(0); idx <= 2; idx++ {
+			require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d must lose creating after the count read", idx)
+		}
+	})
 }
 
 // TestClearCreatingWithoutAttempt pins the clear of the setMined pre-flight: it opens only a master
-// that no create-first attempt owns, and with the block filter of the expression mined write it
-// leaves a master that this write skips, so that applyLockClearWork clears it after its extra records.
+// that no create-first attempt owns, clears the extra records before the master, and leaves the
+// locked flag of the extra records as it was.
 func TestClearCreatingWithoutAttempt(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
@@ -338,49 +375,365 @@ func TestClearCreatingWithoutAttempt(t *testing.T) {
 
 	ctx := context.Background()
 	store, client := setupStoreForLockTest(t)
-
-	const blockID = 11
+	store.utxoBatchSize = 4
 
 	token := aerospike.NewBin(fields.Attempt.String(), []byte{7})
 	rollingBack := aerospike.NewBin(fields.RollingBack.String(), true)
-	listed := aerospike.NewBin(fields.BlockIDs.String(), []int{blockID})
-	otherBlock := aerospike.NewBin(fields.BlockIDs.String(), []int{blockID + 1})
 
+	lockedOf := func(t *testing.T, txHash *chainhash.Hash, idx uint32) bool {
+		t.Helper()
+
+		rec, err := client.Get(nil, recordKey(t, store, txHash, idx))
+		require.NoError(t, err)
+
+		locked, _ := rec.Bins[fields.Locked.String()].(bool)
+
+		return locked
+	}
+
+	// Ten outputs at batch size 4 are the master and extra records 1 and 2; two outputs are the master alone.
 	cases := []struct {
-		name        string
-		bins        []*aerospike.Bin
-		also        *aerospike.Expression
-		wantCleared bool
+		name       string
+		outputs    int
+		masterBins []*aerospike.Bin
+		noCreating bool     // the master has no creating bin, as when someone finished it after the read
+		locked     []uint32 // records locked before the clear
+		wantKept   []uint32 // records that keep creating
 	}{
-		{name: "a master with no token is cleared", wantCleared: true},
-		{name: "a master with a token keeps creating", bins: []*aerospike.Bin{token}},
-		{name: "a master that is rolling back keeps creating", bins: []*aerospike.Bin{rollingBack}},
-		{name: "with the block filter, a master that does not list the block is cleared", bins: []*aerospike.Bin{otherBlock}, also: blockIDNotListed(blockID), wantCleared: true},
-		{name: "with the block filter, a master that lists the block keeps creating", bins: []*aerospike.Bin{listed}, also: blockIDNotListed(blockID)},
-		{name: "with the block filter, a master with a token keeps creating", bins: []*aerospike.Bin{token}, also: blockIDNotListed(blockID)},
-		{name: "with the block filter, a master that is rolling back keeps creating", bins: []*aerospike.Bin{rollingBack}, also: blockIDNotListed(blockID)},
+		{name: "a master with no token is cleared", outputs: 2},
+		{name: "a master with a token keeps creating", outputs: 2, masterBins: []*aerospike.Bin{token}, wantKept: []uint32{0}},
+		{name: "a master that is rolling back keeps creating", outputs: 2, masterBins: []*aerospike.Bin{rollingBack}, wantKept: []uint32{0}},
+		{name: "the extra records and the master are cleared", outputs: 10},
+		{name: "a master without creating does not spare its creating extra records", outputs: 10, noCreating: true},
+		{name: "the locked flag of an extra record is left as it was", outputs: 10, locked: []uint32{1}},
+		{name: "a master with a token keeps creating on the master and the extra records", outputs: 10, masterBins: []*aerospike.Bin{token}, locked: []uint32{1}, wantKept: []uint32{0, 1, 2}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := txWithOutputs(t, 2)
+			tx := txWithOutputs(t, tc.outputs)
 			txHash := tx.TxIDChainHash()
 
 			_, err := store.Create(ctx, tx, 100)
 			require.NoError(t, err)
 
-			bins := append([]*aerospike.Bin{aerospike.NewBin(fields.Creating.String(), true)}, tc.bins...)
-			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), bins...))
+			records := uint32(max(tc.outputs-1, 0)/4) + 1 // nolint:gosec
+			for idx := range records {
+				var bins []*aerospike.Bin
+				if idx > 0 || !tc.noCreating {
+					bins = append(bins, aerospike.NewBin(fields.Creating.String(), true))
+				}
 
-			require.NoError(t, store.clearCreatingWithoutAttempt([]*chainhash.Hash{txHash}, tc.also), "a master that the filter refuses is not an error")
-			require.Equal(t, !tc.wantCleared, hasCreating(t, client, store, txHash, 0))
+				if idx == 0 {
+					bins = append(bins, tc.masterBins...)
+				}
+
+				if slices.Contains(tc.locked, idx) {
+					bins = append(bins, aerospike.NewBin(fields.Locked.String(), true))
+				}
+
+				// The master's delete-at height is above the extra records': a mine would raise theirs.
+				bins = append(bins, aerospike.NewBin(fields.DeleteAtHeight.String(), 500-100*int(min(idx, 1))))
+				if idx == 0 {
+					bins = append(bins, aerospike.NewBin(fields.DAHVersion.String(), 5))
+				}
+
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, idx), bins...))
+			}
+
+			require.NoError(t, store.clearCreatingWithoutAttempt(ctx, []*chainhash.Hash{txHash}))
+
+			for idx := range records {
+				require.Equalf(t, slices.Contains(tc.wantKept, idx), hasCreating(t, client, store, txHash, idx), "creating on record %d", idx)
+				require.Equalf(t, slices.Contains(tc.locked, idx), lockedOf(t, txHash, idx), "locked on record %d", idx)
+
+				rec, err := client.Get(nil, recordKey(t, store, txHash, idx), fields.DeleteAtHeight.String())
+				require.NoError(t, err)
+				require.Equalf(t, 500-100*int(min(idx, 1)), rec.Bins[fields.DeleteAtHeight.String()], "delete-at height on record %d", idx)
+			}
 		})
 	}
+
+	t.Run("a transaction whose read fails does not stop the clear of another", func(t *testing.T) {
+		txs := []*bt.Tx{txWithOutputs(t, 10), txWithOutputs(t, 10)}
+		hashes := make([]*chainhash.Hash, len(txs))
+
+		for i, tx := range txs {
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		isRead := func(r aerospike.BatchRecordIfc) bool {
+			_, ok := r.(*aerospike.BatchRead)
+			return ok
+		}
+
+		attempted := failRecordsAfterBatch(t, store, client, []*aerospike.Key{recordKey(t, store, hashes[0], 0)}, isRead)
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(ctx, hashes)
+		store.batchOperateFn = nil
+
+		require.True(t, attempted.Load())
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, hashes[0].String())
+
+		for idx := uint32(0); idx <= 2; idx++ {
+			require.Truef(t, hasCreating(t, client, store, hashes[0], idx), "record %d of the transaction whose read failed keeps creating", idx)
+			require.Falsef(t, hasCreating(t, client, store, hashes[1], idx), "record %d of the other transaction is cleared", idx)
+		}
+	})
+
+	// Aerospike refuses a batch over its batch-max-requests and fails every key in it. The limit is
+	// two keys here, so the extra record reads and writes of three transactions must be split.
+	t.Run("batches over the key limit are split", func(t *testing.T) {
+		require.LessOrEqual(t, clearBatchKeys, 5_000, "the limit in production must be within Aerospike's default batch-max-requests")
+
+		prevLimit := clearBatchKeys
+		clearBatchKeys = 2
+
+		t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+		hashes := make([]*chainhash.Hash, 3)
+
+		for i := range hashes {
+			tx := txWithOutputs(t, 10)
+
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		var refused atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if len(records) > clearBatchKeys {
+				refused.Add(1)
+
+				refusal := &aerospike.AerospikeError{ResultCode: types.BATCH_MAX_REQUESTS_EXCEEDED}
+				for _, r := range records {
+					r.BatchRec().Err = refusal
+				}
+
+				return refusal
+			}
+
+			return client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(ctx, hashes)
+		store.batchOperateFn = nil
+
+		require.NoError(t, err)
+		require.Zero(t, refused.Load(), "no batch may be over the limit")
+
+		for _, hash := range hashes {
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d of %s must lose creating", idx, hash)
+			}
+		}
+	})
+
+	t.Run("a page write chunk that fails clears the other chunks and no master", func(t *testing.T) {
+		prevLimit := clearBatchKeys
+		clearBatchKeys = 2
+
+		t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+		hashes := make([]*chainhash.Hash, 2)
+
+		for i := range hashes {
+			tx := txWithOutputs(t, 10)
+
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		// The page writes are sent two to a batch: the pages of the first transaction, then the second's.
+		failedPage := recordKey(t, store, hashes[0], 1)
+
+		var failed atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				if _, isWrite := r.(*aerospike.BatchWrite); isWrite && string(r.BatchRec().Key.Digest()) == string(failedPage.Digest()) {
+					failed.Add(1)
+
+					return aerospike.ErrNetwork
+				}
+			}
+
+			return client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(ctx, hashes)
+		store.batchOperateFn = nil
+
+		require.Equal(t, int32(1), failed.Load(), "the fault must have fired")
+		require.ErrorIs(t, err, errors.ErrStorageError)
+
+		for _, hash := range hashes {
+			require.Truef(t, hasCreating(t, client, store, hash, 0), "no master is cleared when a page chunk failed: %s", hash)
+		}
+
+		for idx := uint32(1); idx <= 2; idx++ {
+			require.Truef(t, hasCreating(t, client, store, hashes[0], idx), "page %d of the failed chunk keeps creating", idx)
+			require.Falsef(t, hasCreating(t, client, store, hashes[1], idx), "page %d of the other chunk is cleared", idx)
+		}
+	})
+
+	// flagged stores count paginated transactions with creating on every record.
+	flagged := func(t *testing.T, count int) []*chainhash.Hash {
+		t.Helper()
+
+		hashes := make([]*chainhash.Hash, count)
+
+		for i := range hashes {
+			tx := txWithOutputs(t, 10)
+
+			_, err := store.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			hashes[i] = tx.TxIDChainHash()
+
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, hashes[i], idx), aerospike.NewBin(fields.Creating.String(), true)))
+			}
+		}
+
+		return hashes
+	}
+
+	t.Run("a context cancelled during the first page write sends no more batches and clears no master", func(t *testing.T) {
+		prevLimit := clearBatchKeys
+		clearBatchKeys = 2
+
+		t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+		hashes := flagged(t, 3)
+
+		// Half the store's own batch timeout, so a batch that ignores the deadline keeps the longer one.
+		limit := util.GetAerospikeBatchPolicy(store.settings).TotalTimeout / 2
+		require.Greater(t, limit, 10*time.Second, "precondition: the deadline leaves time for the test")
+
+		cancelCtx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+
+		var cancelled, afterCancel, overDeadline atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if cancelled.Load() > 0 {
+				afterCancel.Add(1)
+			}
+
+			if policy.TotalTimeout <= 0 || policy.TotalTimeout > limit {
+				overDeadline.Add(1)
+			}
+
+			applied := client.BatchOperate(policy, records)
+
+			if writesPages := isBatchWrite(records[0]); writesPages && cancelled.Add(1) == 1 {
+				cancel()
+			}
+
+			return applied
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearCreatingWithoutAttempt(cancelCtx, hashes)
+		store.batchOperateFn = nil
+
+		require.Equal(t, int32(1), cancelled.Load(), "the first page write cancelled the context, and it was the only write sent")
+		require.Zero(t, afterCancel.Load(), "no batch is sent after the cancel")
+		require.Zero(t, overDeadline.Load(), "no batch gets more time than the caller has left")
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorIs(t, err, context.Canceled)
+
+		for _, hash := range hashes {
+			require.Truef(t, hasCreating(t, client, store, hash, 0), "the master of %s keeps creating", hash)
+		}
+
+		require.NoError(t, store.clearCreatingWithoutAttempt(ctx, hashes), "a repeat with a live context finishes the clear")
+
+		for _, hash := range hashes {
+			for idx := uint32(0); idx <= 2; idx++ {
+				require.Falsef(t, hasCreating(t, client, store, hash, idx), "record %d of %s must lose creating", idx, hash)
+			}
+		}
+	})
+
+	// With the limit at two keys, batches 1 and 2 read the masters and batches 3 to 5 read the pages.
+	for _, failAt := range []int32{1, 3} {
+		t.Run(fmt.Sprintf("a read batch that fails (batch %d) sends no more batches and clears nothing", failAt), func(t *testing.T) {
+			prevLimit := clearBatchKeys
+			clearBatchKeys = 2
+
+			t.Cleanup(func() { clearBatchKeys = prevLimit })
+
+			hashes := flagged(t, 3)
+
+			var sent atomic.Int32
+
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if sent.Add(1) == failAt {
+					return aerospike.ErrNetwork
+				}
+
+				return client.BatchOperate(policy, records)
+			}
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			err := store.clearCreatingWithoutAttempt(ctx, hashes)
+			store.batchOperateFn = nil
+
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.Equal(t, failAt, sent.Load(), "no batch is sent after the failed read")
+
+			for _, hash := range hashes {
+				for idx := uint32(0); idx <= 2; idx++ {
+					require.Truef(t, hasCreating(t, client, store, hash, idx), "record %d of %s keeps creating", idx, hash)
+				}
+			}
+		})
+	}
+
+	t.Run("no hashes make no round trip", func(t *testing.T) {
+		var batches atomic.Int32
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			batches.Add(1)
+
+			return client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		require.NoError(t, store.clearCreatingWithoutAttempt(ctx, nil))
+		require.Zero(t, batches.Load())
+	})
 
 	t.Run("a missing master stays missing", func(t *testing.T) {
 		txHash := txWithOutputs(t, 2).TxIDChainHash()
 
-		require.NoError(t, store.clearCreatingWithoutAttempt([]*chainhash.Hash{txHash}, blockIDNotListed(blockID)))
+		require.NoError(t, store.clearCreatingWithoutAttempt(ctx, []*chainhash.Hash{txHash}))
 
 		ok, err := client.Exists(nil, recordKey(t, store, txHash, 0))
 		require.NoError(t, err)
@@ -423,7 +776,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 	t.Run("missing master stays missing", func(t *testing.T) {
 		txHash := txWithOutputs(t, 2).TxIDChainHash()
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, master: true}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, master: true}}))
 		require.False(t, exists(t, recordKey(t, store, txHash, 0)), "the clear must not create a master")
 	})
 
@@ -433,7 +786,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		before, err := client.Get(nil, recordKey(t, store, txHash, 0))
 		require.NoError(t, err)
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, master: true}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, master: true}}))
 
 		after, err := client.Get(nil, recordKey(t, store, txHash, 0))
 		require.NoError(t, err)
@@ -443,7 +796,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 	t.Run("master with creating loses only creating", func(t *testing.T) {
 		txHash := create(t, 2, true)
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, master: true}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, master: true}}))
 		require.False(t, hasCreating(t, client, store, txHash, 0), "the master must lose creating")
 
 		rec, err := client.Get(nil, recordKey(t, store, txHash, 0))
@@ -467,7 +820,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 				txHash := create(t, 2, true)
 				require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), tc.bin))
 
-				require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, master: true}}))
+				require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, master: true}}))
 				require.True(t, hasCreating(t, client, store, txHash, 0), "the master clear must not open a record that a create-first attempt owns")
 			})
 		}
@@ -480,7 +833,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, idx), aerospike.NewBin(fields.Creating.String(), true)))
 		}
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2}}))
 		require.True(t, hasCreating(t, client, store, txHash, 0), "only an item that sets master clears the master")
 		require.False(t, hasCreating(t, client, store, txHash, 2), "its extra records are cleared")
 	})
@@ -499,7 +852,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 2), aerospike.NewBin(fields.Attempt.String(), []byte{7})))
 
 		for _, item := range []lockClearItem{{txID: txHash, childCount: 2}, {txID: txHash, childCount: 2, master: true}} {
-			require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{item}))
+			require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{item}))
 			require.True(t, hasCreating(t, client, store, txHash, 1), "a page with no token stays closed")
 			require.True(t, hasCreating(t, client, store, txHash, 2), "a page with the attempt's token stays closed")
 			require.True(t, hasCreating(t, client, store, txHash, 0), "the owned master keeps creating")
@@ -517,7 +870,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		_, err := client.Delete(nil, recordKey(t, store, txHash, 0))
 		require.NoError(t, err)
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2}}))
 		require.True(t, hasCreating(t, client, store, txHash, 1), "no master vouches for the page")
 	})
 
@@ -527,7 +880,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1),
 			aerospike.NewBin(fields.Attempt.String(), []byte{7}), aerospike.NewBin(fields.Locked.String(), true)))
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2, master: true}}))
 		require.False(t, hasCreating(t, client, store, txHash, 0), "a final page does not withhold the master")
 
 		rec, err := client.Get(nil, recordKey(t, store, txHash, 1))
@@ -567,7 +920,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		t.Cleanup(func() { store.batchOperateFn = nil })
 
-		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}})
+		err := store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2, master: true}})
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.ErrorContains(t, err, txHash.String()+" records 1 (ResultCode: FILTERED_OUT")
 		require.True(t, hasCreating(t, client, store, txHash, 1), "the page the attempt wrote stays closed")
@@ -611,7 +964,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 			t.Cleanup(func() { store.batchOperateFn = nil })
 
-			err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2}})
+			err := store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2}})
 			require.ErrorIs(t, err, errors.ErrStorageError)
 			require.True(t, hasCreating(t, client, store, txHash, 1), "a master that was not read vouches for no page")
 		})
@@ -623,7 +976,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		_, err := client.Delete(nil, recordKey(t, store, txHash, 2))
 		require.NoError(t, err)
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}}))
+		require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 2, master: true}}))
 		require.True(t, hasCreating(t, client, store, txHash, 0), "an incomplete transaction must keep creating on its master")
 		require.False(t, exists(t, recordKey(t, store, txHash, 2)), "the missing extra record stays missing")
 	})
@@ -640,7 +993,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, master: true}}))
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 3, master: true}}))
 
 		// The store's own goroutines log too; keep this function's lines.
 		var lines []string
@@ -671,7 +1024,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		before := missingPagesSkipped.Load()
 
 		dah := pageDAH{carry: true, height: 1154, version: 1}
-		require.NoError(t, warnStore.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 3, dah: dah}}))
+		require.NoError(t, warnStore.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 3, dah: dah}}))
 		require.Equal(t, int64(2), missingPagesSkipped.Load()-before, "each missing extra record is counted")
 
 		var lines []string
@@ -702,7 +1055,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		t.Cleanup(func() { store.batchOperateFn = nil })
 
-		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: first, childCount: 1, master: true}, {txID: second, childCount: 1, master: true}})
+		err := store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: first, childCount: 1, master: true}, {txID: second, childCount: 1, master: true}})
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.ErrorContains(t, err, "failed to clear locked flag")
 		require.True(t, hasCreating(t, client, store, first, 0), "the first master must keep creating")
@@ -724,7 +1077,7 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		t.Cleanup(func() { store.batchOperateFn = nil })
 
-		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 1, master: true}})
+		err := store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: txHash, childCount: 1, master: true}})
 		require.ErrorIs(t, err, errors.ErrStorageError)
 		require.ErrorContains(t, err, txHash.String()+" records 1 (ResultCode: TIMEOUT)")
 		require.True(t, hasCreating(t, client, store, txHash, 0), "the master must keep creating after a failed batch")
@@ -1598,7 +1951,7 @@ func TestReadExtraRecordCountsCarriesDAHWithRetention(t *testing.T) {
 				return nil
 			}
 
-			items, err := s.readExtraRecordCounts([]chainhash.Hash{hash})
+			items, err := s.readExtraRecordCounts(context.Background(), []chainhash.Hash{hash})
 			require.NoError(t, err)
 			require.Len(t, items, 1)
 			require.Equal(t, tc.want, items[0].dah)
@@ -1652,7 +2005,7 @@ func TestLockedPageRefusesAStaleRepair(t *testing.T) {
 	store.batchOperateFn = nil
 
 	stale := pageDAH{carry: true, height: 5000, version: 3}
-	require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: hash, childCount: 1, dah: stale}}))
+	require.NoError(t, store.clearLockedOnRecordsMulti(context.Background(), []lockClearItem{{txID: hash, childCount: 1, dah: stale}}))
 
 	rec, err := client.Get(nil, page)
 	require.NoError(t, err)
