@@ -3,6 +3,7 @@ package lane
 import (
 	"context"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -705,6 +706,76 @@ func TestIndexRetainsAnUnfinishedFoldedBlockPastTheMetadataWindow(t *testing.T) 
 	require.NoError(t, idx.SetTip(blockHash(3)))
 	state, _ = idx.Snapshot().Block(pending.ID)
 	require.Equal(t, BlockNotLoaded, state, "completed old blocks can leave the metadata window")
+}
+
+// A lane with no floor at an era height is not judged. A late row folded into the floors drops the
+// era floors at its block's height, and an index started from a base reads its anchor's again.
+func TestIndexDropsEraFloorsARowCouldContradict(t *testing.T) {
+	eras := []uint32{1, 3}
+	// The block IDs are far from the heights, so neither passes for the other.
+	id := func(height uint32) uint32 { return 1_000 + height }
+	pending := IndexBlock{ID: id(3), Height: 3, Hash: blockHash(id(3)), Parent: blockHash(id(2)), TxCount: 2, RowsPending: true}
+	line := func(c *testChain, from, to uint32) {
+		for h := from; h <= to; h++ {
+			c.add(id(h), id(h-1), h)
+		}
+	}
+
+	c := newTestChain(t, 2)
+	c.idx.SetEraHeights(eras)
+	line(c, 1, 2)
+	require.NoError(t, c.idx.AddBlock(pending, nil))
+	line(c, 4, 5)
+	c.tip(id(5)) // blocks 1 to 3 fold
+
+	empty := make([]Floor, MaxLane+1)
+	for l := range empty {
+		empty[l] = EmptyFloor(uint8(l)) //nolint:gosec // l is at most MaxLane
+	}
+
+	// Lane 7 has no floor, and lane 8 is given twice, so the count alone does not show the gap.
+	gap := slices.Clone(empty)
+	gap[7] = gap[8]
+
+	for _, height := range eras {
+		require.NoError(t, c.idx.SetEraFloors(height, gap))
+	}
+
+	c.idx.Publish()
+
+	standIn, known := c.idx.Snapshot().RulesHeight(Pack(7, 1))
+	require.False(t, known)
+	require.Zero(t, standIn)
+
+	_, known = c.idx.Snapshot().RulesHeight(Pack(8, 1))
+	require.True(t, known)
+	require.Equal(t, eras, c.idx.Snapshot().ErasDue())
+
+	for _, height := range eras {
+		require.NoError(t, c.idx.SetEraFloors(height, empty))
+	}
+
+	c.idx.Publish()
+	require.Empty(t, c.idx.Snapshot().ErasDue())
+
+	// A rebuild from this index folds block 3 again, here with its rows.
+	next := newTestChain(t, 2)
+	next.idx.SetEraHeights(eras)
+	next.idx.StartFrom(c.idx)
+	require.NoError(t, next.idx.FoldSettled([]IndexBlock{pending}, [][]MapRow{rowsOf(t, 4, 1)}, 0))
+	line(next, 4, 5)
+	next.tip(id(5))
+
+	_, known = next.idx.Snapshot().RulesHeight(Pack(4, 1))
+	require.False(t, known, "the era at the anchor is read again")
+	require.Equal(t, []uint32{3}, next.idx.Snapshot().ErasDue())
+
+	got, err := c.idx.FillRows(id(3), rowsOf(t, 4, 1))
+	require.NoError(t, err)
+	require.True(t, got)
+
+	c.idx.Publish()
+	require.Equal(t, []uint32{3}, c.idx.Snapshot().ErasDue(), "a row in the block at the era height")
 }
 
 // A row whose hole data does not parse is refused.

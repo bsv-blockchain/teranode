@@ -949,6 +949,7 @@ func TestNoOldPathAtLanes(t *testing.T) {
 		ContainerManager:     containerManager,
 		SkipRemoveDataDir:    true,
 		SkipContainerCleanup: true,
+		EnablePruner:         true,
 		SettingsOverrideFunc: lanesSettings,
 	})
 	defer td.Stop(t)

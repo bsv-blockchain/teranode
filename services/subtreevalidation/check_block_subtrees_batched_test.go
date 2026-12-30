@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	crypto "github.com/bsv-blockchain/go-sdk/primitives/hash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -1127,6 +1128,72 @@ func TestProcessTransactionsBatched_LaneHeights(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, spend.SpendingData, "the parent's output is spent")
 			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
+	}
+}
+
+// The batch path judges a coin with no stored height by the rules of the era its floor puts it in:
+// a P2SH redeem script that matches the hash but is false spends a coin mined after Genesis only.
+func TestProcessTransactionsBatched_EraScriptRules(t *testing.T) {
+	const genesisEra, chronicleEra uint32 = 160, 180
+
+	redeem := []byte{bscript.OpFALSE}
+	lock := &bscript.Script{}
+	require.NoError(t, lock.AppendOpcodes(bscript.OpHASH160))
+	require.NoError(t, lock.AppendPushData(crypto.Hash160(redeem)))
+	require.NoError(t, lock.AppendOpcodes(bscript.OpEQUAL))
+
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		refused  bool
+	}{
+		{"mined before Genesis", lanetest.FloorPos, true},
+		{"mined after Genesis", lane.Pack(lanetest.Lane, 170), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchedFixtureWithParams(t, blockchain.FSMStateCATCHINGBLOCKS, func(params *chaincfg.Params) {
+				params.CSVHeight = 1_000_000
+				params.GenesisActivationHeight, params.ChronicleActivationHeight = genesisEra+1, chronicleEra+1
+			}, fixtureWraps{})
+			r := lanetest.Install(t, lanetest.Options{Eras: []lanetest.Era{{Height: genesisEra}, {Height: chronicleEra}}})
+
+			source := f.store.Store.(interface {
+				SetLanePositionSource(utxo.LanePositionSource)
+			})
+			source.SetLanePositionSource(tests.NewScriptedLanePositions(tc.position, lanetest.UnminedPos+1))
+			t.Cleanup(func() { source.SetLanePositionSource(nil) })
+
+			// The parent holds no height: only its lane position says where it was mined.
+			root := bt.NewTx()
+			in := &bt.Input{UnlockingScript: bscript.NewFromBytes([]byte{0x00}), SequenceNumber: 0xffffffff}
+			require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{0xaa}))
+			root.Inputs = append(root.Inputs, in)
+			root.AddOutput(&bt.Output{Satoshis: 1_000_000, LockingScript: lock})
+
+			_, _, err := f.store.SpendAndCreate(context.Background(), root, 0, utxo.WithCreateOnly(), utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+
+			child := opTrueTx(t, 1, []*bt.Tx{root}, []uint32{0})
+			child.Inputs[0].UnlockingScript = &bscript.Script{}
+			require.NoError(t, child.Inputs[0].UnlockingScript.AppendPushData(redeem))
+
+			f.server.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			checker, ok := f.server.batchChecker(blockchain.FSMStateCATCHINGBLOCKS, batchedTestHeight)
+			require.True(t, ok)
+
+			err = f.server.processTransactionsBatched(context.Background(), checker, []*bt.Tx{child}, chainhash.Hash{}, batchedTestHeight, 0, 0, candidateForkMTPs{}, map[uint32]bool{},
+				r.ParentJudge(context.Background(), lanetest.Hash(lanetest.Tip)))
+			if !tc.refused {
+				require.NoError(t, err)
+				requireCreatedUnmined(t, f, []*bt.Tx{child})
+
+				return
+			}
+
+			require.ErrorContains(t, err, "false/empty top stack element")
+			requireAbsent(t, f, []*bt.Tx{child})
 		})
 	}
 }

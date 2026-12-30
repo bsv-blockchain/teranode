@@ -314,8 +314,8 @@ func (b *Blockchain) GetLaneFloor(ctx context.Context, req *blockchain_api.GetLa
 	return &blockchain_api.GetLaneFloorResponse{Floor: storedLaneFloorToProto(f)}, nil
 }
 
-// GetNewestLaneFloors sends each lane's newest floor anchored below the requested height, with its
-// anchor, as parts within laneMapRowsPartBytes. No floor sends no part.
+// GetNewestLaneFloors sends each lane's newest floor that settles something anchored below the
+// requested height, with its anchor, as parts within laneMapRowsPartBytes. No floor sends no part.
 func (b *Blockchain) GetNewestLaneFloors(req *blockchain_api.GetNewestLaneFloorsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetNewestLaneFloorsResponse]) error {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetNewestLaneFloors",
 		tracing.WithParentStat(b.stats),
@@ -497,8 +497,8 @@ func (c *Client) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uin
 	return storedLaneFloorFromProto(resp.GetFloor())
 }
 
-// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
-// checked, by lane.
+// NewestLaneFloors returns each lane's newest floor that settles something anchored below
+// belowHeight, with its anchor, checked, by lane.
 func (c *Client) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
 	floors, err := readStream(ctx, c, func(ctx context.Context) (grpc.ServerStreamingClient[blockchain_api.GetNewestLaneFloorsResponse], error) {
 		return c.client.GetNewestLaneFloors(ctx, &blockchain_api.GetNewestLaneFloorsRequest{BelowHeight: belowHeight})

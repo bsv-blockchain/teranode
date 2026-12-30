@@ -138,6 +138,15 @@ type ParentJudge struct {
 	view    *lane.ChainView
 	noView  string
 	rowless int
+
+	rulesUnknown atomic.Bool
+}
+
+// RulesUnknown reports whether a placement the judge gave could not name its script-rules height
+// (Placement.RulesUnknown). The judge keeps its view for its life, and with it what the view's index
+// held then, so a caller that shares a judge replaces such a one to ask again.
+func (j *ParentJudge) RulesUnknown() bool {
+	return j.rulesUnknown.Load()
 }
 
 // LoadFailed reports whether the judge tried to load its chain's view and could not. It never loads.
@@ -162,6 +171,10 @@ func (j *ParentJudge) Place(pos uint64) Placement {
 
 	p := j.r.place(j.view, pos)
 	p.Rowless = !p.Mined && p.Unjudged == "" && j.rowless > 0
+
+	if p.RulesUnknown != "" {
+		j.rulesUnknown.Store(true)
+	}
 
 	return p
 }

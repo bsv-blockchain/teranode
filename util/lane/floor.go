@@ -2,9 +2,11 @@ package lane
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 )
 
@@ -27,6 +29,49 @@ type Floor struct {
 	// Listed is the listed positions as a portable 64-bit Roaring bitmap in canonical
 	// run-optimized form, every one below Position; nil when none.
 	Listed []byte
+}
+
+// EmptyFloor is the floor the pruner stores at an era height for a lane with no row there. It lists
+// position 1, the only one below it, which no computed floor does: a floor ends one past a taken
+// position.
+func EmptyFloor(laneNum uint8) Floor {
+	return Floor{Lane: laneNum, Position: 2, Listed: onlyPositionOne}
+}
+
+// SettlesNothing reports whether f is an EmptyFloor, which stands for no floor at all.
+func (f Floor) SettlesNothing() bool {
+	return f.Position == 2 && bytes.Equal(f.Listed, onlyPositionOne)
+}
+
+var onlyPositionOne = func() []byte {
+	b, err := EncodeListed(roaring64.BitmapOf(1))
+	if err != nil {
+		panic(err)
+	}
+
+	return b
+}()
+
+// EraHeights are the last block heights before Genesis and before Chronicle on params, ascending
+// and without repeats. Every lane's floor at each is kept for good: a position it settles was mined
+// at or below that height, which picks the script rules for a coin with no stored height. An
+// activation height of 1 or less is left out, and nil params give none.
+func EraHeights(params *chaincfg.Params) []uint32 {
+	if params == nil {
+		return nil
+	}
+
+	var eras []uint32
+
+	for _, activation := range []uint32{params.GenesisActivationHeight, params.ChronicleActivationHeight} {
+		if activation > 1 {
+			eras = append(eras, activation-1)
+		}
+	}
+
+	slices.Sort(eras)
+
+	return slices.Compact(eras)
 }
 
 // StoredFloor is a floor with its anchor block, as the store returns it.

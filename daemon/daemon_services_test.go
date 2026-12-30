@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -109,6 +110,61 @@ func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 		require.Equal(t, !c.wantLease, d.daemonStores.skipLaneLease, "%s, local validator %t", c.service, c.local)
 		require.Equal(t, !c.wantStrict, d.daemonStores.skipLaneStrict, "%s, local validator %t decides strict lane input", c.service, c.local)
 	}
+}
+
+// At lanes a process running both the blockchain service and block validation must run the pruner,
+// the only writer of the era floors, and startServices refuses it before it starts anything.
+func TestCheckLanePruner(t *testing.T) {
+	const both = "-blockchain=1 -blockvalidation=1"
+
+	withEras := func(step settings.LaneMigration, eras bool) *settings.Settings {
+		tSettings := settings.NewSettings()
+		tSettings.UtxoStore.LaneMigration = step
+
+		params := *tSettings.ChainCfgParams
+		params.GenesisActivationHeight, params.ChronicleActivationHeight = 0, 0
+
+		if eras {
+			params.GenesisActivationHeight, params.ChronicleActivationHeight = 3, 8
+		}
+
+		tSettings.ChainCfgParams = &params
+
+		return tSettings
+	}
+
+	args := func(services string) []string {
+		return append([]string{"-all=0"}, strings.Fields(services)...)
+	}
+
+	for _, c := range []struct {
+		name     string
+		step     settings.LaneMigration
+		eras     bool
+		services string
+		refused  bool
+	}{
+		{"lanes without the pruner", settings.LaneMigrationLanes, true, both, true},
+		{"lanes with the pruner", settings.LaneMigrationLanes, true, both + " -pruner=1", false},
+		{"lanes, blockchain only", settings.LaneMigrationLanes, true, "-blockchain=1", false},
+		{"lanes, block validation only", settings.LaneMigrationLanes, true, "-blockvalidation=1", false},
+		{"shadow without the pruner", settings.LaneMigrationShadow, true, both, false},
+		{"off without the pruner", settings.LaneMigrationOff, true, both, false},
+		{"lanes on a chain with no era heights", settings.LaneMigrationLanes, false, both, false},
+	} {
+		err := checkLanePruner(withEras(c.step, c.eras), args(c.services))
+		if c.refused {
+			require.ErrorIs(t, err, errors.ErrConfiguration, c.name)
+		} else {
+			require.NoError(t, err, c.name)
+		}
+	}
+
+	d := &Daemon{daemonStores: &Stores{}, loggerFactory: func(string) ulogger.Logger { return ulogger.TestLogger{} }}
+
+	err := d.startServices(t.Context(), ulogger.TestLogger{}, withEras(settings.LaneMigrationLanes, true), nil, args(both), nil)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "needs the pruner service")
 }
 
 // At off, starting the lane reader starts nothing and clears a reader left from before.

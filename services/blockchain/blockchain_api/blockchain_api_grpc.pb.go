@@ -221,7 +221,7 @@ type BlockchainAPIClient interface {
 	GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error)
 	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
 	GetLaneFloor(ctx context.Context, in *GetLaneFloorRequest, opts ...grpc.CallOption) (*GetLaneFloorResponse, error)
-	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
+	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor that settles something anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
 	GetNewestLaneFloors(ctx context.Context, in *GetNewestLaneFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetNewestLaneFloorsResponse], error)
 	// GetLaneMapRowsEndingAboveFloors is GetLaneMapRowsEndingAbove for several lanes at once, by lane, then block and first position.
 	GetLaneMapRowsEndingAboveFloors(ctx context.Context, in *GetLaneMapRowsEndingAboveFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
@@ -1352,7 +1352,7 @@ type BlockchainAPIServer interface {
 	GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error
 	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
 	GetLaneFloor(context.Context, *GetLaneFloorRequest) (*GetLaneFloorResponse, error)
-	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
+	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor that settles something anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
 	GetNewestLaneFloors(*GetNewestLaneFloorsRequest, grpc.ServerStreamingServer[GetNewestLaneFloorsResponse]) error
 	// GetLaneMapRowsEndingAboveFloors is GetLaneMapRowsEndingAbove for several lanes at once, by lane, then block and first position.
 	GetLaneMapRowsEndingAboveFloors(*GetLaneMapRowsEndingAboveFloorsRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
