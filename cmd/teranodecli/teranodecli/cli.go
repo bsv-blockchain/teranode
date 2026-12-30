@@ -876,9 +876,12 @@ func repairMissingParentsExecute(logger ulogger.Logger, tSettings *settings.Sett
 		}
 
 		// An interrupt stops the run between parents. A parent being written is rolled
-		// back on a context the interrupt does not reach.
+		// back on a context the interrupt does not reach. A second interrupt kills the
+		// process, because the first one restores the default signal handling.
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+
+		context.AfterFunc(ctx, stop)
 
 		report, err := repairmissingparents.Run(ctx, logger, tSettings, opts)
 		if err != nil {

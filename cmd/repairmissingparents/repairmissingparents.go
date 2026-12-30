@@ -260,12 +260,17 @@ func Run(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, err
 	}
 
-	chain, err := blockchain.NewClient(ctx, logger, tSettings, "repair-missing-parents")
+	// The clients outlive an interrupt. Otherwise it would close them under the parent that
+	// is being written, and the rollback of that parent could not reach the store.
+	clientCtx, closeClients := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeClients()
+
+	chain, err := blockchain.NewClient(clientCtx, logger, tSettings, "repair-missing-parents")
 	if err != nil {
 		return nil, errors.NewServiceError("failed to reach the blockchain service; it must be running with the FSM in IDLE", err)
 	}
 
-	store, err := utxofactory.NewStore(ctx, logger, tSettings, "repair-missing-parents", false)
+	store, err := utxofactory.NewStore(clientCtx, logger, tSettings, "repair-missing-parents", false)
 	if err != nil {
 		return nil, errors.NewStorageError("failed to open utxo store", err)
 	}
