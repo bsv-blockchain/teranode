@@ -52,6 +52,10 @@ type sourceBlock struct {
 	timestamp  time.Time
 	txCount    int
 	merkleRoot chainhash.Hash
+
+	// txOrder, when set, receives the block's transaction hashes in block
+	// order. It stays empty for a coinbase-only block.
+	txOrder *[]chainhash.Hash
 }
 
 // sliceTxSource walks an already-decoded block's transactions. It is what the
@@ -433,6 +437,8 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 		return errors.NewProcessingError("failed to create bt.Tx for coinbase", err)
 	}
 
+	var blockTxs []chainhash.Hash
+
 	sb := sourceBlock{
 		hash:       blockHash,
 		prevBlock:  header.PrevBlock,
@@ -440,6 +446,7 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 		timestamp:  header.Timestamp,
 		txCount:    txCountInt,
 		merkleRoot: header.MerkleRoot,
+		txOrder:    &blockTxs,
 	}
 
 	// Validate all subtrees and store all subtree data; this also spends and
@@ -509,7 +516,7 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 	// Orphans whose parent just arrived inside this block are valid now and
 	// would otherwise wait for TTL or cap eviction.
 	if sm.orphanPool != nil {
-		for _, released := range sm.orphanPool.releaseAfterBlock(ctx) {
+		for _, released := range sm.orphanPool.releaseAfterBlock(ctx, blockTxs) {
 			if sm.announceOrphan != nil {
 				sm.announceOrphan(released.TxHash, released.Fee, released.Size)
 			}

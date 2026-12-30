@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	txmap "github.com/bsv-blockchain/go-tx-map"
@@ -23,8 +24,10 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation"
+	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/services/svp2p/bridge/bsvutil"
 	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -435,6 +438,74 @@ func TestIngestBlock_ReleasesWaitingOrphansAfterAnAcceptedBlock(t *testing.T) {
 	defer mu.Unlock()
 
 	require.Equal(t, []chainhash.Hash{childHash}, announced, "the released orphan must reach the announcement path")
+}
+
+// At utxostore_laneMigration lanes the accepted block's lane rows are written after ProcessBlock returns,
+// so nothing the validator reports says its transactions are mined. The block's own list must decide, on
+// the inline and the subtree-validation route.
+func TestIngestBlock_DoesNotAnnounceOrphansTheAcceptedBlockMined(t *testing.T) {
+	tests := []struct {
+		name   string
+		dbName string
+		height uint32
+	}{
+		{"below the checkpoint, inline", "ingest_mined_orphans_inline", parentHeight},
+		{"above the checkpoint, subtree validation", "ingest_mined_orphans_normal", 2000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			block := buildSpendableBlock(t)
+			txs := block.Transactions()
+
+			h := newIngestHarness(ctx, t, tt.dbName, false, 0, tt.height)
+
+			for _, tx := range txs[1:3] {
+				prev := tx.MsgTx().TxIn[0].PreviousOutPoint
+				parent := makeIngestTestTx(t, prev.Hash.String())
+				parent.Inputs[0].UnlockingScript = &bscript.Script{}
+
+				_, _, err := h.utxoStore.SpendAndCreate(ctx, parent, 1, utxo.WithCreateOnly(), utxo.WithTXID(&prev.Hash))
+				require.NoError(t, err)
+			}
+
+			subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+			subtreeValidation.On("CheckSubtreeFromBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			h.sm.subtreeValidation = subtreeValidation
+
+			tSettings := newOrphanTestSettings(time.Hour, 100)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+			h.sm.orphanPool = newOrphanPool(tSettings, h.sm.logger, func(context.Context, *bt.Tx) (*meta.Data, error) {
+				return &meta.Data{Fee: 100, SizeInBytes: 200}, nil
+			})
+			t.Cleanup(h.sm.orphanPool.stop)
+
+			var raw bytes.Buffer
+			require.NoError(t, txs[3].MsgTx().Serialize(&raw))
+
+			mined, err := bt.NewTxFromBytes(raw.Bytes())
+			require.NoError(t, err)
+
+			child := makeChildOrphanTx(t, *mined.TxIDChainHash(), "child-of-mined-orphan")
+
+			h.sm.orphanPool.add(mined)
+			h.sm.orphanPool.add(child)
+
+			var announced []chainhash.Hash
+
+			h.sm.announceOrphan = func(hash chainhash.Hash, _, _ uint64) {
+				announced = append(announced, hash)
+			}
+
+			header := block.MsgBlock().Header
+			require.NoError(t, h.sm.IngestBlock(ctx, &header, uint64(len(txs)), bytes.NewReader(serializeTxStream(t, txs)), "peer-a"))
+
+			require.Equal(t, []chainhash.Hash{*child.TxIDChainHash()}, announced, "only the orphan the block did not mine is new")
+			require.Zero(t, h.sm.orphanPool.m.Len(), "the mined orphan leaves the pool too")
+		})
+	}
 }
 
 func TestIngestBlock_ParityWithHandleBlockDirect_CoinbaseOnly(t *testing.T) {

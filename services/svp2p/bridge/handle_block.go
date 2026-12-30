@@ -428,6 +428,10 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 		return nil, nil, 0, errors.NewBlockInvalidError("[prepareSubtrees][%s %d] merkle root %s does not match the header's %s", sb.hash.String(), sb.height, root.String(), sb.merkleRoot.String())
 	}
 
+	if sb.txOrder != nil {
+		*sb.txOrder = txOrder
+	}
+
 	// createTxMap is the only writer of txMap and it runs single-threaded; every
 	// stage below only reads it (concurrently, from many goroutines in extend /
 	// createUtxos / pre-validate). Freeze it so those reads skip the RWMutex —

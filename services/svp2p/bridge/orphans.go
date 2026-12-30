@@ -444,7 +444,7 @@ func (p *orphanPool) add(tx *bt.Tx) {
 // entry, since by the time an entry is popped it has already been removed
 // here.
 func (p *orphanPool) release(ctx context.Context, root chainhash.Hash) []ReleasedOrphan {
-	return p.walk(ctx, root, false)
+	return p.walk(ctx, root, false, nil)
 }
 
 // releaseAfterBlock retries every resident orphan once a block has been
@@ -453,13 +453,29 @@ func (p *orphanPool) release(ctx context.Context, root chainhash.Hash) []Release
 // transaction, so nothing else would call release for it: its children would
 // wait for TTL or cap eviction. The pool is bounded by legacy_maxOrphanTxs, so
 // the scan costs at most that many validations per block.
-func (p *orphanPool) releaseAfterBlock(ctx context.Context) []ReleasedOrphan {
-	return p.walk(ctx, chainhash.Hash{}, true)
+//
+// blockTxs lists the block's transactions. An orphan among them is mined, and
+// at utxostore_laneMigration lanes nothing else says so yet: block validation
+// writes the block's lane rows after it accepts the block.
+func (p *orphanPool) releaseAfterBlock(ctx context.Context, blockTxs []chainhash.Hash) []ReleasedOrphan {
+	resident := p.m.Items()
+	mined := make(map[chainhash.Hash]struct{})
+
+	if len(resident) > 0 {
+		for _, hash := range blockTxs {
+			if _, ok := resident[hash]; ok {
+				mined[hash] = struct{}{}
+			}
+		}
+	}
+
+	return p.walk(ctx, chainhash.Hash{}, true, mined)
 }
 
 // walk is the release worklist. With scanAll, the first level considers every
-// resident orphan instead of only the children of root.
-func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool) []ReleasedOrphan {
+// resident orphan instead of only the children of root. An orphan in mined
+// leaves the pool without an announcement.
+func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool, mined map[chainhash.Hash]struct{}) []ReleasedOrphan {
 	start := time.Now()
 	defer func() {
 		prometheusSvp2pBridgeProcessOrphanTransactions.Observe(float64(time.Since(start).Microseconds()) / 1_000_000)
@@ -541,12 +557,13 @@ func (p *orphanPool) walk(ctx context.Context, root chainhash.Hash, scanAll bool
 			prometheusSvp2pBridgeOrphans.Dec()
 			prometheusSvp2pBridgeOrphanTime.Observe(float64(time.Since(entry.addedAt).Microseconds()) / 1_000_000)
 
-			// A transaction the validator reports already mined was in the
-			// block just accepted: peers must not be told about it as new.
-			// It still leaves the pool and its children are still tried.
-			// A lane position the index cannot judge is announced: a
-			// repeated inv is harmless, a missing one is not.
-			if len(txMeta.BlockIDs) > 0 || (p.byLanes && lanereader.Current().PlaceOnMain(txMeta.LanePosition).Mined) {
+			// A transaction mined in the block just accepted, or reported
+			// mined by the validator, is not new to peers. It still leaves
+			// the pool and its children are still tried. A lane position the
+			// index cannot judge is announced: a repeated inv is harmless, a
+			// missing one is not.
+			_, inBlock := mined[hash]
+			if inBlock || len(txMeta.BlockIDs) > 0 || (p.byLanes && lanereader.Current().PlaceOnMain(txMeta.LanePosition).Mined) {
 				queue = append(queue, hash)
 
 				continue

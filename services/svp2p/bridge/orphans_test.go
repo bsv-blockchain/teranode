@@ -408,12 +408,12 @@ func TestOrphanPool_ReleaseAfterBlockPromotesChildrenOfABlockTransaction(t *test
 
 	require.Equal(t, 2, sm.orphanPool.m.Len())
 
-	require.Empty(t, sm.orphanPool.releaseAfterBlock(t.Context()), "nothing is promotable while the parent is still missing")
+	require.Empty(t, sm.orphanPool.releaseAfterBlock(t.Context(), nil), "nothing is promotable while the parent is still missing")
 	require.Equal(t, 2, sm.orphanPool.m.Len())
 
 	parentInChain.Store(true)
 
-	released := sm.orphanPool.releaseAfterBlock(t.Context())
+	released := sm.orphanPool.releaseAfterBlock(t.Context(), nil)
 	require.Len(t, released, 2, "the child and the grandchild it unblocks must both be promoted")
 
 	hashes := map[chainhash.Hash]bool{}
@@ -466,7 +466,7 @@ func TestOrphanPool_ReleaseAfterBlockDoesNotAnnounceOrphansMinedInTheBlock(t *te
 
 	blockAccepted.Store(true)
 
-	released := sm.orphanPool.releaseAfterBlock(t.Context())
+	released := sm.orphanPool.releaseAfterBlock(t.Context(), nil)
 
 	require.Len(t, released, 1, "an orphan the block already mined is not announced as a new transaction")
 	require.Equal(t, grandchildHash, released[0].TxHash, "its unmined child is still promoted")
@@ -508,7 +508,7 @@ func TestOrphanPool_ReleaseAfterBlockJudgesMinedOrphansByLanes(t *testing.T) {
 
 			pool.add(makeIngestTestTx(t, "lane-orphan"))
 
-			released := pool.releaseAfterBlock(t.Context())
+			released := pool.releaseAfterBlock(t.Context(), nil)
 
 			require.Equal(t, tt.announce, len(released) == 1)
 			require.Equal(t, 0, pool.m.Len(), "the accepted orphan leaves the pool")
