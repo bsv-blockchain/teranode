@@ -4954,6 +4954,17 @@ func (s *Store) ClearCreateFirstHold(ctx context.Context, hash *chainhash.Hash, 
 	return false, nil
 }
 
+// MarkBlockSeen writes nothing and reports nothing missing. The SQL store frees the inputs of a
+// shed transaction in a separate step and does not order a delete against a block check.
+func (s *Store) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	return make([]bool, len(hashes)), nil
+}
+
+// FinishShedRollback does nothing: the SQL store never claims a shed rollback.
+func (s *Store) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	return utxo.ShedRollbackBusy, nil
+}
+
 // BeginCreateFirstRollback reports false and writes nothing. The SQL store has no
 // tentative-create state (SupportsCreateFirst is false), so every record is final and there
 // is nothing to roll back.

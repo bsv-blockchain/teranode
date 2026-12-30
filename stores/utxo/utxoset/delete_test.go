@@ -591,6 +591,7 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 		{name: "created", created: true, offer: offerCreated, undone: true},
 		{name: "spend-only", offer: offerSpendOnly, undone: true},
 		{name: "spend-only with a record it did not create", offer: offerCreated, outcome: utxo.UnwindUnownedRecord},
+		{name: "a child spend recorded below the created height is refused", created: true, offer: offerCreatedThenSpentByAChildBelow, outcome: utxo.UnwindRefused},
 		{name: "a restore that cannot account rolls back", created: true, offer: offerCreated, extra: true, outcome: utxo.UnwindDeleteFailed},
 		{name: "a spend-only restore that cannot account failed the unspend", offer: offerSpendOnly, extra: true, outcome: utxo.UnwindUnspendFailed},
 		{name: "a failed commit of a delete is unverified", created: true, offer: offerCreated, fault: "commit", outcome: utxo.UnwindDeleteUnverified},
@@ -666,10 +667,24 @@ func TestDeleteCompleteAndUnspend(t *testing.T) {
 	}
 }
 
+// offerCreated creates c locked, as the validator does for a transaction it hands to block assembly.
 func offerCreated(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
 	t.Helper()
 
-	_, spends, err := s.SpendAndCreate(ctx, c, 101)
+	_, spends, err := s.SpendAndCreate(ctx, c, 101, utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	return spends
+}
+
+// offerCreatedThenSpentByAChildBelow is offerCreated at 101 with a child's spend recorded at 100: the
+// created height is the caller's guess, and a block beside the one it guessed can be lower.
+func offerCreatedThenSpentByAChildBelow(t *testing.T, s *Store, ctx context.Context, c *bt.Tx) []*utxo.Spend {
+	t.Helper()
+
+	spends := offerCreated(t, s, ctx, c)
+
+	_, _, err := s.SpendAndCreate(ctx, spendOutput(t, c, 0, 1), 100, utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true))
 	require.NoError(t, err)
 
 	return spends
@@ -688,7 +703,7 @@ func TestDeleteCompleteAndUnspendContract(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, _ := newUncheckpointedStore(t)
-	tests.DeleteCompleteAndUnspendContract(t, s)
+	tests.DeleteCompleteAndUnspendContract(t, s, tests.UnwindTraits{Refuses: true})
 }
 
 // TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction: the unwind takes the transaction's
@@ -722,6 +737,229 @@ func TestDeleteCompleteAndUnspendWaitsForACreateOfTheTransaction(t *testing.T) {
 
 	require.Zero(t, identityCount(t, s, ctx, c))
 	require.Equal(t, 1, utxoCount(t, s, ctx, p))
+}
+
+// TestDeleteCompleteAndUnspendSeesAChildWhoseSpendIsInFlight: the unwind waits for the spend of a
+// child that has not committed, and then refuses, so no spent output's transaction is deleted.
+func TestDeleteCompleteAndUnspendSeesAChildWhoseSpendIsInFlight(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	p, c := unwindFixture(t, s, ctx)
+	spends := offerCreated(t, s, ctx, c)
+	child := spendOutput(t, c, 0, 1)
+
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, 101))
+
+	spendTx, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = spendTx.Rollback(context.Background()) }()
+
+	// A child in a block spends through the lock of its parent.
+	plan := planSpends([]*spendItem{{tx: child, blockHeight: 101, ignoreFlags: utxo.IgnoreFlags{IgnoreLocked: true}}})
+	require.NoError(t, s.runSpendPlan(ctx, spendTx, plan))
+
+	for _, sp := range plan.perItem[0] {
+		require.NoError(t, sp.Err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.DeleteCompleteAndUnspend(ctx, c.TxIDChainHash(), spends, true) }()
+
+	waitForLockWait(t, s, ctx, "FROM utxo u")
+
+	require.NoError(t, spendTx.Commit(ctx))
+
+	unwind, ok := utxo.AsUnwindError(<-done)
+	require.True(t, ok)
+	require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwind)
+	require.Equal(t, 1, identityCount(t, s, ctx, c))
+	require.Zero(t, utxoCount(t, s, ctx, p), "the input stays spent")
+}
+
+// TestDeleteCompleteAndUnspendAgainstAChildAndAMine races the unwind with a child's spend and a
+// block's mined write: all three end, and the transaction is gone only if the child did not spend it.
+func TestDeleteCompleteAndUnspendAgainstAChildAndAMine(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	for range 10 {
+		p, c := unwindFixture(t, s, ctx)
+		spends := offerCreated(t, s, ctx, c)
+		child := spendOutput(t, c, 0, 1)
+
+		raceCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		unwound, spent, mined := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+
+		go func() { unwound <- s.DeleteCompleteAndUnspend(raceCtx, c.TxIDChainHash(), spends, true) }()
+		go func() {
+			_, _, err := s.SpendAndCreate(raceCtx, child, 102, utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true))
+			spent <- err
+		}()
+		go func() {
+			_, err := s.SetMinedMulti(raceCtx, []*chainhash.Hash{c.TxIDChainHash()},
+				utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 102, OnLongestChain: true})
+			mined <- err
+		}()
+
+		unwindErr, spendErr, mineErr := <-unwound, <-spent, <-mined
+
+		require.NoError(t, raceCtx.Err(), "none of the three hangs")
+		cancel()
+
+		// A mined write is not ordered against the unwind: only MarkBlockSeen, made before a block is
+		// accepted, is. So it either succeeds or, after the unwind, finds nothing.
+		if mineErr != nil {
+			require.ErrorIs(t, mineErr, errors.ErrTxNotFound)
+			require.NoError(t, unwindErr)
+		}
+
+		if unwindErr == nil {
+			require.Error(t, spendErr, "the child cannot have spent an output of a transaction that is gone")
+			require.Zero(t, identityCount(t, s, ctx, c))
+			require.Zero(t, utxoCount(t, s, ctx, c))
+			require.Equal(t, 1, utxoCount(t, s, ctx, p), "a gone record frees its input")
+
+			continue
+		}
+
+		unwind, ok := utxo.AsUnwindError(unwindErr)
+		require.True(t, ok, "%v", unwindErr)
+		require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwindErr)
+		require.Zero(t, utxoCount(t, s, ctx, p), "a kept record keeps its input spent")
+	}
+}
+
+// TestDeleteCompleteAndUnspendAgainstAMarkAndAMine races the unwind with a block that marks the
+// transaction before it records it mined, as a block check does: the unwind deletes only when the
+// mark found the transaction gone, and then nothing is recorded mined.
+func TestDeleteCompleteAndUnspendAgainstAMarkAndAMine(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	for range 10 {
+		parent, child := unwindFixture(t, s, ctx)
+		spends := offerCreated(t, s, ctx, child)
+		hash := child.TxIDChainHash()
+
+		unwound, mined := make(chan error, 1), make(chan error, 1)
+
+		var missing []bool
+
+		go func() { unwound <- s.DeleteCompleteAndUnspend(ctx, hash, spends, true) }()
+		go func() {
+			var err error
+
+			missing, err = s.MarkBlockSeen(ctx, []chainhash.Hash{*hash})
+			if err == nil && !missing[0] {
+				_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{hash},
+					utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 102, OnLongestChain: true})
+			}
+
+			mined <- err
+		}()
+
+		unwindErr, mineErr := <-unwound, <-mined
+		require.NoError(t, mineErr)
+
+		var minedRows int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hash[:]).Scan(&minedRows))
+
+		if unwindErr == nil {
+			require.True(t, missing[0], "the mark reports a transaction the unwind deleted as missing")
+			require.Zero(t, minedRows)
+			require.Zero(t, identityCount(t, s, ctx, child))
+			require.Equal(t, 1, utxoCount(t, s, ctx, parent))
+
+			continue
+		}
+
+		unwind, ok := utxo.AsUnwindError(unwindErr)
+		require.True(t, ok, "%v", unwindErr)
+		require.Equal(t, utxo.UnwindRefused, unwind.Outcome, "%v", unwindErr)
+		require.False(t, missing[0])
+		require.Equal(t, 1, minedRows)
+		require.Zero(t, utxoCount(t, s, ctx, parent), "a kept record keeps its input spent")
+	}
+}
+
+// TestMarkBlockSeenWithoutAnIdentityRow: the update marks identity rows only, and a hash it did not
+// return is looked up. A row the unwind would still delete was marked by nobody, so it is missing.
+func TestMarkBlockSeenWithoutAnIdentityRow(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+
+	cases := []struct {
+		name string
+		// before writes the transaction before the mark; between runs after the update, before the lookup.
+		before, between func(t *testing.T, tx *bt.Tx)
+		missing         bool
+		fails           bool
+	}{
+		{name: "an absent transaction is missing", missing: true},
+		{name: "a mined transaction is present", before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100, mined)
+			require.NoError(t, err)
+			require.False(t, identExists(t, s, ctx, tx))
+		}},
+		{name: "a locked record created after the update is missing", missing: true, between: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 101, utxo.WithLocked(true))
+			require.NoError(t, err)
+		}},
+		{name: "an unlocked record created after the update is present", between: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 101)
+			require.NoError(t, err)
+		}},
+		{name: "a lookup that fails is a storage error", fails: true, before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100, mined)
+			require.NoError(t, err)
+
+			_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET tx_inpoints = '\x00'::bytea WHERE txid = $1`, hashBytes(tx))
+			require.NoError(t, err)
+		}},
+		// The last: the stamp moves the store's height.
+		{name: "a stamped transaction is present", before: func(t *testing.T, tx *bt.Tx) {
+			_, err := s.Create(ctx, tx, 100)
+			require.NoError(t, err)
+
+			_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+			require.NoError(t, err)
+
+			stampThrough(t, s, ctx, 100/s.widths.TxMined, map[uint32]uint32{100: 9})
+			require.False(t, identExists(t, s, ctx, tx))
+		}},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := mkTx(t, 1, uint64(7_000+i)) //nolint:gosec // a row index is never negative
+
+			if tc.before != nil {
+				tc.before(t, tx)
+			}
+
+			s.markSeenLookupHook = nil
+			if tc.between != nil {
+				s.markSeenLookupHook = func() { tc.between(t, tx) }
+			}
+
+			missing, err := s.MarkBlockSeen(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+			if tc.fails {
+				require.ErrorIs(t, err, errors.ErrStorageError)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, []bool{tc.missing}, missing)
+		})
+	}
 }
 
 // TestDeleteCompleteAndUnspendAgainstARecreate races a re-offer of the transaction against its

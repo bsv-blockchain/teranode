@@ -1567,6 +1567,80 @@ func TestSweepCreatingTxsLeavesLiveHold(t *testing.T) {
 	require.Empty(t, store.finalized)
 }
 
+// The sweep finishes the rollback of a shed transaction from wherever its owner stopped, once the
+// claim is stale: the input ends free and the record a hold.
+func TestSweepCreatingTxsFinishesAnAbandonedShedRollback(t *testing.T) {
+	store := newSweepAerospikeStore(t)
+	ctx := t.Context()
+
+	for seed, tc := range []struct {
+		name   string
+		step   string // the write at which the owner stops
+		landed bool
+	}{
+		{name: "after the claim", step: "free"},
+		{name: "after freeing", step: "reversed"},
+		{name: "after the reversed marker", step: "reversed", landed: true},
+		{name: "after the files", step: "hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := bt.NewTx()
+			require.NoError(t, parent.From(fmt.Sprintf("%064x", 7000+seed), 0, "51", 5_000_000))
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+			_, err := store.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			tx := bt.NewTx()
+			require.NoError(t, tx.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+			tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+			hash := tx.TxIDChainHash()
+
+			_, spends, err := store.SpendAndCreate(ctx, tx, 1001, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			store.SetShedWriteFn(func(step string, write func() aerospike.Error) aerospike.Error {
+				if step != tc.step {
+					return write()
+				}
+
+				if tc.landed {
+					if writeErr := write(); writeErr != nil {
+						return writeErr
+					}
+				}
+
+				return aerospike.ErrNetwork
+			})
+			require.Error(t, store.DeleteCompleteAndUnspend(ctx, hash, spends, true))
+			store.SetShedWriteFn(nil)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), hash[:])
+			require.NoError(t, err)
+
+			policy := util.GetAerospikeWritePolicy(store.GetSettings(), 0)
+			policy.Expiration = aerospike.TTLDontUpdate
+			past := int(time.Now().Unix() - 3*int64(store.SpendRollbackTimeout()/time.Second))
+			require.NoError(t, store.GetClient().PutBins(policy, key, aerospike.NewBin(fields.HoldUntil.String(), past)))
+
+			newSweepServer(t, store).sweepCreatingTxs(ctx, 1010)
+
+			md, err := store.Get(ctx, hash, fields.RollingBack)
+			require.NoError(t, err)
+			require.True(t, md.Hold, "the record is a hold")
+
+			utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+			require.NoError(t, err)
+
+			resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+			require.NoError(t, err)
+			require.Nil(t, resp.SpendingData, "the input is free")
+		})
+	}
+}
+
 // sweepFailures reads the sweep's failure counter.
 func sweepFailures() float64 {
 	return testutil.ToFloat64(prunerCreatingSweepFailures)

@@ -21,6 +21,10 @@ type mockS3Client struct {
 
 	headObjectErr error
 
+	// deleteAttempts is the RetryMaxAttempts the last DeleteObject was given; zero keeps the
+	// client's own.
+	deleteAttempts int
+
 	// getObjectMissErr overrides the error returned for a key that is not in the
 	// store, so a test can reproduce how the real SDK renders a 404 in the
 	// configurations affected by aws/aws-sdk-go-v2#2084 (as NotFound rather than
@@ -126,9 +130,16 @@ func (m *mockS3Client) HeadObject(ctx context.Context, input *s3.HeadObjectInput
 	}, nil
 }
 
-func (m *mockS3Client) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput) (*s3.DeleteObjectOutput, error) {
+func (m *mockS3Client) DeleteObject(ctx context.Context, input *s3.DeleteObjectInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	var callOptions s3.Options
+	for _, fn := range optFns {
+		fn(&callOptions)
+	}
+
+	m.deleteAttempts = callOptions.RetryMaxAttempts
 
 	if m.deleteErr != nil {
 		return nil, m.deleteErr

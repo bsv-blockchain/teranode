@@ -67,6 +67,11 @@ type Data struct {
 	// of the serialized form. It sits in the same padding as Finalizing.
 	MarkOwed bool `json:"markOwed,omitempty"`
 
+	// BlockSeen marks a record that a block or announced subtree relies on (utxo.Store
+	// MarkBlockSeen). Read only when the field is named. Not part of the serialized form. It sits in
+	// the same padding as Finalizing.
+	BlockSeen bool `json:"-"`
+
 	// LockTime is the block height or timestamp until which this transaction is locked.
 	// This can differ from the transaction's own locktime, especially for coinbase transactions.
 	LockTime uint32 `json:"lockTime"`

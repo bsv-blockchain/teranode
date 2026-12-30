@@ -135,7 +135,7 @@ func ClearParentRefsOf(ctx context.Context, s Store, txHash *chainhash.Hash, tx 
 // A store may run one Unspend call as one database transaction, so one of these would undo the unspends of
 // the other parents in the same call. On such an error, it repeats one spend at a time.
 func UnspendTolerantOfMissingParents(ctx context.Context, s SpendReverser, spends []*Spend) error {
-	return unspendSkipping(ctx, s, spends, isNeverSpentErr)
+	return unspendSkipping(ctx, s, spends, IsNeverSpentErr)
 }
 
 // UnspendTolerantOfNotFound is UnspendTolerantOfMissingParents for a caller whose transaction did
@@ -171,6 +171,8 @@ func isNotFoundErr(err error) bool {
 	return errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound)
 }
 
-func isNeverSpentErr(err error) bool {
+// IsNeverSpentErr reports whether an unspend was refused because the spending tx cannot have spent the
+// output: the parent or the output is not found, or the UTXO hash does not match.
+func IsNeverSpentErr(err error) bool {
 	return isNotFoundErr(err) || errors.Is(err, errors.ErrUtxoHashMismatch)
 }

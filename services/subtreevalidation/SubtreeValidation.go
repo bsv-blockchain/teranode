@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -616,6 +617,10 @@ func validatorCreatedConflicting(err error) bool {
 	return errors.As(err, &verdict) && verdict.Code() == errors.ERR_TX_CONFLICTING
 }
 
+// maxBlockSeenValidations bounds how often blessMissing validates a transaction whose record is gone
+// by the time it is marked block seen.
+const maxBlockSeenValidations = 3
+
 // blessMissing implements blessMissingTransaction. unlockFailed is true when the validator accepted
 // the transaction but its two-phase-commit unlock failed, so the record is still locked.
 func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, subtreeHash chainhash.Hash, tx *bt.Tx, blockHeight uint32,
@@ -636,33 +641,57 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 
 	// validate the transaction in the validation service
 	// this should spend utxos, create the tx meta and create new utxos
-	txMeta, err = u.validatorClient.ValidateWithOptions(ctx, tx, blockHeight, validationOptions)
-	if err != nil && errors.Is(err, errors.ErrTxUnlockFailed) {
-		unlockFailed = true
+	//
+	// A success with a locked record is marked block seen before it is accepted. A shed unwind may have
+	// deleted the record between the answer and the mark, and the transaction is then validated again.
+	for attempt := 1; ; attempt++ {
+		unlockFailed = false
 
-		prometheusSubtreeValidationBlessUnlockFailed.Inc()
-		u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction accepted but unlock failed, it stays locked until mined: %v", blockHash.String(), subtreeHash.String(), tx.TxID(), err)
+		txMeta, err = u.validatorClient.ValidateWithOptions(ctx, tx, blockHeight, validationOptions)
+		if err != nil && errors.Is(err, errors.ErrTxUnlockFailed) {
+			unlockFailed = true
 
-		if txMeta == nil {
-			// the response metadata does not survive a gRPC error, so read the accepted record back
-			stored := &meta.Data{}
-			if getErr := u.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), stored); getErr != nil {
-				// Report the accept anyway. The transaction was spent, created and delivered to
-				// block assembly; only the proof metadata could not be read, and the one thing the
-				// caller still has to do for it is retry the unlock. Returning unlockFailed=false
-				// here discarded that, so a store read of proof data turned an accepted parent into
-				// a plain bless failure with no retry, stranding its child as TX_LOCKED until the
-				// parent is mined. The metadata itself is still not faked: txMeta stays nil.
-				u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction, it stays queued for unlock: %v",
-					blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+			prometheusSubtreeValidationBlessUnlockFailed.Inc()
+			u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction accepted but unlock failed, it stays locked until mined: %v", blockHash.String(), subtreeHash.String(), tx.TxID(), err)
 
-				return nil, true, errors.NewProcessingError("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction", blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+			if txMeta == nil {
+				// the response metadata does not survive a gRPC error, so read the accepted record back
+				stored := &meta.Data{}
+				if getErr := u.utxoStore.GetMeta(ctx, tx.TxIDChainHash(), stored); getErr != nil {
+					// Report the accept anyway. The transaction was spent, created and delivered to
+					// block assembly; only the proof metadata could not be read, and the one thing the
+					// caller still has to do for it is retry the unlock. Returning unlockFailed=false
+					// here discarded that, so a store read of proof data turned an accepted parent into
+					// a plain bless failure with no retry, stranding its child as TX_LOCKED until the
+					// parent is mined. The metadata itself is still not faked: txMeta stays nil.
+					u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction, it stays queued for unlock: %v",
+						blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+
+					return nil, true, errors.NewProcessingError("[blessMissingTransaction][%s/%s][%s] failed to read meta of accepted transaction", blockHash.String(), subtreeHash.String(), tx.TxID(), getErr)
+				}
+
+				txMeta = stored
 			}
 
-			txMeta = stored
+			err = nil
 		}
 
-		err = nil
+		if err != nil || txMeta == nil || !txMeta.Locked {
+			break
+		}
+
+		missing, markErr := u.markBlockSeen(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+		if markErr != nil {
+			return nil, unlockFailed, markErr
+		}
+
+		if !slices.Contains(missing, true) {
+			break
+		}
+
+		if attempt == maxBlockSeenValidations {
+			return nil, false, errors.NewStorageError("[blessMissingTransaction][%s/%s][%s] the record was deleted after each of %d validations", blockHash.String(), subtreeHash.String(), tx.TxID(), attempt)
+		}
 	}
 
 	// The validator returns a broken spend rule under a ProcessingError. With SkipPolicyChecks,

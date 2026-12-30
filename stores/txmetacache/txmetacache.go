@@ -910,12 +910,13 @@ fromStore:
 
 	t.metrics.getOrigin.Add(1)
 
-	// add to cache, but only if the blockIDs have not been set and the tx is not conflicting.
+	// add to cache, but only if the blockIDs have not been set and the tx is not conflicting or locked
+	// (see BatchDecorate on locked records).
 	// GetMeta reads no lane position, so at shadow it caches nothing unless the position came with
 	// it: an entry without the position would be a hit that leaves the transaction out of its
 	// subtree's lane bitmaps. Every GetMeta for the transaction reads the store until a read that
 	// names fields.LanePosition, subtree validation's BatchDecorate, caches it with its position.
-	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) {
+	if len(data.BlockIDs) == 0 && !data.Conflicting && !data.Locked && (!t.laneShadow || lane.Valid(data.LanePosition)) {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(hash, data)
 	}
@@ -985,6 +986,16 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 	return t.utxoStore
 }
 
+// withLockedField returns a copy of read that also names fields.Locked, or read itself when it names
+// it already or names nothing, which leaves the store its default set.
+func withLockedField(read []fields.FieldName) []fields.FieldName {
+	if len(read) == 0 || slices.Contains(read, fields.Locked) {
+		return read
+	}
+
+	return append(append(make([]fields.FieldName, 0, len(read)+1), read...), fields.Locked)
+}
+
 // BatchDecorate retrieves metadata for multiple transactions in a single batch operation.
 // This is more efficient than calling Get for each transaction individually.
 //
@@ -999,6 +1010,18 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
 func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	// A locked record is not cached by a read or a create through the store: a shed unwind may still
+	// delete it, and a block check stops that only by reading it from the store and marking it. The read
+	// has to name the flag to see it. Kafka and the SetCache functions can cache a locked record, for a
+	// transaction already accepted.
+	readFields = withLockedField(readFields)
+
+	for _, data := range hashes {
+		if data != nil {
+			data.Fields = withLockedField(data.Fields)
+		}
+	}
+
 	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
 		return err
 	}
@@ -1033,8 +1056,8 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 			continue
 		}
 
-		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting {
-			// Skip transactions that have already been mined or are marked as conflicting
+		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting || data.Data.Locked {
+			// Skip transactions that have already been mined, are marked as conflicting or are locked
 			continue
 		}
 
@@ -1398,6 +1421,23 @@ func (t *TxMetaCache) DeleteCompleteAndUnspend(ctx context.Context, hash *chainh
 	return err
 }
 
+// MarkBlockSeen delegates to the wrapped store. No cache entry changes: an entry carries no
+// BlockSeen.
+func (t *TxMetaCache) MarkBlockSeen(ctx context.Context, hashes []chainhash.Hash) ([]bool, error) {
+	return t.utxoStore.MarkBlockSeen(ctx, hashes)
+}
+
+// FinishShedRollback continues a shed rollback in the underlying store and evicts the cache entry
+// whatever the outcome, for the same reason DeleteComplete does.
+func (t *TxMetaCache) FinishShedRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte, spends []*utxo.Spend) (utxo.ShedRollbackStep, error) {
+	step, err := t.utxoStore.FinishShedRollback(ctx, hash, attempt, spends)
+
+	t.cache.Del(hash[:])
+	t.metrics.evictions.Add(1)
+
+	return step, err
+}
+
 // EndCreateFirstRollback ends the rollback of a record in the underlying store and evicts the
 // cache entry whatever the outcome, for the same reason DeleteComplete does.
 func (t *TxMetaCache) EndCreateFirstRollback(ctx context.Context, hash *chainhash.Hash, attempt []byte) error {
@@ -1621,8 +1661,9 @@ func (t *TxMetaCache) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight
 		txHash = tx.TxIDChainHash()
 	}
 
-	// add to cache, but only if the blockIDs have not been set
-	if len(txMeta.BlockIDs) == 0 && !txMeta.Conflicting {
+	// add to cache, but only if the blockIDs have not been set and the record is not locked (see
+	// BatchDecorate on locked records)
+	if len(txMeta.BlockIDs) == 0 && !txMeta.Conflicting && !txMeta.Locked {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(txHash, txMeta)
 	}
@@ -1657,7 +1698,7 @@ func (t *TxMetaCache) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, blo
 			txHash = txs[i].TxIDChainHash()
 		}
 
-		if len(r.Meta.BlockIDs) == 0 && !r.Meta.Conflicting {
+		if len(r.Meta.BlockIDs) == 0 && !r.Meta.Conflicting && !r.Meta.Locked {
 			_ = t.SetCache(txHash, r.Meta)
 		}
 	}

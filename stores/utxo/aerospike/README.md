@@ -893,6 +893,15 @@ from touching the next.
   was read. Without `adopt` it goes
   once `holdUntil` has passed and no holder is busy, or has passed by a further timeout (a
   holder that crashed). The next create that finds the hold and the sweep both call it.
+- **Shed rollback.** The hold of a shed rollback (a transaction the validator took back because
+  block assembly refused it), which carries a shed token, is cleared by the same rules. Outside block
+  context it therefore refuses every create of the txid until it expires, so a submission that spent
+  an input before the rollback finished cannot store the transaction over the input the finish freed.
+  A create in block context finishes a rollback left open and takes its hold over. No write of the
+  rollback to the record or to an input, and no removal of its files, starts at or after the end of
+  the claim or the deadline of the caller, or once the caller's context is done. Each is sent once. The
+  counter and delete-at-height updates on a parent with pagination records, which follow an unspend,
+  keep their own retries and waits and are not bounded by that.
 - **Block context.** A create that ignores locks, or carries mined block info, passes `adopt`:
   the hold goes at once unless a holder is busy, so a block that contains a transaction that lost
   a double-spend locally does not wait out the hold. The create then runs again and writes a

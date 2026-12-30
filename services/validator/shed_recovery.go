@@ -44,8 +44,8 @@ type shedRecovery struct {
 	timer      *time.Timer
 }
 
-// trackInBlockShed records a transaction an in-block shed left Locked outside the template and
-// arms the recovery check if none is pending. Sheds that arrive while a check is pending join it,
+// trackInBlockShed records a transaction an in-block shed, or a refused shed unwind, left Locked
+// outside the template and arms the recovery check if none is pending. Sheds that arrive while a check is pending join it,
 // so a sustained shed causes one check per delay, not one per transaction.
 func (v *Validator) trackInBlockShed(hash *chainhash.Hash) {
 	r := &v.shedRecovery
