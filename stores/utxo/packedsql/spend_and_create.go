@@ -93,15 +93,24 @@ func (s *Store) spendInputs(ctx context.Context, dbTx pgx.Tx, tx *bt.Tx, spends 
 		return nil
 	}
 
-	if !options.SpendOnly && s.onlyMissingParents(spends) && s.recordExists(ctx, dbTx, recordHash(tx, options)) {
-		for _, sp := range spends {
-			sp.Err = nil
-		}
-
-		return errors.NewTxExistsError("packedsql: transaction %s already exists, its spends were made by an earlier call", recordHash(tx, options))
+	if options.SpendOnly || !s.onlyMissingParents(spends) {
+		return err
 	}
 
-	return err
+	exists, existsErr := s.recordExists(ctx, dbTx, recordHash(tx, options))
+	if existsErr != nil {
+		return existsErr
+	}
+
+	if !exists {
+		return err
+	}
+
+	for _, sp := range spends {
+		sp.Err = nil
+	}
+
+	return errors.NewTxExistsError("packedsql: transaction %s already exists, its spends were made by an earlier call", recordHash(tx, options))
 }
 
 // SpendAndCreateMulti writes each dependency level of the list concurrently through the atomic
@@ -134,12 +143,12 @@ func (s *Store) onlyMissingParents(spends []*utxo.Spend) bool {
 // recordExists reports whether the transaction already has a record. SpendAndCreate spends and
 // creates in one database transaction, so a record written by it proves its spends were made,
 // even when a parent has since been pruned.
-func (s *Store) recordExists(ctx context.Context, q pgxQuerier, hash *chainhash.Hash) bool {
+func (s *Store) recordExists(ctx context.Context, q pgxQuerier, hash *chainhash.Hash) (bool, error) {
 	var exists bool
 
 	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM packed_txs WHERE hash = $1)`, hash[:]).Scan(&exists); err != nil {
-		return false
+		return false, errors.NewStorageError("packedsql: failed to look for a record of %s", hash, err)
 	}
 
-	return exists
+	return exists, nil
 }

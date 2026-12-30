@@ -2,6 +2,7 @@ package packedsql
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -53,11 +54,11 @@ func slotSpend(t *testing.T, store *Store, tx *bt.Tx, vout uint32) []byte {
 	var err error
 	if page == 0 {
 		err = store.pool.QueryRow(context.Background(),
-			`SELECT substring(spends FROM $2 FOR 36) FROM packed_txs WHERE hash = $1`,
+			`SELECT substring(spends FROM $2 FOR 40) FROM packed_txs WHERE hash = $1`,
 			tx.TxIDChainHash()[:], int(slot)*slotSpendSize+1).Scan(&b)
 	} else {
 		err = store.pool.QueryRow(context.Background(),
-			`SELECT substring(spends FROM $3 FOR 36) FROM packed_tx_pages WHERE hash = $1 AND page = $2`,
+			`SELECT substring(spends FROM $3 FOR 40) FROM packed_tx_pages WHERE hash = $1 AND page = $2`,
 			tx.TxIDChainHash()[:], page, int(slot)*slotSpendSize+1).Scan(&b)
 	}
 
@@ -356,5 +357,88 @@ func TestPageCompletionCountsOnceUnderConcurrentSpends(t *testing.T) {
 			parent.TxIDChainHash()[:]).Scan(&pagesSpent, &dah))
 		require.Equal(t, 1, pagesSpent, "the page is complete once")
 		require.Nil(t, dah, "page 0 is unspent")
+	}
+}
+
+// TestSpendReplayOfPrunedTransaction pins that an output which already records this spend, made long
+// ago by a transaction with no record, refuses it: the pruner removed that transaction, and creating
+// it again would hand out its outputs a second time. Every younger or stored spender is a retry.
+func TestSpendReplayOfPrunedTransaction(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	const recordedAt = 1000
+
+	store.settings.GlobalBlockHeightRetention = 288
+	store.settings.UtxoStore.BlockHeightRetentionAdjustment = 0
+
+	old := recordedAt + utxo.HistoricalSpendAge(store.settings.GetUtxoStoreBlockHeightRetention())
+
+	cases := []struct {
+		name        string
+		incoming    uint32
+		stored      bool
+		noHeight    bool
+		noRetention bool
+		refused     bool
+	}{
+		{name: "old, spender pruned", incoming: old, refused: true},
+		{name: "old, spender stored", incoming: old, stored: true},
+		{name: "young, spender never stored", incoming: old - 1},
+		{name: "below the recorded height", incoming: recordedAt - 100},
+		{name: "no recorded height", incoming: old, noHeight: true},
+		{name: "nothing is ever pruned", incoming: old, noRetention: true},
+	}
+
+	for i, tc := range cases {
+		for _, vout := range []uint32{0, store.pageSize} {
+			t.Run(fmt.Sprintf("%s, vout %d", tc.name, vout), func(t *testing.T) {
+				parent := newExtendedTx(t, int(store.pageSize)+2, 750_000+uint64(i)*2000+uint64(vout)) //nolint:gosec
+
+				_, err := createTx(ctx, store, parent, 100)
+				require.NoError(t, err)
+
+				child := newSpendingTx(t, parent, vout, vout+1)
+
+				var opts []utxo.CreateOption
+				if !tc.stored {
+					opts = append(opts, utxo.WithSpendOnly())
+				}
+
+				height := uint32(recordedAt)
+				if tc.noHeight {
+					height = 0
+				}
+
+				_, spends, err := store.SpendAndCreate(ctx, child, height, opts...)
+				require.NoError(t, err)
+
+				recorded := slotSpend(t, store, parent, vout)
+
+				require.NoError(t, store.Unspend(ctx, spends[1:]))
+				require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, vout+1), "Unspend clears the height too")
+
+				if tc.noRetention {
+					store.settings.GlobalBlockHeightRetention = 0
+
+					defer func() { store.settings.GlobalBlockHeightRetention = 288 }()
+				}
+
+				spends, err = spendTx(ctx, store, child, tc.incoming)
+				require.Equal(t, recorded, slotSpend(t, store, parent, vout), "the recorded spend and its height stay")
+
+				if !tc.refused {
+					require.NoError(t, err)
+					require.NotEqual(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, vout+1))
+
+					return
+				}
+
+				require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned)
+				require.ErrorIs(t, spends[0].Err, errors.ErrUtxoSpendingTxPruned)
+				require.NotErrorIs(t, err, errors.ErrSpent, "a pruned replay is not a double spend")
+				require.Equal(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, vout+1), "the other input stays free")
+			})
+		}
 	}
 }

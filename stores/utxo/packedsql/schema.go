@@ -11,6 +11,10 @@ import (
 
 const schemaLockID = 7_265_726_118
 
+// schemaVersion names the row layout, slot width included. A database stamped with another version is
+// refused: there is no migration, because its rows would be read at the wrong offsets.
+const schemaVersion = 2
+
 const mainDDL = `
 CREATE TABLE IF NOT EXISTS packed_txs (
    hash                     BYTEA NOT NULL,
@@ -110,10 +114,14 @@ func createSchema(ctx context.Context, pool *pgxpool.Pool, partitions, pageSize 
 
 	if _, err = conn.Exec(ctx,
 		`INSERT INTO packed_meta (key, value) VALUES
-		   ('page_size', $1), ('partitions', $2), ('schema_version', '1')
+		   ('page_size', $1), ('partitions', $2), ('schema_version', $3)
 		 ON CONFLICT (key) DO NOTHING`,
-		strconv.Itoa(pageSize), strconv.Itoa(partitions)); err != nil {
+		strconv.Itoa(pageSize), strconv.Itoa(partitions), strconv.Itoa(schemaVersion)); err != nil {
 		return errors.NewStorageError("packedsql: failed to stamp packed_meta", err)
+	}
+
+	if err = validateMeta(ctx, conn, "schema_version", schemaVersion); err != nil {
+		return err
 	}
 
 	if err = validateMeta(ctx, conn, "page_size", pageSize); err != nil {

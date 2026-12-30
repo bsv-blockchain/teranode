@@ -38,3 +38,15 @@ func TestCreateSchemaIdempotentAndValidated(t *testing.T) {
 		`SELECT count(*) FROM pg_inherits WHERE inhparent = 'packed_txs'::regclass`).Scan(&n))
 	require.Equal(t, 4, n)
 }
+
+// TestCreateSchemaRefusesAnotherLayout pins that a database written with another slot layout is
+// refused at startup: its spend slots would be read at the wrong offsets.
+func TestCreateSchemaRefusesAnotherLayout(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	_, err := store.pool.Exec(ctx, `UPDATE packed_meta SET value = '1' WHERE key = 'schema_version'`)
+	require.NoError(t, err)
+
+	require.ErrorContains(t, createSchema(ctx, store.pool, 4, int(store.pageSize)), "schema_version")
+}

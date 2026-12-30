@@ -72,8 +72,10 @@ func (s *Store) DeleteCompleteAndUnspend(ctx context.Context, hash *chainhash.Ha
 				return err
 			}
 		} else {
-			if err := dbTx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM packed_txs WHERE hash = $1)`, hash[:]).Scan(&unowned); err != nil {
-				return errors.NewStorageError("packedsql: failed to look for a record of %s", hash, err)
+			var err error
+
+			if unowned, err = s.recordExists(ctx, dbTx, hash); err != nil {
+				return err
 			}
 
 			if unowned {

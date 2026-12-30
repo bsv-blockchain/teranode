@@ -15,7 +15,7 @@ func TestSpendingDataRoundTrip(t *testing.T) {
 
 	sd := &spend.SpendingData{TxID: txid, Vin: 7}
 	b := packSpendingData(sd)
-	require.Len(t, b, slotSpendSize)
+	require.Len(t, b, spendingDataSize)
 
 	got := unpackSpendingData(b)
 	require.Equal(t, sd.TxID, got.TxID)

@@ -3,6 +3,7 @@ package packedsql
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"strings"
@@ -293,14 +294,14 @@ func (s *Store) trySpendSlots(ctx context.Context, q pgxQuerier, g *parentSpendG
 		args = append(args, s.dahParam(blockHeight))
 	}
 
-	args = append(args, make([]byte, slotSpendSize))
+	args = append(args, make([]byte, spendingDataSize))
 
 	if ig.SkipUTXOHashCheck {
 		args = append(args, make([]byte, slotHashSize))
 	}
 
 	for _, sl := range slots {
-		args = append(args, packSpendingData(sl.spend.SpendingData), int(sl.slot)*slotSpendSize+1, int(sl.slot)*slotHashSize+1)
+		args = append(args, packSpendSlot(sl.spend.SpendingData, blockHeight), int(sl.slot)*slotSpendSize+1, int(sl.slot)*slotHashSize+1)
 
 		if !ig.SkipUTXOHashCheck {
 			var uh []byte
@@ -364,7 +365,8 @@ WHERE m.hash = $1`,
 // it is refused. The caller holds the lock on the parent's master row. err is a failure to answer.
 //
 // A slot that already records this spend is a success whatever the parent's flags say. The spends
-// of a transaction commit together, so they were all made, and nothing changes.
+// of a transaction commit together, so they were all made, and nothing changes. The exception is a
+// replay of a pruned transaction (classifyRecordedSpend).
 func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGroup, sl spendSlot, blockHeight uint32, ig utxo.IgnoreFlags) (refused, err error) {
 	var (
 		flags                  int16
@@ -378,12 +380,12 @@ func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGr
 
 	if g.page == 0 {
 		err = q.QueryRow(ctx,
-			`SELECT flags, coinbase_spending_height, substring(utxo_hashes FROM $2 FOR 32), substring(spends FROM $3 FOR 36)
+			`SELECT flags, coinbase_spending_height, substring(utxo_hashes FROM $2 FOR 32), substring(spends FROM $3 FOR 40)
 			 FROM packed_txs WHERE hash = $1`,
 			g.hash[:], hashFrom, spendFrom).Scan(&flags, &coinbaseSpendingHeight, &storedHash, &storedSpend)
 	} else {
 		err = q.QueryRow(ctx,
-			`SELECT m.flags, m.coinbase_spending_height, substring(p.utxo_hashes FROM $3 FOR 32), substring(p.spends FROM $4 FOR 36)
+			`SELECT m.flags, m.coinbase_spending_height, substring(p.utxo_hashes FROM $3 FOR 32), substring(p.spends FROM $4 FOR 40)
 			 FROM packed_tx_pages p JOIN packed_txs m ON m.hash = p.hash
 			 WHERE p.hash = $1 AND p.page = $2`,
 			g.hash[:], g.page, hashFrom, spendFrom).Scan(&flags, &coinbaseSpendingHeight, &storedHash, &storedSpend)
@@ -397,8 +399,8 @@ func (s *Store) classifySlot(ctx context.Context, q pgxQuerier, g *parentSpendGr
 		return nil, errors.NewStorageError("packedsql: spend classification failed for %s", g.hash, err)
 	}
 
-	if bytes.Equal(storedSpend, packSpendingData(sl.spend.SpendingData)) {
-		return nil, nil
+	if bytes.HasPrefix(storedSpend, packSpendingData(sl.spend.SpendingData)) {
+		return s.classifyRecordedSpend(ctx, q, sl.spend, binary.LittleEndian.Uint32(storedSpend[spendingDataSize:]), blockHeight)
 	}
 
 	if flags&flagConflicting != 0 && !ig.IgnoreConflicting {
@@ -509,4 +511,24 @@ func isZeroBytes(b []byte) bool {
 	}
 
 	return true
+}
+
+// classifyRecordedSpend answers a slot that already records this spend. A recent one is an earlier
+// attempt at the same call. One made long ago (utxo.IsHistoricalSpend) by a transaction that has no
+// record is a replay of a transaction the pruner removed, and is refused. A height of 0 is unknown.
+func (s *Store) classifyRecordedSpend(ctx context.Context, q pgxQuerier, sp *utxo.Spend, recorded, blockHeight uint32) (refused, err error) {
+	if !utxo.IsHistoricalSpend(recorded, recorded != 0, blockHeight, s.settings.GetUtxoStoreBlockHeightRetention()) {
+		return nil, nil
+	}
+
+	stored, err := s.recordExists(ctx, q, sp.SpendingData.TxID)
+	if err != nil || stored {
+		return nil, err
+	}
+
+	s.logger.Warnf("[packedsql] refusing %s:%d as a replay of pruned transaction %s: spend recorded at %d, incoming at %d, spender has no record",
+		sp.TxID, sp.Vout, sp.SpendingData.TxID, recorded, blockHeight)
+
+	return errors.NewUtxoSpendingTxPrunedError("packedsql: %s:%d was spent long ago by %s, which has since been pruned",
+		sp.TxID, sp.Vout, sp.SpendingData.TxID), nil
 }

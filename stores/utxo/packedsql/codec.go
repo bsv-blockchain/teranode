@@ -10,8 +10,11 @@ import (
 )
 
 const (
-	slotHashSize  = 32
-	slotSpendSize = 36
+	slotHashSize = 32
+	// A spend slot holds the spending data (spender txid and input index) and the height the spend
+	// was made at, little-endian. A slot of zeros is unspent.
+	spendingDataSize = 36
+	slotSpendSize    = spendingDataSize + 4
 
 	blockRefSize = 12
 
@@ -25,7 +28,7 @@ const (
 )
 
 func packSpendingData(sd *spend.SpendingData) []byte {
-	b := make([]byte, slotSpendSize)
+	b := make([]byte, spendingDataSize)
 	if sd == nil || sd.TxID == nil {
 		return b
 	}
@@ -36,14 +39,19 @@ func packSpendingData(sd *spend.SpendingData) []byte {
 	return b
 }
 
+// packSpendSlot returns the slot of an output spent by sd at height.
+func packSpendSlot(sd *spend.SpendingData, height uint32) []byte {
+	return binary.LittleEndian.AppendUint32(packSpendingData(sd), height)
+}
+
 func unpackSpendingData(b []byte) *spend.SpendingData {
-	if len(b) < slotSpendSize {
+	if len(b) < spendingDataSize {
 		return nil
 	}
 
 	allZero := true
 
-	for _, c := range b[:slotSpendSize] {
+	for _, c := range b[:spendingDataSize] {
 		if c != 0 {
 			allZero = false
 			break
@@ -61,7 +69,7 @@ func unpackSpendingData(b []byte) *spend.SpendingData {
 
 	return &spend.SpendingData{
 		TxID: txid,
-		Vin:  int(binary.LittleEndian.Uint32(b[slotHashSize:slotSpendSize])),
+		Vin:  int(binary.LittleEndian.Uint32(b[slotHashSize:spendingDataSize])),
 	}
 }
 

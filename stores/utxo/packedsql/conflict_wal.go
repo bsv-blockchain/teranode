@@ -169,7 +169,7 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 			return err
 		}
 
-		if sp == nil || sp.SpendingData == nil {
+		if sp == nil || sp.SpendingData == nil || sp.SpendingData.TxID == nil {
 			return errors.NewProcessingError("packedsql: invalid conflict restoration spend")
 		}
 

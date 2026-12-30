@@ -108,12 +108,12 @@ WHERE t.delete_at_height IS NOT NULL AND t.delete_at_height <= $1
 AND (t.unmined_since IS NULL OR (t.flags & 4) <> 0)
 AND NOT EXISTS (
   SELECT 1 FROM (
-    SELECT substring(t.spends FROM g.slot * 36 + 1 FOR 32) AS spender
-    FROM generate_series(0, octet_length(t.spends) / 36 - 1) AS g(slot)
+    SELECT substring(t.spends FROM g.slot * 40 + 1 FOR 32) AS spender
+    FROM generate_series(0, octet_length(t.spends) / 40 - 1) AS g(slot)
     UNION ALL
-    SELECT substring(pg.spends FROM gp.slot * 36 + 1 FOR 32) AS spender
+    SELECT substring(pg.spends FROM gp.slot * 40 + 1 FOR 32) AS spender
     FROM packed_tx_pages pg
-    CROSS JOIN LATERAL generate_series(0, octet_length(pg.spends) / 36 - 1) AS gp(slot)
+    CROSS JOIN LATERAL generate_series(0, octet_length(pg.spends) / 40 - 1) AS gp(slot)
     WHERE pg.hash = t.hash
   ) sp
   WHERE octet_length(sp.spender) = 32 AND sp.spender <> '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea
