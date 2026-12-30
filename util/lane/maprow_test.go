@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math/rand"
+	"strconv"
 	"testing"
 	"time"
 
@@ -518,41 +519,146 @@ func TestHoleDataCanonicalBytesArePinned(t *testing.T) {
 }
 
 // A run container of tens of thousands of runs would make Roaring's Validate compare every pair of
-// runs, seconds of CPU per container. The canonical form never holds more than 2,047 runs, so more
-// is refused first, quickly; a real 2,047-run container still decodes.
+// runs, seconds of CPU per container. The canonical form never holds more than 2,055 runs, so more
+// is refused first, quickly; a real 2,055-run container still decodes.
 func TestDecodeHoleDataRefusesMoreRunsThanCanonical(t *testing.T) {
-	const runs = 32_767
+	// handBuilt is one run container of runs runs of one position each, none touching the next.
+	handBuilt := func(runs uint16) []byte {
+		body := u16s(runs)
+		for i := uint16(0); i < runs; i++ {
+			body = append(body, u16s(2*i+1, 0)...) // start, length less one
+		}
 
-	b := binary.LittleEndian.AppendUint64(nil, 1)         // one 64-bit bucket
-	b = binary.LittleEndian.AppendUint32(b, 0)            // its key
-	b = binary.LittleEndian.AppendUint32(b, serialCookie) // one container, with runs
-	b = append(b, 0x01)                                   // container 0 is a run container
-	b = binary.LittleEndian.AppendUint16(b, 0)            // container key
-	b = binary.LittleEndian.AppendUint16(b, runs-1)       // cardinality less one
-	b = binary.LittleEndian.AppendUint16(b, runs)         // run count
-
-	for i := 0; i < runs; i++ {
-		b = binary.LittleEndian.AppendUint16(b, uint16(2*i+1)) // start
-		b = binary.LittleEndian.AppendUint16(b, 0)             // length less one
+		return holeDataOf(0, []rawContainer{{key: 0, card: runs, run: true, body: body}})
 	}
+
+	b := handBuilt(32_767)
 
 	started := time.Now()
 	_, err := DecodeHoleData(b)
 	require.ErrorContains(t, err, "more than the canonical")
 	require.Less(t, time.Since(started), 200*time.Millisecond)
 
-	most := roaring64.New()
-	for i := uint64(0); i < maxCanonicalRuns; i++ {
-		most.AddRange(i*6+1, i*6+4) // runs of three, so a run container beats a bitmap
-	}
+	// The run check itself, since DecodeHoleData would also refuse these as not canonical.
+	require.ErrorContains(t, checkContainers(handBuilt(maxCanonicalRuns+1)), "more than the canonical")
+	require.NoError(t, checkContainers(handBuilt(maxCanonicalRuns)))
+
+	most := runsOfFour(maxCanonicalRuns)
 
 	raw, err := hex.DecodeString(canonicalHex(t, most))
 	require.NoError(t, err)
-	require.Equal(t, uint16(maxCanonicalRuns), binary.LittleEndian.Uint16(raw[len(raw)-4*maxCanonicalRuns-2:]), "the fixture really is a 2,047-run container")
+	require.Equal(t, uint16(maxCanonicalRuns), binary.LittleEndian.Uint16(raw[len(raw)-4*maxCanonicalRuns-2:]), "the fixture really is a 2,055-run container")
 
 	got, err := DecodeHoleData(raw)
 	require.NoError(t, err)
 	require.True(t, got.Equals(most))
+}
+
+// runsOfFour is runs runs of four positions, one run every six positions, in one chunk. Roaring
+// keeps a first range of four or more as a run container, and of three as an array.
+func runsOfFour(runs int) *roaring64.Bitmap {
+	bm := roaring64.New()
+	for i := uint64(0); i < uint64(runs); i++ { //nolint:gosec // a test
+		bm.AddRange(i*6+1, i*6+5)
+	}
+
+	return bm
+}
+
+// What each writer here produces, its reader reads back, at every run count either side of the one
+// where Roaring stops writing a run container.
+func TestRunContainersRoundTripThroughEveryCodec(t *testing.T) {
+	for _, codec := range []struct {
+		name      string
+		roundTrip func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error)
+	}{
+		{"subtree lanes", func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error) {
+			b, err := EncodeSubtreeBitmaps(SubtreeBitmaps{Lanes: LaneBitmaps{7: bm}})
+			require.NoError(t, err)
+
+			got, err := DecodeSubtreeBitmaps(b)
+
+			return got.Lanes[7], err
+		}},
+		{"subtree no-record list", func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error) {
+			b, err := EncodeSubtreeBitmaps(SubtreeBitmaps{Lanes: LaneBitmaps{7: bitmapOf(1)}, NoRecord: bm})
+			require.NoError(t, err)
+
+			got, err := DecodeSubtreeBitmaps(b)
+
+			return got.NoRecord, err
+		}},
+		{"proof file", func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error) {
+			b, err := EncodeProofFile(ProofFile{Subtrees: []SubtreeBitmaps{{Lanes: LaneBitmaps{7: bm}}}})
+			require.NoError(t, err)
+
+			got, err := DecodeProofFile(b)
+			if err != nil {
+				return nil, err
+			}
+
+			return got.Subtrees[0].Lanes[7], nil
+		}},
+		{"map rows", func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error) {
+			rows, err := BuildMapRows(7, bm)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+
+			return rows[0].Check()
+		}},
+		{"floor listed", func(t *testing.T, bm *roaring64.Bitmap) (*roaring64.Bitmap, error) {
+			listed, err := EncodeListed(bm)
+			require.NoError(t, err)
+
+			return Floor{Lane: 7, Position: bm.Maximum() + 1, Listed: listed}.Check()
+		}},
+	} {
+		t.Run(codec.name, func(t *testing.T) {
+			for runs := 2044; runs <= 2060; runs++ {
+				t.Run(strconv.Itoa(runs), func(t *testing.T) {
+					bm := runsOfFour(runs)
+
+					got, err := codec.roundTrip(t, bm)
+					require.NoError(t, err)
+					require.True(t, got.Equals(bm))
+				})
+			}
+		})
+	}
+}
+
+// maxCanonicalRuns is the most runs at which Roaring still writes a run container, whether the
+// container was filled by ranges or one position at a time. A Roaring upgrade can move it.
+func TestMaxCanonicalRunsIsRoaringsRunContainerLimit(t *testing.T) {
+	byPosition := func(runs int) *roaring64.Bitmap {
+		bm := roaring64.New()
+		for i := uint64(0); i < uint64(runs); i++ { //nolint:gosec // a test
+			bm.Add(i*6 + 1)
+			bm.Add(i*6 + 2)
+			bm.Add(i*6 + 3)
+			bm.Add(i*6 + 4)
+		}
+
+		return bm
+	}
+
+	for name, build := range map[string]func(int) *roaring64.Bitmap{"by range": runsOfFour, "by position": byPosition} {
+		for runs := 2044; runs <= 2060; runs++ {
+			bm := build(runs)
+			// Roaring's run and bitmap containers each make the size decision in their own code.
+			require.Equal(t, name == "by range", bm.Stats().RunContainers == 1, "%s, %d runs: the container before RunOptimize", name, runs)
+			bm.RunOptimize()
+
+			// One bucket: its count (8 bytes), its key (4), then the 32-bit bitmap's cookie (4) and,
+			// with run containers, one flag byte.
+			data := mustBytes(t, bm)
+			cookie := binary.LittleEndian.Uint32(data[12:])
+			isRun := cookie&0xFFFF == serialCookie && data[16]&1 != 0
+
+			require.Equal(t, runs <= maxCanonicalRuns, isRun,
+				"%s, %d runs: Roaring's run container limit moved, so maxCanonicalRuns must follow it, and files already written at the old limit must stay readable", name, runs)
+		}
+	}
 }
 
 // holeDataOf builds the serialized form of a one-bucket 64-bit bitmap by hand, so a test can write
@@ -691,7 +797,7 @@ func TestCheckContainersRefusesAnEmptyBucket(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A block of scattered takes fills its containers with close to the canonical 2,047 runs. Each
+// A block of scattered takes fills its containers with close to the canonical 2,055 runs. Each
 // decodes in microseconds, where Roaring's Validate, which compares every pair of runs, takes
 // milliseconds a container. The bound is relative, against Validate on the same input in the same
 // run, so a slow or instrumented runner slows both: on a laptop the decode takes about 0.3 ms and
@@ -722,7 +828,7 @@ func TestDecodeHoleDataOfManyFullRunContainersIsQuick(t *testing.T) {
 	require.NoError(t, got.Validate())
 	validate := time.Since(started)
 
-	require.Less(t, 20*decode, validate, "16 containers of 2,047 runs: the decode takes %v, Roaring's Validate %v", decode, validate)
+	require.Less(t, 20*decode, validate, "16 containers of 2,055 runs: the decode takes %v, Roaring's Validate %v", decode, validate)
 }
 
 // FuzzCheckContainersMatchesValidate: on any buffer Roaring parses, the linear check refuses it
