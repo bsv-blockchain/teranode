@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,4 +60,35 @@ func awaitErr(t *testing.T, ch <-chan error) error {
 		require.FailNow(t, "the store call did not return")
 		return nil
 	}
+}
+
+// unspendableScript is OP_FALSE OP_RETURN, provably unspendable in every era, so
+// ShouldStoreOutputAsUTXO keeps it out of the UTXO set and its packed slot stays zeroed.
+func unspendableScript() *bscript.Script {
+	return bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 0x01, 0x02})
+}
+
+// newTxWithUnspendableFirstOutput builds a transaction whose vout 0 is not a UTXO and
+// whose remaining outputs are. The unspendable output at index 0 shifts every later vout
+// away from its "spendable index", which is what makes slot addressing bugs observable.
+func newTxWithUnspendableFirstOutput(t testing.TB, spendableOutputs int) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+		TxIDHash:      tests.Tx.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: tests.Tx.Outputs[0].LockingScript,
+		Satoshis:      tests.Tx.Outputs[0].Satoshis,
+	}))
+
+	tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00, 0x48, 0x30, 0x45})
+
+	tx.AddOutput(&bt.Output{Satoshis: 0, LockingScript: unspendableScript()})
+
+	for i := 0; i < spendableOutputs; i++ {
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", uint64(2000+i)))
+	}
+
+	return tx
 }

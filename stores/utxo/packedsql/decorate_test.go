@@ -152,3 +152,37 @@ func TestPreviousOutputsDecorateHugeVoutIsNotFound(t *testing.T) {
 	require.NoError(t, store.PreviousOutputsDecorate(ctx, ok), "an unrelated transaction still decorates")
 	require.NotNil(t, ok.Inputs[0].PreviousTxScript)
 }
+
+// TestPreviousOutputsDecorateOutOfRangeVout pins that an input referencing a vout past the
+// end of the parent's output list is reported as not found. The offsets are read out of the
+// blob header, so an unchecked vout would reinterpret payload bytes as a span.
+func TestPreviousOutputsDecorateOutOfRangeVout(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	parent := newExtendedTx(t, 2, 50_000)
+
+	_, err := createTx(ctx, store, parent, 100)
+	require.NoError(t, err)
+
+	var outputsLen int
+
+	require.NoError(t, store.pool.QueryRow(ctx,
+		`SELECT octet_length(outputs) FROM packed_txs WHERE hash = $1`,
+		parent.TxIDChainHash()[:]).Scan(&outputsLen))
+
+	// vout 5 reads bytes 20..27 of the blob, which is payload, not header: an unchecked
+	// read would decode those bytes as a span instead of falling off the end of the column.
+	require.Greater(t, outputsLen, 28)
+
+	for _, vout := range []uint32{2, 5, 99} {
+		child := newSpendingTx(t, parent, 0)
+		child.Inputs[0].PreviousTxOutIndex = vout
+		child.Inputs[0].PreviousTxScript = nil
+
+		err = store.PreviousOutputsDecorate(ctx, child)
+		require.Error(t, err, "vout %d", vout)
+		require.ErrorIs(t, err, errors.ErrTxNotFound)
+		require.Nil(t, child.Inputs[0].PreviousTxScript)
+	}
+}
