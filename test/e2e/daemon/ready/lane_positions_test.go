@@ -639,7 +639,6 @@ func testSeededStoreAtLanes(t *testing.T, postgres bool) {
 		requireSeededIndexes(t, postgresDSN)
 	}
 
-	// The conversion is recorded complete at the seed tip, empty, as for a store made at shadow.
 	seedStore, err := blockchainstore.NewStore(ulogger.TestLogger{}, seedSettings.BlockChain.StoreURL, seedSettings)
 	require.NoError(t, err)
 
@@ -648,32 +647,10 @@ func testSeededStoreAtLanes(t *testing.T, postgres bool) {
 	require.NoError(t, err)
 	require.True(t, slices.ContainsFunc(seededFloors, func(floor lane.StoredFloor) bool { return floor.Lane == lane.CoinbaseLane }), "the seeder stored a floor for the coinbase lane")
 
-	tipHeaders, tipMetas, err := seedStore.GetBlockHeadersByHeight(ctx, seededTipHeight, seededTipHeight)
+	tipHeaders, _, err := seedStore.GetBlockHeadersByHeight(ctx, seededTipHeight, seededTipHeight)
 	require.NoError(t, err)
 	require.Len(t, tipHeaders, 1)
 	require.Equal(t, snapshot.tip, *tipHeaders[0].Hash(), "the blockchain store holds the seed's tip")
-
-	segment := lane.ConversionSegment{
-		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
-		SourceTipBlockID: tipMetas[0].ID, SourceTipHash: snapshot.tip, ManifestDigest: chainhash.HashH([]byte("seeded store test manifest")),
-	}
-	// A store opened on a seeded database rebuilds on_main_chain in the background, and a write that
-	// lands inside that rebuild is refused with SQLITE_BUSY. Retry only that refusal, so any other error fails.
-	requireWrittenOnceIdle := func(write func() error) {
-		var last error
-
-		require.Eventually(t, func() bool {
-			last = write()
-
-			return last == nil || !strings.Contains(last.Error(), "SQLITE_BUSY")
-		}, 30*time.Second, 100*time.Millisecond)
-		require.NoError(t, last)
-	}
-
-	requireWrittenOnceIdle(func() error { return seedStore.InsertLaneConversionSegment(ctx, segment) })
-	requireWrittenOnceIdle(func() error {
-		return seedStore.CompleteLaneConversionSegment(ctx, segment.ID, chainhash.HashH([]byte("seeded store test audit")))
-	})
 
 	seededIDs, seededRows := laneRowsOf(t, seedStore, seededTipHeight)
 	require.NoError(t, seedStore.Close(ctx))
@@ -930,17 +907,6 @@ func TestNoOldPathAtLanes(t *testing.T) {
 			_ = containerManager.Cleanup()
 		}
 	}()
-
-	// A node starts at lanes only once the blockchain store records a complete historical conversion.
-	// The empty chain has nothing to convert, so one segment that assigns no position marks it.
-	require.NoError(t, td.BlockchainStore.InsertLaneConversionSegment(td.Ctx, lane.ConversionSegment{
-		ID:            1,
-		First:         lane.BackfillFirstPosition,
-		PrefixLast:    lane.BackfillFirstPosition - 1,
-		Last:          lane.BackfillFirstPosition - 1,
-		SourceTipHash: *td.Settings.ChainCfgParams.GenesisHash,
-	}))
-	require.NoError(t, td.BlockchainStore.CompleteLaneConversionSegment(td.Ctx, 1, chainhash.Hash{}))
 
 	td.Stop(t)
 	td.ResetServiceManagerContext(t)

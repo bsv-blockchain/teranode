@@ -322,7 +322,7 @@ Options:
 
 #### Convert Lane History
 
-Record the historical lane conversion complete, which makes lane input strict at `utxostore_laneMigration=shadow` from the next start of every process. On Aerospike it needs a store synced at shadow; on utxoset it writes the numbering first:
+Record the historical lane conversion complete, which makes lane input strict at `utxostore_laneMigration=shadow` from the next start of every process. Run it to completion before moving a store that holds records to `lanes`: no process checks that at start, and records without lane positions then stall block validation and block assembly. A node starting from nothing needs no conversion; on utxoset, run `prepare-lane-schema` before its first start at `lanes`. Nor does a store [seeded](../topics/commands/seeder.md) at `shadow` or `lanes` by a seeder that accepts `lanes`, if the node has not run at `off` since: do not run this command on it. On Aerospike a store that holds records completes only if it was synced from genesis at `shadow`, so reset a node whose store holds records written at `off` or was seeded by an older seeder; on utxoset it writes the numbering first:
 
 ```bash
 SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli convert-lane-history --manifest <path> [--dry-run] [--count-only] [--work-dir <dir>] [--seen-cache-mib <n>]
