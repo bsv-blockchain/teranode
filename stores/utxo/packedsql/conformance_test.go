@@ -13,6 +13,7 @@ func TestConformance(t *testing.T) {
 	t.Run("freeze", func(t *testing.T) { tests.Freeze(t, newTestStore(t)) })
 	t.Run("reassign", func(t *testing.T) { tests.ReAssign(t, newTestStore(t)) })
 	t.Run("set mined", func(t *testing.T) { tests.SetMined(t, newTestStore(t)) })
+	t.Run("set mined missing record", func(t *testing.T) { tests.SetMinedMissingRecord(t, newTestStore(t)) })
 	t.Run("conflicting", func(t *testing.T) { tests.Conflicting(t, newTestStore(t)) })
 	t.Run("conflict WAL", func(t *testing.T) { tests.ConflictWAL(t, newTestStore(t)) })
 	t.Run("conflict WAL crash recovery", func(t *testing.T) { tests.ConflictWALCrashRecovery(t, newTestStore(t)) })

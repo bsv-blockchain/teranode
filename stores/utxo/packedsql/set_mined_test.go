@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -101,14 +102,36 @@ func TestUnsetMined(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestSetMinedMissingTxErrors pins that a hash with no record is reported and does not stop the
+// others: every record in the call, in later chunks too, is marked and returned.
 func TestSetMinedMissingTxErrors(t *testing.T) {
 	store := newTestStore(t)
-	missing := newExtendedTx(t, 1, 430_000)
+	ctx := context.Background()
+	info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}
 
-	_, err := store.SetMinedMulti(context.Background(), []*chainhash.Hash{missing.TxIDChainHash()},
-		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true})
-	require.Error(t, err)
-	require.True(t, errors.Is(err, errors.ErrTxNotFound))
+	first, last := newExtendedTx(t, 1, 430_000), newExtendedTx(t, 1, 431_000)
+
+	for _, tx := range []*bt.Tx{first, last} {
+		_, err := createTx(ctx, store, tx, 100)
+		require.NoError(t, err)
+	}
+
+	hashes := []*chainhash.Hash{first.TxIDChainHash()}
+
+	for i := 0; i < setMinedChunkSize; i++ {
+		h := chainhash.HashH([]byte{byte(i), byte(i >> 8)})
+		hashes = append(hashes, &h)
+	}
+
+	hashes = append(hashes, last.TxIDChainHash())
+
+	marked, err := store.SetMinedMulti(ctx, hashes, info)
+	require.ErrorIs(t, err, errors.ErrTxNotFound)
+	require.True(t, utxo.SetMinedOnlyMissing(err))
+	require.Equal(t, map[chainhash.Hash][]uint32{*first.TxIDChainHash(): {1}, *last.TxIDChainHash(): {1}}, marked)
+
+	unmined, _ := minedStateOf(t, store, last)
+	require.Nil(t, unmined)
 }
 
 func TestMarkTransactionsOnLongestChain(t *testing.T) {
@@ -258,4 +281,73 @@ func TestMarkOnLongestChainRestampsDAHOfFullySpentTx(t *testing.T) {
 	_, dah = minedStateOf(t, store, tx)
 	require.NotNil(t, dah)
 	require.Equal(t, int64(151)+int64(store.settings.GetUtxoStoreSpentDeleteRetention()), *dah, "the unlock stamps the same DAH")
+}
+
+// TestSetMinedDeleteAtHeight pins the delete_at_height each mined-state change leaves. A conflicting
+// row must always end with one, because nothing else gets it pruned.
+func TestSetMinedDeleteAtHeight(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.SetBlockHeight(200))
+
+	retention := int64(store.settings.GetUtxoStoreSpentDeleteRetention())
+	height := func(h int64) *int64 { return &h }
+
+	first := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}
+	onChain := utxo.MinedBlockInfo{BlockID: 2, BlockHeight: 150, OnLongestChain: true}
+	offChain := utxo.MinedBlockInfo{BlockID: 2, BlockHeight: 150}
+	unset := utxo.MinedBlockInfo{BlockID: 1, UnsetMined: true}
+
+	cases := []struct {
+		name        string
+		info        utxo.MinedBlockInfo
+		conflicting bool
+		spent       bool
+		preserved   bool
+		before      *int64
+		want        *int64
+	}{
+		{name: "on chain, spent, none", info: onChain, spent: true, want: height(150 + retention)},
+		{name: "on chain, spent, lower", info: onChain, spent: true, before: height(110), want: height(150 + retention)},
+		{name: "on chain, spent, higher", info: onChain, spent: true, before: height(9_000), want: height(9_000)},
+		{name: "on chain, unspent, stale", info: onChain, before: height(110)},
+		{name: "on chain, conflicting, lower", info: onChain, conflicting: true, before: height(110), want: height(150 + retention)},
+		{name: "off chain, spent, still mined", info: offChain, spent: true, want: height(150 + retention)},
+		{name: "off chain, conflicting, none", info: offChain, conflicting: true, want: height(150 + retention)},
+		{name: "off chain, conflicting, kept", info: offChain, conflicting: true, before: height(9_000), want: height(9_000)},
+		{name: "unset, spent", info: unset, spent: true, before: height(9_000)},
+		{name: "unset, conflicting, none", info: unset, conflicting: true, want: height(200 + retention)},
+		{name: "unset, conflicting, kept", info: unset, conflicting: true, before: height(9_000), want: height(9_000)},
+		{name: "off chain, preserved", info: offChain, conflicting: true, preserved: true},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newExtendedTx(t, 1, 480_000+uint64(i)*1000) //nolint:gosec
+
+			_, err := createTx(ctx, store, tx, 100, utxo.WithMinedBlockInfo(first), utxo.WithConflicting(tc.conflicting))
+			require.NoError(t, err)
+
+			if tc.spent {
+				_, err = spendTx(ctx, store, newSpendingTx(t, tx, 0), 101)
+				require.NoError(t, err)
+			}
+
+			var preserveUntil *int64
+			if tc.preserved {
+				preserveUntil = height(9_000)
+			}
+
+			_, err = store.pool.Exec(ctx, `UPDATE packed_txs SET delete_at_height = $2, preserve_until = $3 WHERE hash = $1`,
+				tx.TxIDChainHash()[:], tc.before, preserveUntil)
+			require.NoError(t, err)
+
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, tc.info)
+			require.NoError(t, err)
+
+			_, got := minedStateOf(t, store, tx)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
