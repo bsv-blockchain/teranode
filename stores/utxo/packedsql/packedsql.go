@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/packedsql/pgtx"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -205,4 +206,35 @@ func (s *Store) GetBlockState() utxo.BlockState {
 		Height:     uint32(v >> 32), //nolint:gosec
 		MedianTime: uint32(v),       //nolint:gosec
 	}
+}
+
+// inTx runs fn in one transaction, and runs it again after a deadlock (see pgtx.Run).
+//
+// Lock order: a writer locks the master rows (packed_txs) it touches in hash order, and locks a
+// master before any of its pages, overrides or conflicting children. The master lock therefore
+// guards everything a transaction owns, and a statement that runs under it reads the committed
+// state. A new record is inserted last, after the parents it spends.
+func (s *Store) inTx(ctx context.Context, what string, fn func(dbTx pgx.Tx) error) error {
+	err := pgtx.Run(ctx, s.pool, what, fn)
+
+	if commitErr, ok := err.(*pgtx.CommitError); ok { //nolint:errorlint // pgtx.Run returns it unwrapped
+		return commitErr.Unwrap()
+	}
+
+	return err
+}
+
+// lockMasters locks the master rows of the given hashes in hash order. A hash with no row is
+// skipped.
+func lockMasters(ctx context.Context, q pgxQuerier, hashes [][]byte) error {
+	if len(hashes) == 0 {
+		return nil
+	}
+
+	if _, err := q.Exec(ctx,
+		`SELECT 1 FROM packed_txs WHERE hash = ANY($1::bytea[]) ORDER BY hash FOR UPDATE`, hashes); err != nil {
+		return errors.NewStorageError("packedsql: failed to lock %d transaction rows", len(hashes), err)
+	}
+
+	return nil
 }

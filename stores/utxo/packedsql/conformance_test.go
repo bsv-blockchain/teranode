@@ -84,6 +84,10 @@ func TestConflictRecoveryConformance(t *testing.T) {
 	t.Run("rollback retry two winners", func(t *testing.T) { tests.ConflictRecoveryRollbackRetryTwoWinners(t, newTestStore(t)) })
 }
 
+func TestDeleteCompleteAndUnspendConformance(t *testing.T) {
+	tests.DeleteCompleteAndUnspendContract(t, newTestStore(t))
+}
+
 func TestParentOutputsConformance(t *testing.T) {
 	t.Run("contract", func(t *testing.T) { tests.ParentOutputsForValidation(t, newTestStore(t)) })
 	t.Run("reads outputs, never inputs", func(t *testing.T) { tests.ParentOutputsReadsOutputsNotInputs(t, newTestStore(t)) })

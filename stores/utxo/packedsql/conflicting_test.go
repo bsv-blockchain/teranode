@@ -373,3 +373,71 @@ func TestSpendsMadeByStrippedInputs(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Equal(t, *want[0].UTXOHash, *got[0].UTXOHash, "the coin hash must come from the parent's stored output")
 }
+
+// TestLockUnmined pins which transactions the conditional lock takes: unmined ones, naming those
+// a fork block contains. Mined, conflicting and absent ones are skipped.
+func TestLockUnmined(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	onChain := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true})
+
+	cases := []struct {
+		name       string
+		opts       []utxo.CreateOption
+		fork       bool
+		absent     bool
+		wantLocked bool
+	}{
+		{name: "unmined", wantLocked: true},
+		{name: "mined off the longest chain", fork: true, wantLocked: true},
+		{name: "mined on the longest chain", opts: []utxo.CreateOption{onChain}},
+		{name: "conflicting", opts: []utxo.CreateOption{utxo.WithConflicting(true)}},
+		{name: "absent", absent: true},
+	}
+
+	hashes := make([]chainhash.Hash, len(cases))
+
+	var wantLocked, wantFork []chainhash.Hash
+
+	for i, tc := range cases {
+		tx := newExtendedTx(t, 1, 680_000+uint64(i)*1000) //nolint:gosec
+		hashes[i] = *tx.TxIDChainHash()
+
+		if !tc.absent {
+			_, _, err := store.SpendAndCreate(ctx, tx, 100, append(tc.opts, utxo.WithCreateOnly())...)
+			require.NoError(t, err)
+		}
+
+		if tc.fork {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{&hashes[i]}, utxo.MinedBlockInfo{BlockID: 2, BlockHeight: 101})
+			require.NoError(t, err)
+
+			wantFork = append(wantFork, hashes[i])
+		}
+
+		if tc.wantLocked {
+			wantLocked = append(wantLocked, hashes[i])
+		}
+	}
+
+	locked, forkMined, err := store.LockUnmined(ctx, hashes)
+	require.NoError(t, err)
+	require.ElementsMatch(t, wantLocked, locked)
+	require.ElementsMatch(t, wantFork, forkMined)
+
+	for i, tc := range cases {
+		if tc.absent {
+			continue
+		}
+
+		md, err := store.Get(ctx, &hashes[i], fields.Locked)
+		require.NoError(t, err)
+		require.Equal(t, tc.wantLocked, md.Locked, tc.name)
+	}
+
+	locked, forkMined, err = store.LockUnmined(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, locked)
+	require.Empty(t, forkMined)
+}

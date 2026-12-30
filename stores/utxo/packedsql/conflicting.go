@@ -252,6 +252,69 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 	return nil
 }
 
+// LockUnmined locks the listed transactions that are not mined on the longest chain. One UPDATE
+// decides and writes under the row lock, so a mine that commits first leaves its row unlocked. A
+// conflicting row is skipped: the lock would clear the delete_at_height that gets it pruned.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if len(txHashes) == 0 {
+		return nil, nil, nil
+	}
+
+	hashBytes := make([][]byte, len(txHashes))
+	for i := range txHashes {
+		hashBytes[i] = txHashes[i][:]
+	}
+
+	var locked, forkMined []chainhash.Hash
+
+	err := s.inTx(ctx, "LockUnmined", func(dbTx pgx.Tx) error {
+		locked, forkMined = nil, nil
+
+		if err := lockMasters(ctx, dbTx, hashBytes); err != nil {
+			return err
+		}
+
+		rows, err := dbTx.Query(ctx,
+			`UPDATE packed_txs SET flags = flags | 8, conflict_owner = NULL, delete_at_height = NULL
+			 WHERE hash = ANY($1::bytea[]) AND unmined_since IS NOT NULL AND (flags & 4) = 0
+			 RETURNING hash, octet_length(coalesce(block_refs, ''::bytea)) > 0`, hashBytes)
+		if err != nil {
+			return errors.NewStorageError("packedsql: failed to lock unmined transactions", err)
+		}
+
+		defer rows.Close()
+
+		for rows.Next() {
+			var (
+				raw    []byte
+				onFork bool
+			)
+
+			if err = rows.Scan(&raw, &onFork); err != nil {
+				return errors.NewStorageError("packedsql: failed to scan a locked transaction", err)
+			}
+
+			hash := chainhash.Hash(raw)
+			locked = append(locked, hash)
+
+			if onFork {
+				forkMined = append(forkMined, hash)
+			}
+		}
+
+		if err = rows.Err(); err != nil {
+			return errors.NewStorageError("packedsql: failed to lock unmined transactions", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return locked, forkMined, nil
+}
+
 func (s *Store) RemoveBlockIDs(ctx context.Context, removals []utxo.BlockIDsRemoval) error {
 	if len(removals) == 0 {
 		return nil

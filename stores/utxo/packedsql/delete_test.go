@@ -47,6 +47,60 @@ func TestDeleteRemovesEverything(t *testing.T) {
 	require.Zero(t, tableCount(t, store.pool, "conflicting_children", h))
 }
 
+// TestDeleteCompleteAndUnspendIsAtomic pins that an unwind that cannot free its spends keeps the
+// record, and that a call that never ran reports what it could not establish.
+func TestDeleteCompleteAndUnspendIsAtomic(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	cases := []struct {
+		name      string
+		ctx       context.Context
+		spendOnly bool
+		badSpend  bool
+		want      utxo.UnwindOutcome
+	}{
+		{name: "created, a spend cannot be freed", ctx: ctx, badSpend: true, want: utxo.UnwindDeleteFailed},
+		{name: "spend-only, a spend cannot be freed", ctx: ctx, spendOnly: true, badSpend: true, want: utxo.UnwindUnspendFailed},
+		{name: "created, cancelled", ctx: cancelled, want: utxo.UnwindDeleteFailed},
+		{name: "spend-only, cancelled", ctx: cancelled, spendOnly: true, want: utxo.UnwindAbsenceUnverified},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := newExtendedTx(t, 1, 810_000+uint64(i)*1000) //nolint:gosec
+			_, _, err := store.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			var opts []utxo.CreateOption
+			if tc.spendOnly {
+				opts = append(opts, utxo.WithSpendOnly())
+			}
+
+			child := newSpendingTx(t, parent, 0)
+			_, spends, err := store.SpendAndCreate(ctx, child, 101, opts...)
+			require.NoError(t, err)
+
+			if tc.badSpend {
+				spends = append(spends, &utxo.Spend{TxID: parent.TxIDChainHash()})
+			}
+
+			unwindErr, ok := utxo.AsUnwindError(store.DeleteCompleteAndUnspend(tc.ctx, child.TxIDChainHash(), spends, !tc.spendOnly))
+			require.True(t, ok)
+			require.Equal(t, tc.want, unwindErr.Outcome)
+
+			require.NotEqual(t, make([]byte, slotSpendSize), slotSpend(t, store, parent, 0), "the input stays spent")
+
+			if !tc.spendOnly {
+				require.Equal(t, 1, tableCount(t, store.pool, "packed_txs", child.TxIDChainHash()[:]), "the record stays")
+			}
+		})
+	}
+}
+
 func TestPrunerProviderSingleton(t *testing.T) {
 	store := newTestStore(t)
 
