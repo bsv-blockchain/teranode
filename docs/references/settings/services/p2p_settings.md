@@ -7,7 +7,7 @@
 | Setting | Type | Default | Environment Variable | Usage |
 |---------|------|---------|---------------------|-------|
 | AllowedPublisherIDs | []string | [] | p2p_allowed_publisher_ids | Opt-in allowlist of peer IDs whose pubsub messages this node acts on; empty (default) accepts all. Bare peer IDs, not multiaddrs. Applies to every subscribed topic, so filtered peers also stop refreshing the peer registry and the monitoring feed |
-| BootstrapPeers | []string | [] (settings.conf ships with `/dnsaddr/${network}.bootstrap.teranode.bsvb.tech`) | p2p_bootstrap_peers | Peer discovery entry points (required for dht_mode "off" and "client") |
+| BootstrapPeers | []string | [] (settings.conf ships with `/dnsaddr/${network}.bootstrap.teranode.bsvb.tech`) | p2p_bootstrap_peers | Peer discovery entry points (used in every dht_mode) |
 | GRPCAddress | string | "" | p2p_grpcAddress | gRPC client connections |
 | GRPCListenAddress | string | "localhost:9906" (Go default; overridden to `localhost:9904` by `settings.conf` via `P2P_GRPC_PORT`, and widened to `:9904` in the `docker.m`, `docker.ss` and `operator` contexts, plus the generated split-mode compose contexts) | p2p_grpcListenAddress | **CRITICAL** - gRPC server binding; loopback by default |
 | HTTPAddress | string | "localhost:9906" | p2p_httpAddress | HTTP client connections |
@@ -167,7 +167,11 @@ p2p_sync_coordinator_periodic_evaluation_interval=30s
 
 ### DHT Configuration
 
-The DHT (Distributed Hash Table) can operate in three modes:
+In `server` and `client` mode the P2P service joins the message bus library's own DHT (Distributed Hash Table), `/p2p-msg-bus/kad/1.0.0`, and finds other peers on its topics there. It does not join the public IPFS DHT. It reaches the DHT through `p2p_bootstrap_peers`: with that list empty, the node dials the public IPFS bootstrap peers (except on regtest), and DHT discovery finds nobody through them.
+
+A node on a release that used the public IPFS DHT and a node on this one cannot find each other through the DHT until both are upgraded. Messages still pass between them through a peer that both are connected to and that subscribes to the topic. Upgrade bootstrap nodes first.
+
+There are three modes:
 
 ```bash
 # Server mode - full DHT participation: advertises on DHT, stores provider
@@ -175,7 +179,8 @@ The DHT (Distributed Hash Table) can operate in three modes:
 p2p_dht_mode=server
 p2p_dht_cleanup_interval=24h
 
-# Client mode - query-only, no provider storage (reduces network overhead)
+# Client mode - advertises its topics and queries the DHT, but stores no records
+# and answers no queries for other peers
 p2p_dht_mode=client
 
 # Off - no DHT at all; topic-only network (settings.conf default)
@@ -186,18 +191,18 @@ p2p_dht_mode=off
 
 - Publicly dialable nodes that should strengthen the network with direct connections
 - Required for inclusion in the BSV Association DNS bootstrap pool (contact BSVA)
-- Highest resource usage; pair with explicit `p2p_advertise_addresses` — see [How to Expose the P2P Service Publicly (Kubernetes)](../../../howto/miners/kubernetes/minersHowToExposeP2P.md)
+- Highest resource usage. Stored provider records are limited to 100,000 in total and 64 per peer, and expire after 48 hours
+- Pair with explicit `p2p_advertise_addresses` — see [How to Expose the P2P Service Publicly (Kubernetes)](../../../howto/miners/kubernetes/minersHowToExposeP2P.md)
 
 **When to use client mode:**
 
-- Nodes that don't need to be discoverable by others
-- Reduced network overhead and storage requirements
-- Behind restrictive NAT/firewall
+- Development environments and home networks
+- Nodes that should use the DHT without storing records for others. A `client` node still advertises its topics, so other peers can find it
 
 **When to use off:**
 
-- Most lightweight: no DHT crawling, no random connections; peer addresses come from bootstrap servers
-- **Recommended for abuse-sensitive hosting providers (e.g. Hetzner, OVH)** — `server` and `client` modes connect to 100+ semi-random IPs, which these providers may flag as network scanning and answer with abuse warnings or suspension
+- Most lightweight: no DHT lookups; peer addresses come from bootstrap servers
+- **Recommended for abuse-sensitive hosting providers (e.g. Hetzner, OVH)**: `server` and `client` modes connect to peers found through the DHT, which these providers may flag as network scanning and answer with abuse warnings or suspension
 - The node still participates fully in block and transaction propagation via topics
 
 ### Connection Limits for a Bootstrap / DHT Server Node

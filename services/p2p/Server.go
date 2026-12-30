@@ -8,7 +8,7 @@ package p2p
 // - Topic-based publish/subscribe for blocks, transactions, and control messages
 // - Configurable ban management for misbehaving peers
 // - Integration with blockchain and block validation services
-// - Support for both public and private DHT networks
+// - Topic discovery through the message bus library's own private DHT
 // - Websocket API for external connectivity
 //
 // The p2p service serves as a communication backbone for Teranode, connecting
@@ -417,7 +417,7 @@ func buildP2PMessageBusConfig(logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	// An empty bootstrap list otherwise falls back to the public IPFS bootstrap
-	// peers; regtest must never dial, relay through or join the DHT of those.
+	// peers; regtest must never dial or relay through those.
 	conf.DisableDefaultBootstrapPeers = isRegtest(tSettings)
 
 	if err := applyConnectionLimits(&conf, tSettings.P2P); err != nil {
