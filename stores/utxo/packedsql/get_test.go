@@ -108,12 +108,16 @@ func TestGetSpendStates(t *testing.T) {
 
 func TestGetSpendNonexistentVoutIsNotFound(t *testing.T) {
 	store := newTestStore(t)
-	tx := newExtendedTx(t, 2, 95_000)
+	tx := newTxWithUnspendableFirstOutput(t, 2)
 
 	_, err := createTx(context.Background(), store, tx, 100)
 	require.NoError(t, err)
 
-	resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 40})
+	resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 0})
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status, "an output that was never a UTXO")
+
+	resp, err = store.GetSpend(context.Background(), &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 40})
 	require.NoError(t, err)
 	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
 

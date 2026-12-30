@@ -98,19 +98,26 @@ func packOffsetBlob(items [][]byte) []byte {
 	return blob
 }
 
-func offsetBlobCount(blob []byte) int {
-	if len(blob) < 4 {
-		return 0
+// offsetBlobCount returns the number of items. It checks that the blob holds an offset for each of
+// them, so the result is safe to allocate by.
+func offsetBlobCount(blob []byte) (int, error) {
+	if len(blob) < 8 {
+		return 0, errors.NewProcessingError("offset blob corrupt: length %d is shorter than an empty blob", len(blob))
 	}
 
-	return int(binary.LittleEndian.Uint32(blob))
+	n := binary.LittleEndian.Uint32(blob)
+
+	if int64(n) > int64(len(blob)/4-2) {
+		return 0, errors.NewProcessingError("offset blob corrupt: header count %d does not fit blob length %d", n, len(blob))
+	}
+
+	return int(n), nil
 }
 
 func offsetBlobRange(blob []byte, i int) (uint32, uint32, error) {
-	n := offsetBlobCount(blob)
-
-	if n < 0 || n > (len(blob)-4)/4-1 {
-		return 0, 0, errors.NewProcessingError("offset blob corrupt: header count %d does not fit blob length %d", n, len(blob))
+	n, err := offsetBlobCount(blob)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	if i < 0 || i >= n {

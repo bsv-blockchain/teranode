@@ -160,7 +160,11 @@ func (s *Store) rowToMeta(ctx context.Context, q pgxQuerier, r *packedRow, bins 
 	needInputs := containsField(bins, fields.Tx) || containsField(bins, fields.Inputs) ||
 		containsField(bins, fields.TxInpoints) || containsField(bins, fields.Utxos)
 	if needInputs {
-		n := offsetBlobCount(r.inputs)
+		n, err := offsetBlobCount(r.inputs)
+		if err != nil {
+			return nil, err
+		}
+
 		tx.Inputs = make([]*bt.Input, n)
 
 		for i := 0; i < n; i++ {
@@ -181,7 +185,11 @@ func (s *Store) rowToMeta(ctx context.Context, q pgxQuerier, r *packedRow, bins 
 	}
 
 	if containsField(bins, fields.Tx) || containsField(bins, fields.Outputs) || containsField(bins, fields.Utxos) {
-		n := offsetBlobCount(r.outputs)
+		n, err := offsetBlobCount(r.outputs)
+		if err != nil {
+			return nil, err
+		}
+
 		tx.Outputs = make([]*bt.Output, n)
 
 		for i := 0; i < n; i++ {
@@ -369,7 +377,7 @@ func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendRespon
 		return nil, errors.NewStorageError("packedsql: failed to read spend %s:%d", sp.TxID, sp.Vout, err)
 	}
 
-	if len(storedHash) < slotHashSize {
+	if len(storedHash) < slotHashSize || isZeroBytes(storedHash) {
 		return &utxo.SpendResponse{Status: int(utxo.Status_NOT_FOUND)}, nil
 	}
 

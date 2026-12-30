@@ -142,7 +142,11 @@ func (it *packedTxIterator) Close() error {
 }
 
 func txInpointsFromBlob(inputsBlob []byte) (*subtree.TxInpoints, error) {
-	n := offsetBlobCount(inputsBlob)
+	n, err := offsetBlobCount(inputsBlob)
+	if err != nil {
+		return nil, err
+	}
+
 	inputs := make([]*bt.Input, n)
 
 	for i := 0; i < n; i++ {
