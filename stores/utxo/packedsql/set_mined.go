@@ -2,6 +2,7 @@ package packedsql
 
 import (
 	"context"
+	"maps"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -26,15 +27,21 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, inf
 			return nil, err
 		}
 
+		var marked map[chainhash.Hash][]uint32
+
 		if err := s.inTx(ctx, "SetMinedMulti", func(dbTx pgx.Tx) error {
-			return s.setMinedChunk(ctx, dbTx, chunk, info, result)
+			marked = make(map[chainhash.Hash][]uint32, len(chunk))
+
+			return s.setMinedChunk(ctx, dbTx, chunk, info, marked)
 		}); err != nil {
 			return nil, err
 		}
 
 		if missingErr == nil && !info.UnsetMined {
-			missingErr = missingRecordsError(chunk, result)
+			missingErr = missingRecordsError(chunk, marked)
 		}
+
+		maps.Copy(result, marked)
 	}
 
 	return result, missingErr
@@ -247,39 +254,76 @@ func restampedDAH(st *minedRowState, height, retention int64) *int64 {
 	return nil
 }
 
+// MarkTransactionsOnLongestChain marks every record it finds, also when others are missing. As in
+// the utxoset store, a missing record is logged when marking on, because a mined transaction may
+// have been pruned, and is an error when marking off, because the caller puts the transaction back
+// into its block templates.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+	var (
+		first   chainhash.Hash
+		missing int
+	)
+
 	for start := 0; start < len(txHashes); start += setMinedChunkSize {
-		hashBytes := hashBytesOf(txHashes[start:min(start+setMinedChunkSize, len(txHashes))])
+		chunk := txHashes[start:min(start+setMinedChunkSize, len(txHashes))]
+
+		var states []*minedRowState
 
 		if err := s.inTx(ctx, "MarkTransactionsOnLongestChain", func(dbTx pgx.Tx) error {
-			return s.markOnLongestChain(ctx, dbTx, hashBytes, onLongestChain)
+			var err error
+
+			states, err = s.markOnLongestChain(ctx, dbTx, hashBytesOf(chunk), onLongestChain)
+
+			return err
 		}); err != nil {
 			return err
 		}
+
+		found := make(map[chainhash.Hash]struct{}, len(states))
+		for _, st := range states {
+			found[st.hash] = struct{}{}
+		}
+
+		for _, h := range chunk {
+			if _, ok := found[h]; ok {
+				continue
+			}
+
+			if missing == 0 {
+				first = h
+			}
+
+			missing++
+		}
 	}
 
-	return nil
+	if missing == 0 {
+		return nil
+	}
+
+	if onLongestChain {
+		s.logger.Warnf("[packedsql][MarkTransactionsOnLongestChain] skipped %d of %d transactions the store does not hold, first %s", missing, len(txHashes), first)
+
+		return nil
+	}
+
+	return errors.NewTxNotFoundError("packedsql: transaction not found: %s (%d of %d to mark off the longest chain have no record)", first, missing, len(txHashes))
 }
 
-func (s *Store) markOnLongestChain(ctx context.Context, dbTx pgx.Tx, hashBytes [][]byte, onLongestChain bool) error {
+func (s *Store) markOnLongestChain(ctx context.Context, dbTx pgx.Tx, hashBytes [][]byte, onLongestChain bool) ([]*minedRowState, error) {
 	states, err := s.lockMinedRows(ctx, dbTx, hashBytes)
 	if err != nil {
-		return err
-	}
-
-	if len(states) != len(hashBytes) {
-		return errors.NewProcessingError("packedsql: MarkTransactionsOnLongestChain matched %d of %d transactions",
-			len(states), len(hashBytes))
+		return nil, err
 	}
 
 	if !onLongestChain {
 		if _, err = dbTx.Exec(ctx,
 			`UPDATE packed_txs SET unmined_since = COALESCE(unmined_since, $2) WHERE hash = ANY($1::bytea[])`,
 			hashBytes, *s.backdatedUnminedSince()); err != nil {
-			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed", err)
+			return nil, errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed", err)
 		}
 
-		return nil
+		return states, nil
 	}
 
 	retention := int64(s.settings.GetUtxoStoreSpentDeleteRetention())
@@ -294,9 +338,9 @@ func (s *Store) markOnLongestChain(ctx context.Context, dbTx pgx.Tx, hashBytes [
 		if _, err = dbTx.Exec(ctx,
 			`UPDATE packed_txs SET unmined_since = NULL, delete_at_height = $2 WHERE hash = $1`,
 			st.hash[:], st.deleteAtHeight); err != nil {
-			return errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed for %s", st.hash, err)
+			return nil, errors.NewStorageError("packedsql: MarkTransactionsOnLongestChain update failed for %s", st.hash, err)
 		}
 	}
 
-	return nil
+	return states, nil
 }

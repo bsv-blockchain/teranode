@@ -168,10 +168,26 @@ func TestMarkTransactionsOnLongestChain(t *testing.T) {
 	require.NotNil(t, unminedSince)
 	require.Equal(t, want, *unminedSince, "an existing unmined_since must be kept")
 
-	missing := newExtendedTx(t, 1, 441_000)
-	err = store.MarkTransactionsOnLongestChain(context.Background(),
-		[]chainhash.Hash{*missing.TxIDChainHash()}, true)
-	require.Error(t, err)
+	ctx := context.Background()
+	hash := *tx.TxIDChainHash()
+	missing := *newExtendedTx(t, 1, 441_000).TxIDChainHash()
+
+	marked, _ := minedStateOf(t, store, tx)
+	require.NotNil(t, marked)
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{missing, hash, hash}, true),
+		"a mined transaction may have been pruned")
+
+	marked, _ = minedStateOf(t, store, tx)
+	require.Nil(t, marked)
+
+	require.ErrorIs(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{missing, hash, hash}, false), errors.ErrTxNotFound,
+		"the caller would put a transaction with no record back into its templates")
+
+	marked, _ = minedStateOf(t, store, tx)
+	require.NotNil(t, marked, "a missing record must not stop the others")
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{hash, hash}, false))
 }
 
 func minedStateOf(t *testing.T, store *Store, tx interface{ TxIDChainHash() *chainhash.Hash }) (unminedSince, dah *int64) {
