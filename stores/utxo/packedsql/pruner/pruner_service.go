@@ -19,6 +19,10 @@ import (
 
 const deleteChunkSize = 10_000
 
+// reapPageSize is how many conflicting records the reaper lists at once. A variable so a test can
+// shorten it.
+var reapPageSize = 1_000
+
 type Service struct {
 	logger           ulogger.Logger
 	pool             *pgxpool.Pool
@@ -137,13 +141,20 @@ AND NOT EXISTS (
     )
 )`
 
-// filter returns the filter for the service's mode and its arguments.
+// filter returns what the service may delete itself, and the arguments. The victim select and the
+// check under the row locks both use it. Conflicting records are left out when the reaper takes them.
 func (s *Service) filter(blockHeight uint32) (string, []any) {
-	if s.defensiveEnabled {
-		return DefensiveFilter, []any{int64(blockHeight), s.stableHorizon(blockHeight)}
+	if !s.defensiveEnabled {
+		return expiredFilter, []any{int64(blockHeight)}
 	}
 
-	return expiredFilter, []any{int64(blockHeight)}
+	args := []any{int64(blockHeight), s.stableHorizon(blockHeight)}
+
+	if s.reapsConflicting() {
+		return `(t.flags & 4) = 0 AND ` + DefensiveFilter, args
+	}
+
+	return DefensiveFilter, args
 }
 
 func (s *Service) stableHorizon(blockHeight uint32) int64 {
@@ -161,10 +172,6 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 
 	filter, args := s.filter(blockHeight)
 	victimsSQL := `SELECT t.hash FROM packed_txs t WHERE ` + filter
-
-	if s.reapsConflicting() {
-		victimsSQL += ` AND (t.flags & 4) = 0`
-	}
 
 	victimsSQL += fmt.Sprintf(` LIMIT $%d`, len(args)+1)
 
@@ -201,38 +208,49 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 	return total + reaped, err
 }
 
-// reapExpiredConflicting reaps the expired conflicting records, each in its own transaction. A
-// record that cannot be reaped is kept and tried again at the next block.
+// reapExpiredConflicting reaps the expired conflicting records, each in its own transaction. It
+// lists them in pages, in hash order. A record that cannot be reaped is kept and tried again at the
+// next block.
 func (s *Service) reapExpiredConflicting(ctx context.Context, blockHeight uint32) (int64, error) {
 	height, horizon := int64(blockHeight), s.stableHorizon(blockHeight)
 
-	victims, err := selectHashes(ctx, s.pool,
-		`SELECT t.hash FROM packed_txs t WHERE (t.flags & 4) <> 0 AND `+DefensiveFilter, height, horizon)
-	if err != nil {
-		return 0, err
-	}
+	var (
+		reaped int64
+		last   = []byte{}
+	)
 
-	var reaped int64
-
-	for _, victim := range victims {
-		if err = ctx.Err(); err != nil {
+	for {
+		victims, err := selectHashes(ctx, s.pool,
+			`SELECT t.hash FROM packed_txs t WHERE (t.flags & 4) <> 0 AND t.hash > $3::bytea AND `+DefensiveFilter+`
+			 ORDER BY t.hash LIMIT $4`, height, horizon, last, reapPageSize)
+		if err != nil {
 			return reaped, err
 		}
 
-		hash := chainhash.Hash(victim)
+		for _, victim := range victims {
+			if err = ctx.Err(); err != nil {
+				return reaped, err
+			}
 
-		ok, reapErr := s.reapConflicting(ctx, hash, height, horizon)
-		if reapErr != nil {
-			s.logger.Errorf("[packedsql pruner] keeping conflicting transaction %s: %v", hash, reapErr)
-			continue
+			hash := chainhash.Hash(victim)
+
+			ok, reapErr := s.reapConflicting(ctx, hash, height, horizon)
+			if reapErr != nil {
+				s.logger.Errorf("[packedsql pruner] keeping conflicting transaction %s: %v", hash, reapErr)
+				continue
+			}
+
+			if ok {
+				reaped++
+			}
 		}
 
-		if ok {
-			reaped++
+		if len(victims) < reapPageSize {
+			return reaped, nil
 		}
+
+		last = victims[len(victims)-1]
 	}
-
-	return reaped, nil
 }
 
 // clearUnminedDeleteAtHeight drops a stale delete_at_height from unmined, non-conflicting, non-preserved

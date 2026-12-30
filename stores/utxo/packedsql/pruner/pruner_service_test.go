@@ -255,8 +255,8 @@ func TestPruneSkipsUnminedRows(t *testing.T) {
 }
 
 // TestPruneChecksVictimsAgainUnderTheirLocks changes a victim after the pruner has selected it and
-// while it waits for the row lock. The pruner must judge the row again, spenders included: a reorg
-// that unmines the spender makes the parent's record necessary again.
+// while it waits for the row lock. The pruner must judge the row again. A reorg can make the record
+// necessary again, and a record that became conflicting is for the reaper alone.
 func TestPruneChecksVictimsAgainUnderTheirLocks(t *testing.T) {
 	store, pool, tSettings := newStoreAndPool(t, true)
 	ctx := context.Background()
@@ -270,6 +270,9 @@ func TestPruneChecksVictimsAgainUnderTheirLocks(t *testing.T) {
 		}},
 		{"spender unmined", func(_, child *bt.Tx) (string, []byte) {
 			return `UPDATE packed_txs SET unmined_since = 1 WHERE hash = $1`, child.TxIDChainHash()[:]
+		}},
+		{"set conflicting", func(parent, _ *bt.Tx) (string, []byte) {
+			return `UPDATE packed_txs SET flags = flags | 4 WHERE hash = $1`, parent.TxIDChainHash()[:]
 		}},
 	}
 
@@ -302,7 +305,7 @@ func TestPruneChecksVictimsAgainUnderTheirLocks(t *testing.T) {
 			_, err = holder.Exec(ctx, sql, hash)
 			require.NoError(t, err)
 
-			svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool})
+			svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool, ReapConflicting: keepConflicting})
 			require.NoError(t, err)
 
 			done := make(chan error, 1)
@@ -420,7 +423,7 @@ func TestPruneDefensiveScansAllSlots(t *testing.T) {
 				`UPDATE packed_txs SET delete_at_height = 150 WHERE hash = $1`, parent.TxIDChainHash()[:])
 			require.NoError(t, err)
 
-			svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool})
+			svc, err := packedpruner.NewService(tSettings, packedpruner.Options{Logger: ulogger.TestLogger{}, Pool: pool, ReapConflicting: keepConflicting})
 			require.NoError(t, err)
 
 			deleted, err := svc.Prune(ctx, 200, "testblock")
@@ -431,4 +434,47 @@ func TestPruneDefensiveScansAllSlots(t *testing.T) {
 			require.True(t, stored)
 		})
 	}
+}
+
+// keepConflicting is a reaper that keeps every record.
+func keepConflicting(context.Context, chainhash.Hash, int64, int64) (bool, error) { return false, nil }
+
+// TestPruneOffersEachConflictingRecordOnce pins that the reaper pages through the expired
+// conflicting records, and that a record it keeps does not stop it or come round again.
+func TestPruneOffersEachConflictingRecordOnce(t *testing.T) {
+	store, pool, tSettings := newStoreAndPool(t, true)
+	ctx := context.Background()
+
+	packedpruner.SetReapPageSize(t, 2)
+
+	want := make(map[chainhash.Hash]int)
+
+	for i := range 5 {
+		tx := newParentTx(t, 870_000+uint64(i)*1000) //nolint:gosec
+
+		_, err := createTx(ctx, store, tx, 100, utxo.WithConflicting(true))
+		require.NoError(t, err)
+
+		_, err = pool.Exec(ctx, `UPDATE packed_txs SET delete_at_height = 150 WHERE hash = $1`, tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		want[*tx.TxIDChainHash()] = 1
+	}
+
+	offered := make(map[chainhash.Hash]int)
+
+	svc, err := packedpruner.NewService(tSettings, packedpruner.Options{
+		Logger: ulogger.TestLogger{},
+		Pool:   pool,
+		ReapConflicting: func(_ context.Context, hash chainhash.Hash, _, _ int64) (bool, error) {
+			offered[hash]++
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+
+	deleted, err := svc.Prune(ctx, 1_000, "testblock")
+	require.NoError(t, err)
+	require.Zero(t, deleted)
+	require.Equal(t, want, offered)
 }
