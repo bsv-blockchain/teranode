@@ -135,7 +135,7 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 				// then marks the failed block held again and stops its fetch.
 				return protocol.IngestOutcome{
 					Retained:    true,
-					AfterReport: func() { b.recheckRetainedParent(req.Header) },
+					AfterReport: func() { b.retained.run(func() { b.recheckRetainedParent(req.Header) }) },
 				}
 			}
 		}

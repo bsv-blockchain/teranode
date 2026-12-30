@@ -344,6 +344,56 @@ func TestFailedParentRecheckDropsTheRetainedChildAndTellsTheScheduler(t *testing
 	require.True(t, got.TransientLocal)
 }
 
+// Stop joins a parent recheck in progress and refuses one that has not started, so none reaches the
+// bridge or the manager after Server.Stop returned.
+func TestOrphanBlocksStopJoinsTheParentRecheck(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x08}, 0x207fffff, 2)
+
+	br := &stubBridge{preAdmitFor: map[chainhash.Hash]bridge.PreAdmitResult{child.BlockHash(): {ParentMissing: true}}}
+
+	ingestor, _ := newTestIngestor(t, br)
+	ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1<<20)
+
+	reporting := make(chan struct{})
+	release := make(chan struct{})
+
+	ingestor.retained.report = func(chainhash.Hash, protocol.IngestOutcome) {
+		close(reporting)
+		<-release
+	}
+
+	outcome := ingestor.Ingest(context.Background(), testIngestRequest(child, &countingStream{Reader: bytes.NewReader([]byte("child"))}))
+	require.True(t, outcome.Retained)
+
+	br.mu.Lock()
+	br.preAdmitErr = errors.New(errors.ERR_SERVICE_UNAVAILABLE, "blockchain lookup failed")
+	br.mu.Unlock()
+
+	go outcome.AfterReport()
+	<-reporting
+
+	stopped := make(chan struct{})
+
+	go func() {
+		ingestor.retained.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop returned while a parent recheck was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	<-stopped
+
+	ingestor.retained.run(func() { t.Error("a recheck must not start after Stop") })
+}
+
 // TestRetainedRecheckOutlivesTheDeliveringPeer: the recheck and the replay it
 // starts belong to the service, not to the peer that sent the block. That peer
 // leaving must not throw away or fail a block that is spooled and good.

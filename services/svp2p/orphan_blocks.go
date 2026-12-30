@@ -108,14 +108,33 @@ func (o *orphanBlocks) Bytes() int64 {
 // observe a replay that has already been started.
 func (o *orphanBlocks) Wait() { o.replays.Wait() }
 
-// Stop ends the replays in progress, refuses new ones and waits. Server.Stop
-// calls it after the manager is joined, so no replay outlives the service.
+// Stop ends the replays and parent rechecks in progress, refuses new ones and
+// waits. Server.Stop calls it after the manager is joined, so none outlives the
+// service.
 func (o *orphanBlocks) Stop() {
 	o.mu.Lock()
 	o.cancel()
 	o.mu.Unlock()
 
 	o.replays.Wait()
+}
+
+// run calls fn as work Stop waits for, or not at all once Stop was called.
+func (o *orphanBlocks) run(fn func()) {
+	o.mu.Lock()
+
+	if o.ctx.Err() != nil {
+		o.mu.Unlock()
+
+		return
+	}
+
+	o.replays.Add(1)
+	o.mu.Unlock()
+
+	defer o.replays.Done()
+
+	fn()
 }
 
 // reserve grants the budget a Retain may spool into, or refuses. A block that
