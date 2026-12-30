@@ -64,8 +64,8 @@ const (
 	// recorded, from any chain. Not a disagreement.
 	KindOffChain = "off_chain"
 	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
-	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
-	// seeder imported. The mined step does not list such a position (a backfill row can), so the
+	// before coinbases took the coinbase lane, which took an ordinary leased position, or one an
+	// older seeder imported. The mined step does not list such a position (a backfill row can), so the
 	// reader counts it for a coinbase parent whose read gives the coinbase flag, whatever the index
 	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
 	// like any other parent: its block's mined step lists it, unless the block kept rows stored

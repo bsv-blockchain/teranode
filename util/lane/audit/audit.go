@@ -397,7 +397,7 @@ func (t *Tally) own(r Record) Count {
 		return OwnCoinbaseLaneNotCB
 	case l == lane.CoinbaseLane:
 		for _, id := range r.BlockIDs {
-			if lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
+			if t.seededBelowWalk(id, r.Height, r.Own) || lane.CoinbasePosition(t.seededBlock(id, r.Height, r.Own)) == r.Own {
 				return OwnCoinbaseLane
 			}
 		}
@@ -423,11 +423,16 @@ func (t *Tally) queue(r Record, own Count) {
 	seenZero, seenBelow := false, false
 
 	for _, id := range r.BlockIDs {
+		seeded := id
 		id = t.seededBlock(id, r.Height, r.Own)
 
 		switch {
+		case id == 0 && t.seededBelowWalk(seeded, r.Height, r.Own):
+			seenBelow = true
 		case id == 0:
-			// Seeded. Genesis also has ID 0, and its coinbase cannot be spent, so 0 is never checked.
+			// Seeded, not resolved to a block. Genesis also has ID 0, and its coinbase cannot be spent. A
+			// seeded coinbase in lane 254 is checked against its height's block (seededBlock), or
+			// counted as below the walk.
 			seenZero = true
 		case t.chain.OnMain(id):
 			if own == OwnCoinbaseLane && lane.CoinbasePosition(id) != r.Own {
@@ -472,13 +477,18 @@ func (t *Tally) queue(r Record, own Count) {
 // the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
 // two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
 // holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
-// wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
-// value itself. mined is false for a coin that names no block yet; height is the height it names,
+// wrong position that names an earlier main-chain block is not caught for a coin that names a
+// real block ID. A seeded coinbase coin (mined, block ID 0, a height above 0) holds exactly its
+// height's block's position: any other is a fault, so its rule for an earlier block does not
+// apply. A value that is not a valid position is neither counted nor queued: the caller counts
+// the value itself. mined is false for a coin that names no block yet; height is the height it names,
 // which judges a seeded coin (seededBlock).
 func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
 		return
 	}
+
+	seeded := blockID
 
 	if mined {
 		blockID = t.seededBlock(blockID, height, own)
@@ -496,6 +506,18 @@ func (t *Tally) AddCoin(blockID, height uint32, mined, coinbase bool, own uint64
 	case !coinbase && l == lane.CoinbaseLane:
 		t.Counts[CoverCoinNotCB]++
 		return
+	case coinbase && l == lane.CoinbaseLane && mined && t.seededBelowWalk(seeded, height, own):
+		t.Counts[CoverCoinSkipped]++
+		return
+	case coinbase && l == lane.CoinbaseLane && mined && seeded == 0 && height > 0:
+		// Only its height's block's own position is right. A height that resolved to no block is above
+		// the tip, or below the walk with a position that cannot be its block's (seededBelowWalk).
+		if blockID == 0 || lane.CoinbasePosition(blockID) != own {
+			t.Counts[CoverCoinCoinbaseWrong]++
+			return
+		}
+
+		target = blockID
 	case coinbase && l == lane.CoinbaseLane:
 		named, ok := t.coinbaseBlock(blockID, mined, position)
 		if !ok {
@@ -543,17 +565,18 @@ func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint
 	}
 }
 
-// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against on a
-// store whose conversion writes positions: the walked main-chain block at the row's height. The
-// conversion numbers such a row in that block and adds the position to its rows. Only lane 254 and
-// 255 positions, the lanes the conversion writes, are judged this way; any other id or position,
-// or a height the walk does not hold, returns id as it is.
+// seededBlock is the block a seeded row (block ID 0, which genesis has too) is judged against: the
+// walked main-chain block at the row's height. A lane 254 position is judged this way on every
+// store, since a seed gives a surviving coinbase its block's position. A lane 255 position is
+// judged this way only where the conversion writes positions (ConversionWrites), which numbers such
+// a row in that block and adds the position to its rows. Any other id or position, or a height the
+// walk does not hold, returns id as it is.
 func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
-	if id != 0 || height == 0 || !t.ConversionWrites || !lane.Valid(own) {
+	if id != 0 || height == 0 || !lane.Valid(own) {
 		return id
 	}
 
-	if l := lane.Lane(own); l != lane.BackfillLane && l != lane.CoinbaseLane {
+	if l := lane.Lane(own); l != lane.CoinbaseLane && (l != lane.BackfillLane || !t.ConversionWrites) {
 		return id
 	}
 
@@ -562,6 +585,20 @@ func (t *Tally) seededBlock(id, height uint32, own uint64) uint32 {
 	}
 
 	return id
+}
+
+// seededBelowWalk reports whether a seeded coinbase in lane 254 names a height below the walk
+// (--from-height), whose blocks the walk does not hold, so its position cannot be judged. A
+// position that could not be that block's is not below the walk but wrong: one past any block ID,
+// or one naming a walked block, since every walked block is above the height.
+func (t *Tally) seededBelowWalk(id, height uint32, own uint64) bool {
+	if id != 0 || height == 0 || height >= t.chain.FromHeight || !lane.Valid(own) || lane.Lane(own) != lane.CoinbaseLane {
+		return false
+	}
+
+	_, position := lane.Unpack(own)
+
+	return position <= math.MaxUint32 && !t.chain.OnMain(uint32(position))
 }
 
 // wantPosition adds a position to those the rows of block id must list.
