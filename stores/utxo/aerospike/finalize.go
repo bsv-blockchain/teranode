@@ -164,10 +164,11 @@ func (s *Store) finalizeRecordCount(tx *bt.Tx) int {
 // record: a clear of a record that is already final is filtered out, so no later finalize would
 // give its pages the position.
 //
-// It reads nothing while the store has no lane position source, where no record it writes carries
-// a position, so the finalize of a paginated record costs what it did before lane positions.
+// It reads nothing with the migration off and no lane position source, so the finalize of a
+// paginated record costs what it did before lane positions. The source alone does not decide it: a
+// pruner in a process of its own has none, and its sweep finalizes records that hold a position.
 func (s *Store) masterLanePosition(ctx context.Context, txHash *chainhash.Hash) (uint64, error) {
-	if !s.LanePositionsOn() {
+	if !s.laneShadow() && !s.LanePositionsOn() {
 		return lane.None, nil
 	}
 

@@ -2683,7 +2683,8 @@ func TestPagesTakeTheMastersLanePosition(t *testing.T) {
 	t.Cleanup(deferFn)
 
 	position := lane.Pack(203, 11)
-	store.SetLanePositionSource(tests.NewScriptedLanePositions(position))
+	source := tests.NewScriptedLanePositions(position)
+	store.SetLanePositionSource(source)
 	t.Cleanup(func() { store.SetLanePositionSource(nil) })
 
 	requireCreating := func(t *testing.T, tx *bt.Tx) {
@@ -2708,24 +2709,32 @@ func TestPagesTakeTheMastersLanePosition(t *testing.T) {
 		}
 	}
 
-	t.Run("a finalize whose master read fails", func(t *testing.T) {
-		tx := laneParent(t, 41, 10)
-		md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
-		require.NoError(t, err)
+	// A pruner that runs as a process of its own finalizes too, and its store has no source.
+	for seed, name := range map[uint32]string{41: "with a source", 141: "with no source"} {
+		t.Run("a finalize whose master read fails, "+name, func(t *testing.T) {
+			tx := laneParent(t, seed, 10)
+			md, err := store.Create(ctx, tx, 100, utxo.WithCreating(true), utxo.WithLanePosition(position))
+			require.NoError(t, err)
 
-		store.FailMasterRead()
-		t.Cleanup(store.RestoreMasterRead)
+			if seed == 141 {
+				store.SetLanePositionSource(nil)
+				t.Cleanup(func() { store.SetLanePositionSource(source) })
+			}
 
-		for range 2 {
-			require.ErrorIs(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt), errors.ErrStorageError)
-			requireCreating(t, tx)
-		}
+			store.FailMasterRead()
+			t.Cleanup(store.RestoreMasterRead)
 
-		store.RestoreMasterRead()
+			for range 2 {
+				require.ErrorIs(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt), errors.ErrStorageError)
+				requireCreating(t, tx)
+			}
 
-		require.NoError(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt))
-		requireCleared(t, tx)
-	})
+			store.RestoreMasterRead()
+
+			require.NoError(t, store.FinalizeTransaction(ctx, tx, md.Attempt, md.Attempt))
+			requireCleared(t, tx)
+		})
+	}
 
 	// half stores a transaction of three records whose clear failed, so all keep creating: the
 	// state a duplicate create finishes. It takes position from the source.

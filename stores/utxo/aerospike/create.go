@@ -1223,9 +1223,9 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 
 	batches[0] = append(batches[0], aerospike.NewBin(fields.CreatedAt.String(), aerospike.NewIntegerValue(int(createdAt))))
 
-	// The lane position goes on the master record here. A page record gets it later, in the write
-	// that clears its creating bin (clearCreatingFlag, clearStuckRecord), and always the master's,
-	// so a page never holds another position. lane.None writes no bin,
+	// The lane position goes on the master record here. A page record gets the master's later, in the
+	// write that clears its creating bin (clearCreatingFlag, clearStuckRecord); the mined write's own
+	// clear gives it none. lane.None writes no bin,
 	// so a record created without one is identical to what it was before lane positions existed.
 	if lanePosition != lane.None {
 		batches[0] = append(batches[0], aerospike.NewBin(fields.LanePosition.String(), aerospike.NewIntegerValue(int(lane.ToSigned(lanePosition)))))
