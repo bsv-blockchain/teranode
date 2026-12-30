@@ -516,6 +516,8 @@ only where a row holds nothing, so a killed run is resumed by running it again w
 `--manifest`. The run then stops; a second run with the same `--manifest` audits the written store
 and records the segment complete.
 
+Every main-chain block except genesis whose lane map rows list no lane 254 position gets one before the segment is recorded complete, the position of its coinbase, which is its block ID, on both stores. A block whose mined step has not run is left, since that step writes its rows. Running the command again on a store already recorded complete adds the same rows and leaves the segment complete. Stop every teranode process first; `--dry-run` and `--count-only` add none.
+
 It converts only an Aerospike or utxoset UTXO store, so only those reach strict lane input. Do not
 switch a converted node to the SQL or pebble UTXO store. Pebble cannot write lane positions, so a
 converted node refuses it at startup. SQL starts, but does not support the lock block assembly's
