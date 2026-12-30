@@ -2300,6 +2300,7 @@ func TestAlreadyPresentWithOffChainSpendLeftUnspentMatches(t *testing.T) {
 
 	res := runOne(t, r)
 	require.Equal(t, OutcomeAlreadyPresent, res.Outcome, res.Detail)
+	require.Contains(t, res.Detail, "compared as unspent")
 	assertNoWrites(t, store)
 }
 

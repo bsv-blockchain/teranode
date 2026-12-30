@@ -427,7 +427,7 @@ Pass `--txids`, `--scan`, or both. The tool plans every parent first and prints 
 
 The command exits non-zero when any parent is not `repaired`, `planned` or `already present`.
 
-The scan cannot see a hole whose only child is already mined; that hole surfaces as a catch-up wedge naming the parent, which you pass with `--txids`. A parent the peer has itself pruned cannot be rebuilt by this tool.
+The scan cannot see a hole whose only child is already mined; that hole surfaces as a catch-up wedge naming the parent, which you pass with `--txids`. The tool can repair it only when each spender of the parent is held here or is mined on our chain. If the spender is mined only in the block that wedges the node, the parent is refused. A parent the peer has itself pruned cannot be rebuilt by this tool.
 
 An interrupt (Ctrl-C) stops the run between parents. A parent that is being written is rolled back, which can take up to the store batcher wait. A second interrupt kills the tool and can leave that parent half written. If a rollback fails, the detail column says `ROLLBACK FAILED`. A record left like that is not found by `--scan`, because the parent is present. Run the parent again with `--txids`: the tool compares it with the peer and reports `present but differs from peer`. The tool never changes a record that is already present, so such a record needs an operator decision before the parent can be repaired.
 
