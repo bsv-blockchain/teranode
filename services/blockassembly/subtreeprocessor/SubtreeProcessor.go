@@ -8641,17 +8641,6 @@ func (stp *SubtreeProcessor) processConflictingTransactions(ctx context.Context,
 	return losingTxHashesMap, conflictingSet, nil
 }
 
-// resetSubtreeState resets the current subtree state and returns the old state.
-//
-// For the in-memory currentTxMap path, we swap the active map with a
-// pre-allocated shadow rather than allocating a fresh one. The newly-active
-// (freshly-current) map is empty because moveForwardBlock's commit path
-// Clear()ed it after the previous block was processed, or it is cleared here
-// (or it was empty since constructor time). The just-deactivated map (now in
-// currentTxMapShadow) still holds the previous block's contents, which is
-// exactly what callers who captured a pointer before reset need to read from.
-// The shadow is Clear()ed at moveForwardBlock commit, or once the store requests
-// that hold it have read it. See swapCurrentTxMapBack for the rollback inverse.
 // newDiskTxMap builds one half of the disk-backed currentTxMap over the
 // configured txMapDirs. Each call creates its own generation of log files per disk,
 // named "<prefix>-disk<N>-<UnixNano>-<pid>", so halves never share storage.
@@ -8779,6 +8768,17 @@ func (stp *SubtreeProcessor) logRetiredDiskTxMapClose(retired *DiskTxMap, closeE
 	}
 }
 
+// resetSubtreeState resets the current subtree state and returns the old state.
+//
+// For the in-memory currentTxMap path, we swap the active map with a
+// pre-allocated shadow rather than allocating a fresh one. The newly-active
+// (freshly-current) map is empty because moveForwardBlock's commit path
+// Clear()ed it after the previous block was processed, or it is cleared here
+// (or it was empty since constructor time). The just-deactivated map (now in
+// currentTxMapShadow) still holds the previous block's contents, which is
+// exactly what callers who captured a pointer before reset need to read from.
+// The shadow is Clear()ed at moveForwardBlock commit, or once the store requests
+// that hold it have read it. See swapCurrentTxMapBack for the rollback inverse.
 func (stp *SubtreeProcessor) resetSubtreeState(createProperlySizedSubtrees bool) (err error) {
 	// Track whether the pool swap has already been performed in this call. If a
 	// later step fails (notably stp.newSubtree below) we must roll the swap back
@@ -9448,13 +9448,6 @@ func (stp *SubtreeProcessor) swapCurrentTxMapBack() {
 	stp.currentTxMap.(*SplitTxInpointsMap).readers.cancelEmpty()
 }
 
-// clearCurrentTxMapShadow empties the inactive half of the double-buffered
-// currentTxMap, leaving it ready to become "current" on the next reset. This is
-// the commit point: it must not run until the processor is done with the retired
-// half, because that half is what processRemainderTxHashes reads. Store
-// requests may still hold the half: the last of them empties it then, or the
-// next reset does. With the pool disabled (multi-block reorg) there is no
-// shadow to empty, and the retired disk maps are closed instead.
 // restoreCurrentTxMap puts back the map that was current before
 // resetSubtreeState ran, for the rollback paths that captured it.
 //
@@ -9481,6 +9474,13 @@ func (stp *SubtreeProcessor) restoreCurrentTxMap(original TxInpointsMap) {
 	stp.currentTxMap = original
 }
 
+// clearCurrentTxMapShadow empties the inactive half of the double-buffered
+// currentTxMap, leaving it ready to become "current" on the next reset. This is
+// the commit point: it must not run until the processor is done with the retired
+// half, because that half is what processRemainderTxHashes reads. Store
+// requests may still hold the half: the last of them empties it then, or the
+// next reset does. With the pool disabled (multi-block reorg) there is no
+// shadow to empty, and the retired disk maps are closed instead.
 func (stp *SubtreeProcessor) clearCurrentTxMapShadow() {
 	if stp.disableCurrentTxMapPool {
 		// Multi-block reorg: resetSubtreeState allocated a fresh map instead of

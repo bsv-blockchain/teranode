@@ -524,6 +524,39 @@ func TestTxMapReaders_TheProcessorWaitsForARunningEmpty(t *testing.T) {
 	}
 }
 
+// A last release that comes while the processor empties or takes back the map must not empty it
+// until the processor is done.
+func TestTxMapReaders_TheLastReleaseWaitsForTheProcessor(t *testing.T) {
+	r := &txMapReaders{}
+	hold := r.hold()
+	emptied, released := make(chan struct{}), make(chan struct{})
+
+	require.False(t, r.emptyWhenUnused(func(bool) { close(emptied) }))
+
+	r.op.Lock()
+
+	go func() {
+		hold.release()
+		close(released)
+	}()
+
+	select {
+	case <-emptied:
+		// no unlock first: a release that did not wait may have unlocked op already
+		t.Fatal("the last release emptied the map while the processor held it")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	r.op.Unlock()
+	<-released
+
+	select {
+	case <-emptied:
+	default:
+		t.Error("the last release did not empty the map")
+	}
+}
+
 // Releases from storage workers race the processor's moves; run with -race.
 func TestTxMapReaders_ReleasesRaceBlockMoves(t *testing.T) {
 	for _, disk := range []bool{false, true} {
