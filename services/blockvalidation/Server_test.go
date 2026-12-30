@@ -2699,7 +2699,7 @@ func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutCo
 		cancel()
 
 		select {
-		case <-done:
+		case _ = <-done:
 		case <-time.After(10 * time.Second):
 			t.Error("Start did not return after its context was cancelled")
 		}

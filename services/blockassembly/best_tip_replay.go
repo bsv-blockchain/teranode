@@ -184,13 +184,14 @@ func (b *BlockAssembler) followBestTipChanges(ctx context.Context) bool {
 		// rebuilt the pool on its target, so giving the history up leaves the pool as it
 		// was before the replay existed. When it rotated the tx map and then failed
 		// (bestTipResetIncomplete), the pool may be partial: the flag stays set, so every
-		// later pass retries the reset's reload, and candidates are built from what the
-		// pool holds until one succeeds.
+		// later pass retries the reset's reload. The history's hold on candidates is dropped
+		// either way. While the pool is not loaded (unminedPoolOut) candidates stay
+		// coinbase-only, until a reload succeeds.
 		if b.bestTipResetReplayPending.Load() {
 			if b.bestTipResetIncomplete.Load() {
-				b.logger.Errorf("[BlockAssembler] replay failed %d times in a row, giving up the history a reset left pending so mining candidates are built again from a pool the reset may have left partial, retrying its reload on every pass: %v", failures, err)
+				b.logger.Errorf("[BlockAssembler] replay failed %d times in a row, giving up the history a reset left pending so candidates are no longer held for it, the reset did not finish so its reload is retried on every pass, and candidates stay coinbase-only while the pool is not loaded: %v", failures, err)
 			} else {
-				b.logger.Errorf("[BlockAssembler] replay failed %d times in a row, giving up the history a reset left pending so mining candidates are built again: %v", failures, err)
+				b.logger.Errorf("[BlockAssembler] replay failed %d times in a row, giving up the history a reset left pending so candidates are no longer held for it: %v", failures, err)
 			}
 
 			prometheusBlockAssemblyProcessingStuck.WithLabelValues("best_tip_reset_replay_abandoned").Inc()
@@ -892,8 +893,8 @@ func (b *BlockAssembler) reloadAfterSkippedForkMark(ctx context.Context, beforeR
 
 	// The reset marks tip history pending when the replay position is known, which keeps mining
 	// candidates empty until a replay passes it. It stays on block assembly's own tip, so it
-	// leaves no history behind, also when its reload fails: bestTipResetIncomplete then has it
-	// retried.
+	// leaves no history to replay, also when its reload fails: bestTipResetIncomplete then has it
+	// retried, and candidates are coinbase-only until a reload succeeds.
 	wasPending := b.bestTipResetReplayPending.Load()
 	err := b.resetToBlockAndRecord(ctx, tip, height, true)
 	b.bestTipResetReplayPending.Store(wasPending)
@@ -1431,9 +1432,10 @@ func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) 
 				return read, err
 			}
 
-			// The history was given up after this reset kept failing, and candidates are
-			// built from the pool as it is. A failed retry must not hold them empty again or
-			// stop the replay; the next pass retries.
+			// The history was given up after this reset kept failing, so it no longer holds
+			// candidates. A failed retry must not hold them for it again or stop the replay; the
+			// pool is out of them meanwhile if the reload did not succeed (unminedPoolOut), and the
+			// next pass retries.
 			b.bestTipResetReplayPending.Store(false)
 			prometheusBlockAssemblyProcessingStuck.WithLabelValues("best_tip_reset_reload").Inc()
 			b.logger.Errorf("[BlockAssembler] retry of a reset that did not finish its reload failed, the pool may be partial, retrying on the next pass: %v", err)
@@ -1537,7 +1539,8 @@ func (b *BlockAssembler) replayBestTipChanges(ctx context.Context) (int, error) 
 }
 
 // retryIncompleteReset runs again a reset that rotated the tx map and then failed, on block
-// assembly's current tip, or to the best tip when that tip is invalid now.
+// assembly's current tip, or to the best tip when that tip is invalid now or not worth waiting for
+// (laneReloadNeedsNewTarget).
 func (b *BlockAssembler) retryIncompleteReset(ctx context.Context) error {
 	tip, height := b.CurrentBlock()
 	if tip == nil {
@@ -1553,7 +1556,14 @@ func (b *BlockAssembler) retryIncompleteReset(ctx context.Context) error {
 		return b.resetAndRecord(ctx, true)
 	}
 
-	return b.resetToBlockAndRecord(ctx, tip, height, true)
+	err = b.resetToBlockAndRecord(ctx, tip, height, true)
+	if laneReloadNeedsNewTarget(err) {
+		b.logger.Warnf("[BlockAssembler] the lane index cannot judge block assembly's tip %s, so the reset is retried on the best tip: %v", tip.Hash(), err)
+
+		return b.resetAndRecord(ctx, true)
+	}
+
+	return err
 }
 
 // applyBestTipChange moves block assembly to one block the replay read. last says the block is

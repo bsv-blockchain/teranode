@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -21,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,6 +34,63 @@ type laneWindowClient struct {
 	cap    *lane.Cap
 	ids    []uint32
 	capErr error
+	// onBestChain answers whether the block asked about is on the best chain; nil answers true.
+	onBestChain func(ctx context.Context) (bool, error)
+	// asked collects the hashes of the blocks whose header was asked for, when not nil.
+	asked *[]chainhash.Hash
+	// best is the best block header and its height, when not nil.
+	best       *model.BlockHeader
+	bestHeight uint32
+}
+
+func (c laneWindowClient) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.asked != nil {
+		*c.asked = append(*c.asked, *hash)
+	}
+
+	if c.best != nil {
+		return c.best, &model.BlockHeaderMeta{ID: 1, Height: c.bestHeight}, nil
+	}
+
+	return nil, &model.BlockHeaderMeta{ID: 1}, nil
+}
+
+// GetBlockLocator and GetBlockHeaders give a reset onto best, the block assembler's own block, no
+// blocks to move.
+func (c laneWindowClient) GetBlockLocator(ctx context.Context, hash *chainhash.Hash, height uint32) ([]*chainhash.Hash, error) {
+	if c.best == nil {
+		return c.ClientI.GetBlockLocator(ctx, hash, height)
+	}
+
+	return []*chainhash.Hash{c.best.Hash()}, nil
+}
+
+func (c laneWindowClient) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if c.best == nil {
+		return c.ClientI.GetBlockHeaders(ctx, hash, count)
+	}
+
+	if count == 0 {
+		return nil, nil, nil
+	}
+
+	return []*model.BlockHeader{c.best}, []*model.BlockHeaderMeta{{ID: 1, Height: c.bestHeight}}, nil
+}
+
+func (c laneWindowClient) CheckBlockIsInCurrentChain(ctx context.Context, _ []uint32) (bool, error) {
+	if c.onBestChain == nil {
+		return true, nil
+	}
+
+	return c.onBestChain(ctx)
+}
+
+func (c laneWindowClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.best == nil {
+		return c.ClientI.GetBestBlockHeader(ctx)
+	}
+
+	return c.best, &model.BlockHeaderMeta{Height: c.bestHeight}, nil
 }
 
 func (c laneWindowClient) LaneCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
@@ -205,6 +265,28 @@ func laneWindowRows(t *testing.T, h uint32, takes map[uint32]map[uint8][]uint64)
 	return rows
 }
 
+// laneWindowIndexWithoutRows is laneWindowIndex's main-chain blocks 900 to 1010 with the rows of block
+// height missing, its mined step unfinished.
+func laneWindowIndexWithoutRows(t *testing.T, height uint32) *lane.Index {
+	t.Helper()
+
+	idx := lane.NewIndex(lanetest.Depth)
+
+	for h := uint32(900); h <= 1010; h++ {
+		var rows []lane.MapRow
+
+		if h != height {
+			rows = laneWindowRows(t, h, nil)
+		}
+
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), RowsPending: h == height}, rows))
+	}
+
+	require.NoError(t, idx.SetTip(laneTestHash(1010)))
+
+	return idx
+}
+
 // installLaneWindowIndex makes idx the process's lane index and the reload's view of it the real
 // one, so the reload's own checks of the index run.
 func installLaneWindowIndex(t *testing.T, idx *lane.Index, real func(uint32, map[uint32]bool) *lane.ChainView) {
@@ -253,13 +335,47 @@ func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height 
 	view := laneReloadIndexView
 	wait, poll := laneRestartViewWait, laneReloadPoll
 
-	laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
-	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
+	check := laneReloadChainCheckWait
 
-	t.Cleanup(func() { laneReloadIndexView, laneRestartViewWait, laneReloadPoll = view, wait, poll })
+	laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
+	laneRestartViewWait, laneReloadPoll, laneReloadChainCheckWait = 50*time.Millisecond, 10*time.Millisecond, 5*time.Millisecond
+
+	t.Cleanup(func() {
+		laneReloadIndexView, laneRestartViewWait, laneReloadPoll, laneReloadChainCheckWait = view, wait, poll, check
+	})
 
 	return ba, store
 }
+
+// candidateTxHashes is the transactions of a candidate's subtrees in block order, without the coinbase
+// placeholder.
+func candidateTxHashes(subtrees []*subtree.Subtree) []chainhash.Hash {
+	hashes := []chainhash.Hash{}
+
+	for _, st := range subtrees {
+		for _, node := range st.Nodes {
+			if !node.Hash.IsEqual(subtree.CoinbasePlaceholderHash) {
+				hashes = append(hashes, node.Hash)
+			}
+		}
+	}
+
+	return hashes
+}
+
+// laneWindowChain makes ba's blockchain client answer whether the reload target is on the best chain
+// with onBestChain, and returns the hashes it is asked about.
+func laneWindowChain(ba *BlockAssembler, onBestChain func(ctx context.Context) (bool, error)) *[]chainhash.Hash {
+	asked := &[]chainhash.Hash{}
+
+	client := ba.blockchainClient.(laneWindowClient)
+	client.onBestChain, client.asked = onBestChain, asked
+	ba.blockchainClient = client
+
+	return asked
+}
+
+func laneWindowOffTheChain(context.Context) (bool, error) { return false, nil }
 
 func laneWindowLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 	t.Helper()
@@ -657,19 +773,28 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// Block assembly was down while the chain moved past the lane depth, so the lane index's floor
-// anchor (910) is above its saved tip and can never judge that tip's chain: the start leaves the load
-// at once to a reset onto the current tip, whether the index still holds the tip block or not.
-func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
+// A reload target not worth waiting for fails at once, so the start leaves the load to a
+// reset onto the current tip: it is at or below the floor anchor, or it is off the best chain and the
+// index has no complete view of its chain.
+func TestLaneWindowReloadAtStartCannotJudgeTheTarget(t *testing.T) {
+	const belowAnchor = "cannot be judged against the lane index's floor anchor at 910"
+
+	const offChain = "is not on the best chain"
+
 	for _, tc := range []struct {
 		name         string
 		from, target uint32
 		ids          []uint32
+		// offChain makes the chain check say the target left the best chain.
+		offChain bool
+		want     string
 	}{
-		{name: "a target the index holds", from: 880, target: 905, ids: laneWindowIDs(880, 905)},
-		{name: "a target below the index's start", from: 890, target: 885, ids: laneWindowIDs(880, 885)},
-		{name: "a fork the index does not hold", from: 880, target: 905, ids: append(laneWindowIDs(880, 904), 99_999)},
-		{name: "a fork at the anchor's height", from: 880, target: 910, ids: append(laneWindowIDs(880, 909), 99_999)},
+		{name: "a target the index holds", from: 880, target: 905, ids: laneWindowIDs(880, 905), want: belowAnchor},
+		{name: "a target below the index's start", from: 890, target: 885, ids: laneWindowIDs(880, 885), want: belowAnchor},
+		{name: "a fork the index does not hold", from: 880, target: 905, ids: append(laneWindowIDs(880, 904), 99_999), want: belowAnchor},
+		{name: "a fork at the anchor's height", from: 880, target: 910, ids: append(laneWindowIDs(880, 909), 99_999), want: belowAnchor},
+		{name: "a target off the best chain that the index does not hold", from: 900, target: 1005, ids: append(laneWindowIDs(900, 1004), 99_999), offChain: true, want: offChain},
+		{name: "a target off the best chain above the index's tip", from: 900, target: 1020, ids: laneWindowIDs(900, 1020), offChain: true, want: offChain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := laneWindowIndex(t, tc.from, nil)
@@ -680,13 +805,23 @@ func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
 			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 			laneRestartViewWait = time.Minute
 
+			var asked *[]chainhash.Hash
+			if tc.offChain {
+				asked = laneWindowChain(ba, laneWindowOffTheChain)
+			}
+
 			store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
 
 			start := time.Now()
-			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), "cannot be judged against the lane index's floor anchor at 910", "a reset's reload fails, for its retry")
+			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), true), tc.want, "a reset's reload fails, for its retry")
 			require.NoError(t, ba.loadUnminedAtStart(t.Context()))
 			require.Less(t, time.Since(start), 10*time.Second, "neither waits out the index")
 			require.Nil(t, store.window.Wants, "the window is not read")
+
+			if tc.offChain {
+				target, _ := ba.CurrentBlock()
+				require.Equal(t, []chainhash.Hash{*target.Hash(), *target.Hash()}, *asked, "each load asks about block assembly's current block, once")
+			}
 
 			require.True(t, ba.unminedReloadPending.Load(), "the load is left to a reset onto the current tip")
 			require.True(t, ba.retryFailedUnminedReload(), "at the first tick")
@@ -701,6 +836,171 @@ func TestLaneWindowReloadAtStartBelowTheFloorAnchor(t *testing.T) {
 			}
 		})
 	}
+
+	// The check runs on each look at the index, so a target that leaves the best chain after the wait
+	// began ends it then.
+	t.Run("a target that leaves the best chain during the wait", func(t *testing.T) {
+		idx := laneWindowIndex(t, 900, nil)
+
+		ba, store := setupLaneWindowReload(t, false, idx, 1005, append(laneWindowIDs(900, 1004), 99_999))
+		laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
+		laneRestartViewWait = time.Minute
+
+		answers := 0
+		laneWindowChain(ba, func(context.Context) (bool, error) {
+			answers++
+
+			return answers < 2, nil
+		})
+
+		start := time.Now()
+		require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), offChain)
+		require.Equal(t, 2, answers)
+		require.Less(t, time.Since(start), 10*time.Second)
+		require.Nil(t, store.window.Wants, "the window is not read")
+	})
+
+	// Each question has its own bound, shorter than the wait's, so one that never answers does not keep
+	// the reload from the index once it holds the target.
+	t.Run("a chain check that never answers while the index catches up", func(t *testing.T) {
+		ba, _ := setupLaneWindowReload(t, false, laneWindowIndex(t, 900, nil), 1005, laneWindowIDs(900, 1005))
+		held := laneReloadIndexView
+		laneRestartViewWait = 10 * time.Second
+
+		looks := 0
+		laneReloadIndexView = func(height uint32, ids map[uint32]bool) *lane.ChainView {
+			if looks++; looks == 1 {
+				return nil
+			}
+
+			return held(height, ids)
+		}
+
+		laneReloadChainCheckWait = 200 * time.Millisecond
+		asked := 0
+
+		laneWindowChain(ba, func(ctx context.Context) (bool, error) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok, "the question has its own deadline")
+			require.LessOrEqual(t, time.Until(deadline), laneReloadChainCheckWait)
+
+			asked++
+			<-ctx.Done()
+
+			return false, ctx.Err()
+		})
+
+		start := time.Now()
+		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.Positive(t, asked)
+		require.Less(t, time.Since(start), 5*time.Second, "a guard against a hang")
+	})
+
+	// An index that holds the target but lacks the rows of a cap block gives no complete view, so the
+	// question is asked: a target off the best chain ends the wait at once.
+	t.Run("a target off the best chain that the index holds without every row", func(t *testing.T) {
+		ba, store := setupLaneWindowReload(t, false, laneWindowIndexWithoutRows(t, 1000), 1005, laneWindowIDs(900, 1005))
+		laneRestartViewWait = time.Minute
+		laneWindowChain(ba, laneWindowOffTheChain)
+
+		start := time.Now()
+		require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), offChain)
+		require.Less(t, time.Since(start), 10*time.Second)
+		require.Nil(t, store.window.Wants, "the window is not read")
+	})
+
+	// A view the index gives is used as it is, on the best chain or off it, with no question asked.
+	t.Run("a target off the best chain that the index holds", func(t *testing.T) {
+		idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
+
+		ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+		asked := laneWindowChain(ba, laneWindowOffTheChain)
+
+		p := chainhash.HashH([]byte("window-parent"))
+		unmined := store.add(t, p, 1, lane.Pack(1, 30), false, nil)
+		mined := store.add(t, p, 2, lane.Pack(1, 20), false, nil)
+
+		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.Empty(t, *asked)
+
+		pool := ba.subtreeProcessor.GetCurrentTxMap()
+		require.True(t, pool.Exists(unmined))
+		require.False(t, pool.Exists(mined))
+	})
+
+	// The best chain moves back to the saved tip between the check and the reset the start left the
+	// load to. That reset's target is the block assembly already stands on, and it still reloads.
+	// Until then a child of an unloaded transaction can arrive, and no candidate may carry it alone.
+	t.Run("the best chain returns to the saved tip before the reset", func(t *testing.T) {
+		initPrometheusMetrics()
+
+		idx := laneWindowIndex(t, 900, nil)
+
+		ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+		ba.heartbeatInterval = time.Hour
+		held := laneReloadIndexView
+		ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		ba.SetSkipWaitForPendingBlocks(true)
+		laneRestartViewWait = time.Minute
+
+		savedTip, _ := ba.CurrentBlock()
+		client := ba.blockchainClient.(laneWindowClient)
+		client.best, client.bestHeight = savedTip, 1005
+		ba.blockchainClient = client
+
+		// The processor is parked on the saved tip, as a start after a saved state leaves it.
+		ba.subtreeProcessor.InitCurrentBlockHeader(savedTip)
+
+		var onChain atomic.Bool
+
+		laneWindowChain(ba, func(context.Context) (bool, error) { return onChain.Load(), nil })
+		laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
+
+		unmined := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(1, 30), false, nil)
+		child := store.add(t, unmined, 2, lane.Pack(1, 31), false, func(r *utxo.LaneWindowRecord) {
+			r.ParentLanePositions = []uint64{lane.Pack(1, 30)}
+		})
+
+		reloadFailures := testutil.ToFloat64(prometheusBlockAssemblyProcessingStuck.WithLabelValues("unmined_reload"))
+
+		require.NoError(t, ba.Start(t.Context()))
+		t.Cleanup(func() { ba.subtreeProcessor.Stop(context.Background()) })
+		require.True(t, ba.unminedReloadPending.Load(), "the start left the load to a reset")
+		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined))
+		require.Equal(t, reloadFailures+1, testutil.ToFloat64(prometheusBlockAssemblyProcessingStuck.WithLabelValues("unmined_reload")))
+		require.Eventually(t, func() bool { return ba.GetCurrentRunningState() == StateRunning }, 10*time.Second, 10*time.Millisecond)
+
+		// The child arrives the way the propagation service delivers it, its parent not loaded.
+		record := store.records[len(store.records)-1]
+
+		require.Equal(t, subtreeprocessor.Admitted, ba.AddTxBatchBounded(
+			[]subtree.Node{*record.Tx.Node}, []*subtree.TxInpoints{record.Tx.TxInpoints}, false, nil))
+		require.Eventually(t, func() bool { return ba.subtreeProcessor.GetCurrentTxMap().Exists(child) }, 10*time.Second, 10*time.Millisecond)
+
+		candidate, subtrees, err := ba.GetMiningCandidate(t.Context())
+		require.NoError(t, err)
+		require.Zero(t, candidate.NumTxs, "a candidate with the child and not its parent is not a valid block")
+		require.Empty(t, candidate.SubtreeHashes)
+		require.Empty(t, subtrees)
+
+		// The chain and the index hold the saved tip again.
+		onChain.Store(true)
+
+		laneReloadIndexView = held
+
+		require.True(t, ba.retryFailedUnminedReload(), "at the first tick")
+		require.Eventually(t, func() bool {
+			return !ba.unminedReloadPending.Load() && !ba.unminedPoolOut() && ba.subtreeProcessor.GetCurrentTxMap().Exists(unmined)
+		}, 30*time.Second, 50*time.Millisecond, "the reset onto the block assembly already stands on loads the unmined transactions")
+
+		// Candidates stay coinbase-only until the reset has returned, which is just after its reload.
+		require.Eventually(t, func() bool {
+			_, subtrees, err = ba.GetMiningCandidate(t.Context())
+
+			return err == nil && len(subtrees) > 0
+		}, 30*time.Second, 50*time.Millisecond, "the candidate carries the pool once the reset ended")
+		require.Equal(t, []chainhash.Hash{unmined, child}, candidateTxHashes(subtrees), "the parent comes before its child")
+	})
 
 	t.Run("Start hands the load over", func(t *testing.T) {
 		idx := laneWindowIndex(t, 880, nil)
@@ -801,21 +1101,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 
 	// rowless is an index of blocks 900 to 1010 with no rows for block missing, its mined step unfinished.
 	rowless := func(missing uint32) func(*testing.T) *lane.Index {
-		return func(t *testing.T) *lane.Index {
-			idx := lane.NewIndex(lanetest.Depth)
-			for h := uint32(900); h <= 1010; h++ {
-				var rows []lane.MapRow
-				if h != missing {
-					rows = laneWindowRows(t, h, nil)
-				}
-
-				require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), RowsPending: h == missing}, rows))
-			}
-
-			require.NoError(t, idx.SetTip(laneTestHash(1010)))
-
-			return idx
-		}
+		return func(t *testing.T) *lane.Index { return laneWindowIndexWithoutRows(t, missing) }
 	}
 
 	for _, tc := range []struct {
@@ -827,6 +1113,10 @@ func TestLaneWindowReloadFails(t *testing.T) {
 		add    func(t *testing.T, s *laneWindowStore)
 		noView bool
 		noRead bool
+		// checkWait, when set, is laneReloadChainCheckWait, and the load must end well inside it.
+		checkWait time.Duration
+		// onBestChain answers the chain check, for the target the index does not hold; nil is on the best chain.
+		onBestChain func(ctx context.Context) (bool, error)
 		// capErr fails the cap read at lanes, where the cap only counts.
 		capErr error
 		// edit changes the block assembler's settings.
@@ -931,6 +1221,31 @@ func TestLaneWindowReloadFails(t *testing.T) {
 			noRead: true,
 			want:   "did not reach the reload target",
 		},
+		{
+			// A failed question never ends the wait: the target is still waited for.
+			name:        "an index that does not hold the target, and a chain check that errors",
+			index:       func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
+			height:      1005,
+			noView:      true,
+			noRead:      true,
+			onBestChain: func(context.Context) (bool, error) { return false, errors.NewServiceError("blockchain unavailable") },
+			want:        "did not reach the reload target",
+		},
+		{
+			name:   "an index that does not hold the target, and a chain check that never answers",
+			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
+			height: 1005,
+			noView: true,
+			noRead: true,
+			onBestChain: func(ctx context.Context) (bool, error) {
+				<-ctx.Done()
+
+				return false, ctx.Err()
+			},
+			// Each question is cut off by the wait's end, not by its own bound.
+			checkWait: time.Minute,
+			want:      "did not reach the reload target",
+		},
 	} {
 		for _, diskSort := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/in memory", true: "/disk sort"}[diskSort], func(t *testing.T) {
@@ -944,6 +1259,10 @@ func TestLaneWindowReloadFails(t *testing.T) {
 				ba, store := setupLaneWindowReload(t, diskSort, idx, tc.height, ids)
 				if tc.noView {
 					laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
+				}
+
+				if tc.onBestChain != nil {
+					laneWindowChain(ba, tc.onBestChain)
 				}
 
 				if tc.capErr != nil {
@@ -965,8 +1284,17 @@ func TestLaneWindowReloadFails(t *testing.T) {
 					tc.edit(ba)
 				}
 
+				if tc.checkWait != 0 {
+					laneReloadChainCheckWait = tc.checkWait
+				}
+
+				start := time.Now()
 				err := ba.loadUnminedTransactions(t.Context(), false)
 				require.ErrorContains(t, err, tc.want)
+
+				if tc.checkWait != 0 {
+					require.Less(t, time.Since(start), 10*time.Second, "the wait's end cuts the question off")
+				}
 
 				if tc.noRead {
 					require.Nil(t, store.window.Wants, "the window is not read")

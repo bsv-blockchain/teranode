@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 )
 
 // defaultUndecidedExcludeAfter is how long an unmined transaction's input check can go unanswered
@@ -201,6 +203,25 @@ func (b *BlockAssembler) checkUnminedTxInputsRetrying(ctx context.Context, txHas
 	}
 }
 
+// unminedPoolOut reports that the unmined transactions are not in the subtrees: a reload failed,
+// or a start left it to a later reset, and no reload has succeeded since. It reads pendingReloadHeld,
+// which noteFailedUnminedReload sets and every successful reload clears. It does not read
+// unminedReloadPending, which stays set after a reload that succeeded without validating inputs
+// while a validating retry is still owed, when the pool is back.
+func (b *BlockAssembler) unminedPoolOut() bool {
+	return b.pendingReloadHeld.Load()
+}
+
+// emptyCandidateWithoutPool is the mining candidate while unminedPoolOut, or while a reset ran
+// during the read of the template data: a coinbase-only template on the given tip. A transaction
+// taken in since the pool went out can spend one that is not loaded, and a template that held it
+// without its parent would not be a valid block.
+func (b *BlockAssembler) emptyCandidateWithoutPool(ctx context.Context, header *model.BlockHeader, height uint32) (*model.MiningCandidate, []*subtree.Subtree, error) {
+	b.logger.Warnf("[GetMiningCandidate] the unmined transactions are not loaded, or a reset ran while the template was read, so a coinbase-only template on %s is returned", header.Hash())
+
+	return b.generateEmptyBlockCandidate(ctx, header, height)
+}
+
 // noteFailedUnminedReload records that the reload inside a reset failed, for
 // retryFailedUnminedReload. A retry still pending from a reset that validated inputs keeps
 // asking for validation, so a later failed reset that did not validate cannot drop it.
@@ -213,9 +234,12 @@ func (b *BlockAssembler) noteFailedUnminedReload(validateInputs bool) {
 	b.unminedReloadFailedAt.Store(time.Now().UnixNano())
 	b.unminedReloadPending.Store(true)
 
+	prometheusBlockAssemblyProcessingStuck.WithLabelValues("unmined_reload").Inc()
+
 	// The reset cleared the subtrees and the reload failed, so the held count would read near zero
 	// until the retry. Producers would fill the queue up to the limit and the retry would load the
-	// mempool on top of it. The hold ends when a reload succeeds, see clearPendingUnminedReload.
+	// mempool on top of it. Mining candidates are coinbase-only for as long (unminedPoolOut). The
+	// hold ends when a reload succeeds, see clearPendingUnminedReload.
 	if b.pendingReloadHeld.CompareAndSwap(false, true) {
 		b.subtreeProcessor.SetUnminedLoading(true)
 	}
@@ -224,8 +248,8 @@ func (b *BlockAssembler) noteFailedUnminedReload(validateInputs bool) {
 // clearPendingUnminedReload drops the retry a failed reload left, once a later reset has reloaded
 // the mempool. A reload that did not validate inputs leaves a retry that asked for validation in
 // place, so the validation the failed reset meant to do still happens. The hold on the held count
-// ends on every successful reload: the subtrees are full again, which is all the hold stood in
-// for, and a validating retry that stays pending runs its own reset with its own hold.
+// ends on every successful reload, and with it the coinbase-only candidates: the subtrees are full
+// again, and a validating retry that stays pending runs its own reset with its own hold.
 func (b *BlockAssembler) clearPendingUnminedReload(validatedInputs bool) {
 	if validatedInputs || !b.unminedReloadValidate.Load() {
 		b.unminedReloadPending.Store(false)
