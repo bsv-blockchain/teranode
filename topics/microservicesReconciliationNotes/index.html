@@ -9984,8 +9984,7 @@ constant as the real value.</p>
 every path that spends passes it.</p>
 <p>Nothing upstream is notified. The block assembly client is injected into the alert service
 (<code>services/alert/server.go:112</code>, stored at <code>services/alert/node.go:56-58</code>) and its only use in the
-package is the readiness check (<code>services/alert/server.go:164-165</code>) — <code>grep -rn
-"blockassemblyClient\." services/alert/*.go</code> finds no call in the alert-handling path at all. So a
+package is the readiness check (<code>services/alert/server.go:164-165</code>) — <code>grep -rn "blockassemblyClient\." services/alert/*.go</code> finds no call in the alert-handling path at all. So a
 transaction whose input has just been frozen remains in the pending set and can still be selected
 into a block; it is stopped when the spend is attempted. The coin stops immediately and the block
 that contains it may not, which is a gap an operator watching a brake being pulled will read as the
@@ -10111,8 +10110,7 @@ the shipped configuration. The one place <code>settings.conf</code> sets <code>h
 it is nested inside an encoded URL (<code>externalStore=file://${DATADIR}/external%3FhashPrefix=2</code>) for the
 UTXO store's external store, which is not a blob store and not in the Pruner's table. So for all five
 blob stores the Pruner's copy of the table decides where deletions land.</p>
-<p>Second, no test compares the two tables. <code>grep -rn defaultHashPrefix --include=*_test.go
-services/pruner/</code> finds nothing. The contract is the word "must" in a comment.</p>
+<p>Second, no test compares the two tables. <code>grep -rn defaultHashPrefix --include=*_test.go services/pruner/</code> finds nothing. The contract is the word "must" in a comment.</p>
 <p>The failure mode is silent, and the code already contains its own misdiagnosis. When every blob in a
 batch is absent, the Pruner logs:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>blob deletion: all %d blobs in batch were already missing from disk - verify the pruner pod has the correct volume mount for blob store(s)
@@ -10120,8 +10118,7 @@ batch is absent, the Pruner logs:</p>
 <p>(<code>services/pruner/blob_deletion_worker.go:204</code>.) A prefix disagreement between the writer and the
 deleter produces exactly that log line, and the sentence sends the operator to the volume mount. The
 thing to check is a table in a different package.</p>
-<p>There is a live example of the same path with two different minds on it: <code>blockpersister_store =
-${blockstore}</code> (<code>settings.conf:286</code>), so the persister's store and the block store are rooted at the
+<p>There is a live example of the same path with two different minds on it: <code>blockpersister_store = ${blockstore}</code> (<code>settings.conf:286</code>), so the persister's store and the block store are rooted at the
 same directory while the constructors give them opposite prefix signs, <code>+2</code> at
 <code>daemon/daemon_stores.go:637</code> and <code>-2</code> at <code>:583</code>. Two layouts in one tree is workable — the file types
 differ — but it means "which subdirectory holds this hash" has no single answer for that path, and the
@@ -10290,8 +10287,7 @@ selected by build tag:</p>
 </table>
 <p>The receiver chooses a bucket with that constant (<code>stores/txmetacache/improved_cache.go:386</code>,
 <code>stores/txmetacache/pointer_cache.go:276</code>). The v2 producer chooses a Kafka partition from the same
-constant — <code>bucket = xxhash(hash) % BucketsCount</code>, <code>partition = bucket / (BucketsCount /
-NumPartitions)</code> (<code>services/validator/Validator.go:2009</code>, <code>:2032-2034</code>) — and its own comment states
+constant — <code>bucket = xxhash(hash) % BucketsCount</code>, <code>partition = bucket / (BucketsCount / NumPartitions)</code> (<code>services/validator/Validator.go:2009</code>, <code>:2032-2034</code>) — and its own comment states
 the intent: "Each partition therefore owns a contiguous, disjoint range of receiver cache buckets"
 (<code>:1968-1971</code>).</p>
 <p>Nothing puts the constant on the wire and nothing checks that producer and receiver agree. A Validator

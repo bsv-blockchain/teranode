@@ -7619,8 +7619,7 @@
 <h3 id="postgresql-connection-pool-postgrespool">PostgreSQL Connection Pool (PostgresPool)<a class="headerlink" href="#postgresql-connection-pool-postgrespool" title="Permanent link">&para;</a></h3>
 <p>These settings override the <a href="../../global_settings/#postgresql-connection-pool">global Postgres pool settings</a>
 for the UTXO store only. Each is read directly (not through <code>PostgresPool</code>'s own struct tags, which only
-describe the opaque <code>utxostore_postgres_pool</code> field as a whole) via <code>getPostgresPoolSettings("utxostore",
-...)</code>, and all default to the zero value. The family is six numeric/duration settings plus <code>RetryEnabled</code> and five circuit breaker settings
+describe the opaque <code>utxostore_postgres_pool</code> field as a whole) via <code>getPostgresPoolSettings("utxostore", ...)</code>, and all default to the zero value. The family is six numeric/duration settings plus <code>RetryEnabled</code> and five circuit breaker settings
 (<code>utxostore_postgres_circuitBreakerEnabled</code>, <code>..._circuitBreakerFailureThreshold</code>, <code>..._circuitBreakerHalfOpenMax</code>,
 <code>..._circuitBreakerCooldown</code>, <code>..._circuitBreakerFailureWindow</code>; documented in the
 <a href="../../global_settings/#postgresql-connection-pool">global table</a>). <code>PostgresPool</code> stays <code>nil</code> only when

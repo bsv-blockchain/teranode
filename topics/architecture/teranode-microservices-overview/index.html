@@ -8164,8 +8164,7 @@ Teranode, not two &mdash; gRPC request/response, the Blockchain notification str
 </li>
 <li><strong>Use the Blockchain notification subscription</strong> when the event is a chain-state change
   that several services need to hear about &mdash; block added, block invalidated, reorg, FSM
-  transition. This is a gRPC <em>server-streaming</em> RPC, <code>rpc Subscribe (SubscribeRequest)
-  returns (stream Notification)</code> (<code>services/blockchain/blockchain_api/blockchain_api.proto</code>),
+  transition. This is a gRPC <em>server-streaming</em> RPC, <code>rpc Subscribe (SubscribeRequest) returns (stream Notification)</code> (<code>services/blockchain/blockchain_api/blockchain_api.proto</code>),
   and <code>SendNotification</code> on the Blockchain server broadcasts to all active subscribers
   without blocking on any of them. Seven services subscribe today: P2P, Block Assembly,
   Block Validation, Subtree Validation, Asset (main-chain cache), UTXO Persister and

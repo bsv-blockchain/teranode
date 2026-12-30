@@ -4309,6 +4309,28 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#re-seeding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Re-seeding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#finishing-a-seed-that-was-killed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Finishing a seed that was killed
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#checksum-verification" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7099,6 +7121,28 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#re-seeding" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Re-seeding
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#finishing-a-seed-that-was-killed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Finishing a seed that was killed
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#checksum-verification" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7317,27 +7361,51 @@
 </li>
 </ol>
 <h3 id="24-lane-positions-at-utxostore_lanemigrationshadow">2.4 Lane positions at <code>utxostore_laneMigration=shadow</code><a class="headerlink" href="#24-lane-positions-at-utxostore_lanemigrationshadow" title="Permanent link">&para;</a></h3>
-<p>At <code>off</code> the seeder writes no lane positions. At <code>shadow</code> it also:</p>
+<p>At <code>off</code> the seeder writes no lane positions. <code>lanes</code> needs an Aerospike or utxoset UTXO store, and the
+seeder does the same there as at <code>shadow</code>, so <code>shadow</code> below covers both. At <code>shadow</code> it also:</p>
 <ol>
+<li>Stores the headers first, before any UTXO work, on every engine, so a
+   failure in the header pass stops the run before a grant is taken or a
+   record is imported.</li>
 <li>Reads the UTXO file once more to count its records by block height. A
    snapshot is sorted by transaction ID, so this lets each block's records
-   take one run of positions.</li>
+   take one run of positions. A second coinbase record at one height is
+   refused. A compressed set with a checksum sidecar is checked against it
+   here, so a damaged set is refused before a grant is recorded.</li>
+<li>Creates the blocks height index (<code>idx_height</code>) if the blockchain store is
+   Postgres opened in seeder mode, which skips the indexes, then reads the ID
+   of the main chain's block at each height. It refuses a main chain that does
+   not hold the snapshot's tip, a height with no block, a block above genesis
+   with ID 0, and a coinbase record at a height whose block has ID 0.</li>
 <li>Takes one grant of positions from the blockchain store, sized to the
-   file's record count, and records it under the snapshot's tip hash. A
-   re-run of the same snapshot reuses it, so each record gets the same
-   position again. The grant is handed out at height 0 under the holder
+   file's records other than coinbases (at least one position), and records it
+   under the snapshot's tip hash. A re-run of the same snapshot reuses it, so
+   each record gets the same position again. A grant record from an older
+   build (version 1 or 2) is refused on every route, a plain re-run, <code>-force</code> and
+   <code>-recover-checkpoint</code> included. Wipe the UTXO store, the blockchain database and the block store, then run the seeder again without <code>-force</code>.
+   The block store holds the record of the old import, so it is wiped with the other two. The grant is handed out at height 0 under the holder
    <code>seeder@&lt;host&gt;</code>, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
    grants. A lane whose only grant is the seed's caps nothing, so the restart
    judges its records by its other rules. Once the lane has later grants, its
    cap grant applies to the seeded records as it does to any other record.</li>
-<li>Gives each record the next position of its height; coinbases take the
-   positions after every height.</li>
-<li>After the import and the header pass, and before the BlockAssembler
-   checkpoint, writes one seeded lane map row for each block that has a record
-   other than its coinbase in the snapshot. The row covers exactly those
-   records, so it leaves out the block's fully spent transactions, and a block
-   with no such record gets no row.</li>
+<li>Gives each record other than a coinbase the next position of its height in
+   the grant. A coinbase takes the coinbase lane position of its block (lane
+   254, at the block's ID), as a coinbase the node mines does.</li>
+<li>After the import, and before the BlockAssembler checkpoint, writes the rows
+   of every block of the main chain, in one call for each block: a seeded lane
+   map row in the seed's lane when the block has a record other than its
+   coinbase in the snapshot, which covers exactly those records and so leaves
+   out the block's fully spent transactions, and, for each block above
+   genesis, a seeded row for its coinbase in lane 254, whether or not the
+   snapshot holds the coinbase. Only genesis can be left without a row.</li>
+<li>After the last row, and before it records the rows as written, stores the
+   first lane floors at the anchor the lane depth below the snapshot's tip,
+   using the calculator the pruner uses, so a node's lane index starts from
+   them instead of walking the chain from genesis until the pruner stores its
+   own. A chain no taller than the lane depth stores none, a failed read,
+   calculation or insert only logs a warning and the seed completes, and a
+   cancelled run is not recorded as complete, so a re-run stores them.</li>
 </ol>
 <p>Taking a new grant needs a blockchain database that has never handed out a
 lane position. A re-run of the same snapshot reuses its recorded grant, and
@@ -7355,6 +7423,8 @@ position. At <code>shadow</code> a plain re-run of a completed seed, a done one 
 reads the snapshot's first records from the UTXO store, so the UTXO store must
 be up; at <code>off</code> such a re-run never opens it. On utxoset, run <code>teranode-cli prepare-lane-schema</code>
 first.</p>
+<p>Do not run <code>teranode-cli convert-lane-history</code> on a seeded store. The seeder has already written
+its rows, and the command cannot complete it, because the imported records name block 0.</p>
 <h2 id="3-data-model">3. Data Model<a class="headerlink" href="#3-data-model" title="Permanent link">&para;</a></h2>
 <p>The Seeder works with the following key data structures:</p>
 <ol>
@@ -7446,6 +7516,34 @@ first.</p>
 <li><code>-recover-checkpoint</code>: (Optional) Write the missing BlockAssembler checkpoint without importing anything, when <code>lastProcessed.dat</code> and the seeder's imported-tip record (<code>seederImportedTip.dat</code>) prove a completed import of this exact snapshot (same tip height and tip hash). Dangerous: both records live in the block store and say nothing about what the UTXO store currently holds, so never use it after wiping or recreating the UTXO store. If the records do not match the snapshot, the seeder refuses and writes nothing. Mutually exclusive with <code>-force</code>. Cannot be combined with <code>-skipUTXOs</code>.</li>
 <li><code>-skipChecksum</code>: (Optional) Skip checksum verification (see below). Only for callers that have already verified the files against their sidecars.</li>
 </ul>
+<h3 id="re-seeding">Re-seeding<a class="headerlink" href="#re-seeding" title="Permanent link">&para;</a></h3>
+<p>A plain run, with neither <code>-force</code> nor <code>-recover-checkpoint</code>, skips the import when both the block store and the blockchain database record a finished seed.
+It refuses when only one of them does, or when the block store records an import that stopped partway. That refusal comes before the header pass.
+A full re-seed wipes all three stores, because the block store holds the record of the earlier import (<code>lastProcessed.dat</code>).
+If the snapshot files are kept in the block store, move them out before the wipe.
+After a full wipe a plain run is the right one, and it is better than <code>-force</code>, because <code>-force</code> skips the check for an import that stopped partway.
+Use <code>-force</code> when the UTXO store was wiped and the block store was kept.</p>
+<h3 id="finishing-a-seed-that-was-killed">Finishing a seed that was killed<a class="headerlink" href="#finishing-a-seed-that-was-killed" title="Permanent link">&para;</a></h3>
+<p>On a first seed at <code>shadow</code> or <code>lanes</code>, a plain re-run refuses in both of these cases, and its error names the flag to use.</p>
+<table>
+<thead>
+<tr>
+<th>Killed during</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The import of a compressed UTXO set</td>
+<td>Wipe the UTXO store, keep the blockchain database and the block store, and re-run with <code>-force</code>.</td>
+</tr>
+<tr>
+<td>The lane rows, after the import finished</td>
+<td>Re-run with <code>-recover-checkpoint</code>. It writes the missing rows and the checkpoint without importing again. It refuses if the block store holds no record of the finished import. In that case re-run with <code>-force</code>, which imports again.</td>
+</tr>
+</tbody>
+</table>
+<p>Use <code>-recover-checkpoint</code> only if the UTXO store has not been wiped or changed since the seeder was killed. Otherwise wipe it and re-run with <code>-force</code>. Use the same snapshot too: recovery refuses one that holds a different number of records other than coinbases, but it looks up only the file's first few records in the store.</p>
 <h3 id="checksum-verification">Checksum verification<a class="headerlink" href="#checksum-verification" title="Permanent link">&para;</a></h3>
 <p>Before reading the headers file and/or the UTXO-set file, the seeder checks
 for a <code>&lt;file&gt;.sha256</code> checksum sidecar next to it — the same format the UTXO
@@ -7474,7 +7572,10 @@ reading them twice; the seeder logs a warning when it does.</p>
 still <code>&lt;hash&gt;.utxo-set.sha256</code> and covers the uncompressed bytes, but it is
 checked during the import rather than first, so the set is not decompressed an
 extra time before the import. Each import pass still decompresses it, which is
-twice at the default <code>utxostore_utxoBatchSize</code> of 128. A mismatch fails the seed before <code>lastProcessed.dat</code> is written. Records
+twice at the default <code>utxostore_utxoBatchSize</code> of 128. At <code>shadow</code> and <code>lanes</code>
+the counting read before the import also checks the sidecar, which adds one more
+hash of the set, and a mismatch there stops the seed before it stores a record. A
+mismatch found during the import fails the seed before <code>lastProcessed.dat</code> is written. Records
 stored by then may be corrupt, and a re-run keeps a record that already exists,
 so the seeder records in the block store that the import started
 (<code>seederImportIncomplete.dat</code>) and clears it once every pass has read the whole
@@ -7508,9 +7609,9 @@ mandatory; a missing sidecar always falls back to a warning.</p>
   URL does not set <code>fsyncMode</code> (default: <code>data</code>). See <code>cmd/seeder/README.md</code> for
   the durability trade-off of <code>none</code>.</li>
 <li><code>skipStore</code>: Boolean flag to skip storing UTXOs (for testing purposes); refused at
-  <code>utxostore_laneMigration=shadow</code>.</li>
+  <code>utxostore_laneMigration=shadow</code> and <code>lanes</code>.</li>
 <li><code>utxostore_laneMigration</code>: At <code>shadow</code> the seeder writes lane positions and rows
-  (see 2.4); <code>rows</code> and <code>lanes</code> are refused. At <code>off</code> an import is refused while the
+  (see 2.4), and at <code>lanes</code> too, on Aerospike and utxoset only; <code>rows</code> is refused. At <code>off</code> an import is refused while the
   newest historical lane conversion segment is complete; run
   <code>teranode-cli convert-lane-history --reopen --manifest &lt;path&gt;</code> first.</li>
 </ul>
