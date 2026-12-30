@@ -216,8 +216,11 @@ func TestInit_LoggedUTXOSetStoreAtLanesDropsTxBelowByTheLaneFloors(t *testing.T)
 	}, 30*time.Second, 10*time.Millisecond, "the floor worker stored lane 6's floor")
 
 	// The first pass records the floor the partition is judged at, and the second is past its wait.
+	// The floor's anchor is on the chain of the block the passes name.
+	tip := chain.sig(150)
+
 	for _, height := range []uint32{150, 100_000} {
-		_, err = server.prunerService.Prune(ctx, height, "")
+		_, err = server.prunerService.Prune(ctx, height, tip.blockHash.String())
 		require.NoError(t, err)
 	}
 

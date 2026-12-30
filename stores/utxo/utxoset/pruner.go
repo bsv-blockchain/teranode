@@ -123,6 +123,8 @@ func (journalPruner) Start(_ context.Context) {
 // (TxMinedPartitionBlocks), then rebuilds at most one bloated UTXO index.
 //
 // The height is the tip, not a retention-adjusted one, so the retention is applied here.
+// blockHashStr is that block, which at lanes a lane's floor must be on the chain of to judge a
+// tx_below partition.
 //
 // The steps do not gate each other. Each runs even when an earlier one failed; the errors are
 // logged, counted by step, and the first one is returned at the end. Deferring reclaim is the
@@ -141,7 +143,7 @@ func (journalPruner) Start(_ context.Context) {
 // Reporting either in that counter would put two different units in one metric, so dropped
 // partitions are counted in utxoset_prune_partitions_dropped_total and retired identity rows in
 // utxoset_prune_identities_retired_total instead.
-func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int64, error) {
+func (p journalPruner) Prune(ctx context.Context, height uint32, blockHashStr string) (int64, error) {
 	var first error
 
 	fail := func(step string, err error) {
@@ -240,7 +242,7 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	// logs its own line.
 	if p.store.stopsMinedWrites() {
 		started = time.Now()
-		_, err = p.store.dropBelowPartitions(ctx, height)
+		_, err = p.store.dropBelowPartitions(ctx, height, blockHashStr)
 		timed("below", started)
 
 		if err != nil {

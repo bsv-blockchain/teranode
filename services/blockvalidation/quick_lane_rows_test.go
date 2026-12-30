@@ -1736,15 +1736,16 @@ func (f lanesQuickFixture) records(t *testing.T) map[chainhash.Hash][]uint64 {
 	return records
 }
 
-// recordedToken is the attempt token on record for the block.
-func (f lanesQuickFixture) recordedToken(t *testing.T) [16]byte {
+// recordedToken is the attempt token on record for the block, empty once two attempts have marked
+// it.
+func (f lanesQuickFixture) recordedToken(t *testing.T) []byte {
 	t.Helper()
 
 	var token []byte
 	require.NoError(t, f.db.QueryRow(context.Background(), `SELECT attempt FROM applied_block WHERE block_hash = $1`,
 		f.block.Hash()[:]).Scan(&token))
 
-	return [16]byte(token)
+	return token
 }
 
 // requireWrittenOnce asserts every transaction of the block has one record and one coin, and that
@@ -1827,7 +1828,7 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 			require.NoError(t, f.quickValidate(t, ctx, async))
 
 			f.requireLists(t, true, true)
-			require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t), "the lists found their own token on record")
+			require.Equal(t, f.rec.lists[0].attempt.Token[:], f.recordedToken(t), "the lists found their own token on record")
 			require.Zero(t, f.rec.positionReads)
 			f.requireWrittenOnce(t)
 		})
@@ -1855,7 +1856,7 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 			same := make([]bool, faults+1)
 			same[0] = true
 			f.requireLists(t, same...)
-			require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t))
+			require.Empty(t, f.recordedToken(t), "two attempts marked the block")
 
 			records := f.records(t)
 			for txid, positions := range first {
@@ -1882,7 +1883,8 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 		first := f.records(t)
 		require.Len(t, first, 256)
 
-		token := f.recordedToken(t)
+		token := f.rec.lists[0].attempt.Token
+		require.Equal(t, token[:], f.recordedToken(t))
 
 		require.NoError(t, f.store.(*utxoset.Store).Close(ctx))
 		f.clearFault(t)
@@ -1898,7 +1900,7 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 
 		require.Len(t, f.rec.lists, 1)
 		require.NotEqual(t, token, f.rec.lists[0].attempt.Token)
-		require.Equal(t, token, f.recordedToken(t))
+		require.Empty(t, f.recordedToken(t), "two attempts marked the block")
 
 		records := f.records(t)
 		for txid, positions := range first {
@@ -1916,7 +1918,7 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 		require.NoError(t, f.quickValidate(t, ctx, false))
 
 		f.requireLists(t, true, false, true)
-		require.Equal(t, f.rec.lists[0].attempt.Token, f.recordedToken(t))
+		require.Empty(t, f.recordedToken(t), "two attempts marked the block")
 		f.requireWrittenOnce(t)
 	})
 
@@ -1930,7 +1932,7 @@ func TestQuickValidationAtLanesSendsABlockAttempt(t *testing.T) {
 		first := f.records(t)
 		require.Len(t, first, 3, "the first list committed")
 
-		token := f.recordedToken(t)
+		token := f.rec.lists[0].attempt.Token
 
 		f.clearFault(t)
 		f.rec.lists = nil
@@ -2009,9 +2011,24 @@ WHEN (NEW.txid = '\x%x'::bytea) EXECUTE FUNCTION quick_hold()`, f.txs[0].TxIDCha
 		_, _, err := f.blockChainStore.StoreBlock(ctx, sibling, "")
 		require.NoError(t, err)
 
+		// And one it leaves behind, with another timestamp, which anchors the first floor.
+		orphan := quickLaneChainBlock(t, f.bv.settings.ChainCfgParams.GenesisHash, 1, &model.Block{TransactionCount: 1})
+		orphan.Header.Timestamp++
+
+		for ok := false; !ok; orphan.Header.Nonce++ {
+			if ok, _, _ = orphan.Header.HasMetTargetDifficulty(); ok {
+				break
+			}
+		}
+
+		_, _, err = f.blockChainStore.StoreBlock(ctx, orphan, "")
+		require.NoError(t, err)
+
 		late, err := f.client.LaneLateRows(ctx)
 		require.NoError(t, err)
-		require.NoError(t, f.client.InsertLaneFloors(ctx, sibling.Hash(), late, []lane.Floor{{Lane: 7, Position: 40_000_000}}))
+
+		floors := []lane.Floor{{Lane: 7, Position: 40_000_000}}
+		require.NoError(t, f.client.InsertLaneFloors(ctx, orphan.Hash(), late, floors))
 
 		store := f.store.(*utxoset.Store)
 		store.SetLaneFloorSource(f.client)
@@ -2019,12 +2036,26 @@ WHEN (NEW.txid = '\x%x'::bytea) EXECUTE FUNCTION quick_hold()`, f.txs[0].TxIDCha
 		pruner, err := store.GetPrunerService()
 		require.NoError(t, err)
 
-		for _, height := range []uint32{100, 100_000} {
-			_, err = pruner.Prune(ctx, height, "")
-			require.NoError(t, err)
+		prune := func(tip *model.Block, heights ...uint32) {
+			for _, height := range heights {
+				_, err := pruner.Prune(ctx, height, tip.Hash().String())
+				require.NoError(t, err)
+			}
 		}
 
-		require.Zero(t, f.count(t, `SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relname ~ '^tx_below_l7_p'`), "the partition dropped")
+		partitions := `SELECT count(*) FROM pg_class WHERE relkind = 'r' AND relname ~ '^tx_below_l7_p'`
+
+		prune(sibling, 100, 100_000)
+		require.Equal(t, 1, f.count(t, partitions), "a floor anchored off the chain drops nothing")
+
+		child := quickLaneChainBlock(t, sibling.Hash(), 2, &model.Block{TransactionCount: 1})
+		_, _, err = f.blockChainStore.StoreBlock(ctx, child, "")
+		require.NoError(t, err)
+		require.NoError(t, f.client.InsertLaneFloors(ctx, child.Hash(), late, floors))
+
+		prune(child, 200_000, 300_000)
+
+		require.Zero(t, f.count(t, partitions), "the partition dropped")
 
 		coins := f.count(t, `SELECT count(*) FROM utxo`)
 

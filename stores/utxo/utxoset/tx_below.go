@@ -69,30 +69,53 @@ CREATE TABLE IF NOT EXISTS tx_below_state (
 );
 ALTER TABLE applied_block ADD COLUMN IF NOT EXISTS attempt BYTEA`, widthsLockTimeout.Milliseconds(), partitionLockKey1, partitionLockKey2("tx_below"))
 
+// belowPresentSQL reports whether everything belowSchemaSQL creates is there, by schemaHas's rule.
+const belowPresentSQL = `
+SELECT (SELECT count(*) FROM information_schema.tables
+         WHERE table_schema = current_schema()
+           AND table_name IN ('tx_below', 'tx_below_partition', 'tx_below_lane', 'tx_below_state')) = 4
+   AND EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name = 'applied_block'
+                  AND column_name = 'attempt')`
+
 // belowRecordWidthSQL records the partition width the first time, and belowWidthSQL reads the one
-// recorded, which never changes.
-const belowRecordWidthSQL = `INSERT INTO tx_below_state (id, width) VALUES (0, $1) ON CONFLICT (id) DO NOTHING`
+// recorded, which never changes. The width is written into the text, so the insert goes in one
+// message with belowSchemaSQL.
+const belowRecordWidthSQL = `INSERT INTO tx_below_state (id, width) VALUES (0, %d) ON CONFLICT (id) DO NOTHING`
 
 const belowWidthSQL = `SELECT width FROM tx_below_state WHERE id = 0`
 
-// openBelow creates tx_below and its tables if absent and reads the database's partition width.
+// openBelow creates tx_below and its tables if absent and reads the database's partition width. A
+// database that has them and the width is only read: the DDL locks applied_block against every write.
 func (s *Store) openBelow(ctx context.Context) error {
-	if _, err := s.pool.Exec(ctx, belowSchemaSQL); err != nil {
-		return errors.NewStorageError("[utxoset] create the tx_below schema", err)
-	}
-
-	width := belowWidthFor(s.settings.GetUtxoStoreBlockHeightRetention())
-	if belowPartitionWidth != 0 {
-		width = belowPartitionWidth
-	}
-
-	if _, err := s.pool.Exec(ctx, belowRecordWidthSQL, int64(width)); err != nil { //nolint:gosec // at most belowWidthMax
-		return errors.NewStorageError("[utxoset] record the tx_below partition width", err)
+	var present bool
+	if err := s.pool.QueryRow(ctx, belowPresentSQL).Scan(&present); err != nil {
+		return errors.NewStorageError("[utxoset] look for the tx_below schema", err)
 	}
 
 	var recorded int64
-	if err := s.pool.QueryRow(ctx, belowWidthSQL).Scan(&recorded); err != nil {
-		return errors.NewStorageError("[utxoset] read the tx_below partition width", err)
+
+	if present {
+		err := s.pool.QueryRow(ctx, belowWidthSQL).Scan(&recorded)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return errors.NewStorageError("[utxoset] read the tx_below partition width", err)
+		}
+	}
+
+	if recorded == 0 {
+		width := belowWidthFor(s.settings.GetUtxoStoreBlockHeightRetention())
+		if belowPartitionWidth != 0 {
+			width = belowPartitionWidth
+		}
+
+		// One message is one transaction, so belowSchemaSQL's lock timeout covers the insert.
+		if _, err := s.pool.Exec(ctx, belowSchemaSQL+";\n"+fmt.Sprintf(belowRecordWidthSQL, width)); err != nil {
+			return errors.NewStorageError("[utxoset] create the tx_below schema", err)
+		}
+
+		if err := s.pool.QueryRow(ctx, belowWidthSQL).Scan(&recorded); err != nil {
+			return errors.NewStorageError("[utxoset] read the tx_below partition width", err)
+		}
 	}
 
 	s.belowWidth = uint64(recorded) //nolint:gosec // the schema holds it above zero
@@ -190,15 +213,17 @@ func (s *Store) forgetBelowPartitions(positions []uint64) {
 
 // belowMarkSQL is the netted write's first probe at lanes: identityHeldSQL's read, with the block
 // attempt recorded in applied_block in the same round trip. It returns the refused height, the
-// attempt the block's row holds (NULL when the height is refused and no row is written) and the
-// txids that have an identity row. The conflict action changes nothing; it makes RETURNING give the
-// row on record.
+// attempt the block's row holds (NULL when the height is refused and no row is written, or the row
+// holds none) and the txids that have an identity row. A recorded token other than this one is set
+// to the empty value, which no token equals, so both attempts look from then on. An equal or NULL
+// one is kept.
 const belowMarkSQL = `
 WITH state AS (SELECT refused_height FROM tx_below_state WHERE id = 0),
 mark AS (
   INSERT INTO applied_block (height, block_hash, chunk_size, chunk_count, attempt)
   SELECT $3::integer, $4::bytea, 0, 0, $5::bytea FROM state WHERE $3::integer > state.refused_height
-  ON CONFLICT (block_hash) DO UPDATE SET height = applied_block.height
+  ON CONFLICT (block_hash) DO UPDATE SET attempt = CASE WHEN applied_block.attempt <> excluded.attempt
+                                                        THEN ''::bytea ELSE applied_block.attempt END
   RETURNING attempt
 )
 SELECT state.refused_height,
@@ -208,9 +233,10 @@ SELECT state.refused_height,
   FROM state`
 
 // markBelowAttempt records the list's attempt at its block and reads which of its transactions
-// have identity rows. look is true when the block is on record under another attempt's token, so an
-// earlier write may hold some of the transactions in tx_below. A block at or below the refused
-// height, which a drop raises before it detaches its partition, is refused.
+// have identity rows. look is true when the block is on record without this attempt's token, another
+// attempt's or the empty value of two attempts, so another write may hold some of the transactions
+// in tx_below. A block at or below the refused height, which a drop raises before it detaches its
+// partition, is refused.
 func (s *Store) markBelowAttempt(ctx context.Context, list *utxo.SpendAndCreateMultiList,
 	height uint32) (held map[chainhash.Hash]bool, look bool, err error) {
 	attempt := list.Options.BlockAttempt
@@ -246,6 +272,40 @@ func (s *Store) markBelowAttempt(ctx context.Context, list *utxo.SpendAndCreateM
 	}
 
 	return held, !bytes.Equal(recorded, attempt.Token[:]), nil
+}
+
+// belowProbeSQL is identityHeldSQL's read with, in the same statement, whether the block's row still
+// holds this attempt's token.
+const belowProbeSQL = `
+SELECT COALESCE((SELECT a.attempt = $4::bytea FROM applied_block a WHERE a.block_hash = $3::bytea), false),
+       ARRAY(SELECT t.txid FROM unnest($1::smallint[], $2::bytea[]) AS t(leaf, txid)
+              WHERE EXISTS (SELECT 1 FROM tx_ident i WHERE i.leaf = t.leaf AND i.txid = t.txid OFFSET 0))`
+
+// belowProbe reads which of txids have identity rows, and whether the block's row still holds the
+// attempt's token. false means another attempt has marked the block, or the row is gone.
+func (s *Store) belowProbe(ctx context.Context, q querier, txids []chainhash.Hash,
+	attempt *utxo.BlockAttempt) (held map[chainhash.Hash]bool, ours bool, err error) {
+	leaves := make([]int16, len(txids))
+	ids := make([][]byte, len(txids))
+
+	for i := range txids {
+		leaves[i] = LeafFor(txids[i][:])
+		ids[i] = txids[i][:]
+	}
+
+	var found [][]byte
+
+	if err := q.QueryRow(ctx, belowProbeSQL, leaves, ids, attempt.BlockHash[:], attempt.Token[:]).Scan(&ours, &found); err != nil {
+		return nil, false, errors.NewStorageError("[utxoset][SpendAndCreateMulti] identity probe", err)
+	}
+
+	held = make(map[chainhash.Hash]bool, len(found))
+
+	for _, id := range found {
+		held[chainhash.Hash(id)] = true
+	}
+
+	return held, ours, nil
 }
 
 // belowHeldSQL is identityHeldSQL for the transactions the first probe did not find, with the

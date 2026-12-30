@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -705,6 +707,99 @@ func TestBelowRetryWritesOnlyWhatIsMissing(t *testing.T) {
 				require.Equal(t, first[i], after[i], "tx %d keeps its first position", i)
 				require.NotNil(t, r.Meta, "tx %d", i)
 				require.Equal(t, first[i][0], r.Meta.LanePosition, "tx %d reports its first position", i)
+			}
+		})
+	}
+}
+
+// An attempt held while another writes the whole list writes nothing twice, the chained transaction
+// included, and answers that the other's records exist. Two processes write one block in a restart.
+func TestBelowAttemptOvertakenByAnotherWritesNothingTwice(t *testing.T) {
+	const height = 900
+
+	for _, tc := range []struct {
+		name string
+		// chunkTxs is the transactions per chunk, 0 for the default, and held the list position
+		// whose chunk the first attempt waits to start. first is what that attempt then answers.
+		chunkTxs, held int
+		first          []utxo.SpendAndCreateMultiStatus
+	}{
+		{name: "held before any chunk", first: []utxo.SpendAndCreateMultiStatus{utxo.MultiTxExisted, utxo.MultiTxExisted}},
+		{name: "held before the chained transaction's chunk", chunkTxs: 1, held: 1,
+			first: []utxo.SpendAndCreateMultiStatus{utxo.MultiTxCreated, utxo.MultiTxExisted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withNettedBelowChunkTxs(t, tc.chunkTxs)
+
+			s, ctx, _ := newBelowStore(t, 16, func(ts *settings.Settings) { ts.UtxoStore.SkipTxBodyBelowCheckpoint = true })
+
+			root := mkTx(t, 1, 50_000)
+			_, err := s.Create(ctx, root, height-1)
+			require.NoError(t, err)
+
+			parent := childOf(t, root, 0)
+			parent.AddOutput(&bt.Output{Satoshis: 1, LockingScript: parent.Outputs[0].LockingScript})
+			// Every input of chained is an output of the list.
+			txs := []*bt.Tx{parent, childOf(t, parent, 0)}
+
+			var arrived atomic.Bool
+
+			held, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseOnce)
+
+			nettedBelowHold = func(chunk []int) {
+				if slices.Contains(chunk, tc.held) && arrived.CompareAndSwap(false, true) {
+					close(held)
+					<-release
+				}
+			}
+
+			t.Cleanup(func() { nettedBelowHold = nil })
+
+			type outcome struct {
+				results []utxo.SpendAndCreateMultiResult
+				err     error
+			}
+
+			done := make(chan outcome, 1)
+
+			go func() {
+				results, err := s.SpendAndCreateMulti(ctx, outpointOnly(txs), height, belowOptions(height, 1)...)
+				done <- outcome{results, err}
+			}()
+
+			<-held
+
+			// The chunks before the held one commit first.
+			require.Eventually(t, func() bool {
+				for i := range tc.held {
+					if len(belowRecords(t, s, ctx, txs)[i]) != 1 {
+						return false
+					}
+				}
+
+				return true
+			}, 30*time.Second, 10*time.Millisecond)
+
+			second, err := s.SpendAndCreateMulti(ctx, outpointOnly(txs), height, belowOptions(height, 2)...)
+			require.NoError(t, err)
+
+			releaseOnce()
+
+			first := <-done
+			require.NoError(t, first.err)
+
+			records := requireNetBelow(t, s, ctx, []*bt.Tx{root}, txs, height)
+
+			for i, r := range first.results {
+				require.Equal(t, tc.first[i], r.Status, "tx %d: %v", i, r.Err)
+
+				if r.Status == utxo.MultiTxExisted {
+					require.Equal(t, utxo.MultiTxCreated, second[i].Status, "tx %d was written by the second attempt", i)
+					require.NotNil(t, r.Meta, "tx %d", i)
+					require.Equal(t, records[i][0], r.Meta.LanePosition, "tx %d reports the position on record", i)
+				}
 			}
 		})
 	}

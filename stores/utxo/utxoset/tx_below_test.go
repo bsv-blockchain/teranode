@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -710,21 +711,58 @@ func TestLanesReadsRecordsFromBeforeTheSwitch(t *testing.T) {
 
 }
 
-// A lanes store that opens while another holds the schema's lock gives up, rather than waiting for it
-// for ever.
+// A lanes store whose width is not recorded yet gives up when another holds the schema's lock or the
+// width's row, rather than waiting for it for ever.
 func TestLanesOpenBoundsItsSchemaLockWait(t *testing.T) {
-	s, ctx, _ := newBelowStore(t, 8)
+	for name, hold := range map[string]string{
+		"the schema's lock held":         fmt.Sprintf(`SELECT pg_advisory_xact_lock(%d, %d)`, partitionLockKey1, partitionLockKey2("tx_below")),
+		"the width's row being inserted": `INSERT INTO tx_below_state (id, width) VALUES (0, 8)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, _ := newBelowStore(t, 8)
 
-	holder, err := s.pool.Begin(ctx)
-	require.NoError(t, err)
+			_, err := s.pool.Exec(ctx, `DELETE FROM tx_below_state`)
+			require.NoError(t, err)
 
-	defer func() { _ = holder.Rollback(ctx) }()
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
 
-	_, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2("tx_below"))
-	require.NoError(t, err)
+			defer func() { _ = holder.Rollback(ctx) }()
 
-	bounded, cancel := context.WithTimeout(ctx, widthsLockTimeout+15*time.Second)
-	defer cancel()
+			_, err = holder.Exec(ctx, hold)
+			require.NoError(t, err)
 
-	require.ErrorContains(t, s.openBelow(bounded), "SQLSTATE 55P03")
+			bounded, cancel := context.WithTimeout(ctx, widthsLockTimeout+15*time.Second)
+			defer cancel()
+
+			require.ErrorContains(t, s.openBelow(bounded), "SQLSTATE 55P03")
+		})
+	}
+}
+
+// Once its schema and width are there a lanes store opens with no DDL and no insert, so a running
+// pass or write does not hold it up.
+func TestLanesReopenWaitsOnNothing(t *testing.T) {
+	for name, hold := range map[string]string{
+		"an update of the state row": `UPDATE tx_below_state SET refused_height = refused_height`,
+		"a block's row being written": `INSERT INTO applied_block (height, block_hash, chunk_size, chunk_count)
+			VALUES (1, sha256('open'::bytea), 0, 0)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, _ := newBelowStore(t, 8)
+			holder, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			defer func() { _ = holder.Rollback(ctx) }()
+
+			_, err = holder.Exec(ctx, hold)
+			require.NoError(t, err)
+
+			bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			require.NoError(t, s.openBelow(bounded))
+			require.Equal(t, belowWidthFor(s.settings.GetUtxoStoreBlockHeightRetention()), s.belowWidth, "the recorded width")
+		})
+	}
 }

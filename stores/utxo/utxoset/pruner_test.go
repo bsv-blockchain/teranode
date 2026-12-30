@@ -594,10 +594,11 @@ func TestReclaimStanding(t *testing.T) {
 
 // The prune step series as the package's init left them, before any test has run a pass. This
 // file's init runs after metrics.go's, which sorts first.
-var stepErrorSeriesAtStart, stepSecondsSeriesAtStart, stampSkipSeriesAtStart int
+var stepErrorSeriesAtStart, stepSecondsSeriesAtStart, stampSkipSeriesAtStart, droppedSeriesAtStart int
 
 func init() {
 	stampSkipSeriesAtStart = testutil.CollectAndCount(stampDrainsSkipped)
+	droppedSeriesAtStart = testutil.CollectAndCount(partitionsDropped)
 	stepErrorSeriesAtStart = testutil.CollectAndCount(pruneStepErrors)
 	stepSecondsSeriesAtStart = testutil.CollectAndCount(pruneStepSeconds)
 }
@@ -605,7 +606,7 @@ func init() {
 // Each labelled reclaim counter exports every label value at zero before its first event, so the
 // dashboard's increase() sees that event once a scrape has seen the zero; a series born at one hides it.
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
-	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
+	require.Equal(t, 5, droppedSeriesAtStart, "tx_body, spend_journal, conflict_children, tx_mined and tx_below")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)
 	require.Equal(t, 8, stepErrorSeriesAtStart, "the range-ahead step, the five reclaim steps, the statistics refresh and the horizon read")
 	require.Equal(t, 8, stepSecondsSeriesAtStart, "the range-ahead step, the five reclaim steps, the statistics refresh and the horizon read")

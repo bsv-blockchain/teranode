@@ -5,29 +5,45 @@ import (
 	"fmt"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
-// belowFloorSource is a lane floor source a test sets, counting its calls.
+// belowFloorSource is a lane floor source a test sets, counting its calls. Every anchor is on the
+// asked block's chain unless offChain names it.
 type belowFloorSource struct {
-	floors []lane.StoredFloor
-	calls  int
+	floors   []lane.StoredFloor
+	calls    int
+	offChain map[uint32]bool
+	askedOf  []chainhash.Hash
+	err      error
 }
+
+func (f *belowFloorSource) CheckBlockIsAncestorOfBlock(_ context.Context, ids []uint32, hash *chainhash.Hash) (bool, error) {
+	f.askedOf = append(f.askedOf, *hash)
+
+	return !f.offChain[ids[0]], nil
+}
+
+// belowPassHash is the block a fixture's prune pass runs for.
+var belowPassHash = chainhash.HashH([]byte("the pass's block"))
 
 func (f *belowFloorSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
 	f.calls++
 
-	return f.floors, nil
+	return f.floors, f.err
 }
 
 func floorAt(t *testing.T, l uint8, position uint64, anchor uint32, listed ...uint64) lane.StoredFloor {
@@ -58,6 +74,10 @@ type belowDrop struct {
 	source *belowSource
 	floors *belowFloorSource
 	pass   func(height uint32) error
+	// prune is pass for a block hash of the caller's.
+	prune func(height uint32, blockHash string) error
+	// droppedBefore is the tx_below drop count the fixture started at.
+	droppedBefore float64
 }
 
 func newBelowDrop(t *testing.T) *belowDrop {
@@ -91,10 +111,14 @@ func newBelowDrop(t *testing.T) *belowDrop {
 
 	t.Cleanup(func() { belowDropFault, s.dropHook = nil, nil })
 
-	return &belowDrop{s: s, ctx: ctx, source: source, floors: floors, pass: func(height uint32) error {
-		_, err := svc.Prune(ctx, height, "")
+	prune := func(height uint32, blockHash string) error {
+		_, err := svc.Prune(ctx, height, blockHash)
 		return err
-	}}
+	}
+
+	return &belowDrop{s: s, ctx: ctx, source: source, floors: floors, prune: prune,
+		pass:          func(height uint32) error { return prune(height, belowPassHash.String()) },
+		droppedBefore: testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_below"))}
 }
 
 // closed reports whether tx_below_l5_p0 carries the constraint that refuses every row.
@@ -134,6 +158,7 @@ func (d *belowDrop) requireDropped(t *testing.T) {
 	t.Helper()
 
 	require.False(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+	require.InDelta(t, d.droppedBefore+1, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_below")), 0, "one drop counted")
 
 	var (
 		dropped                                 int64
@@ -169,23 +194,34 @@ func (d *belowDrop) requireDropped(t *testing.T) {
 // Each rule alone keeps a partition, and lifting it lets the partition go.
 func TestBelowPartitionDropRules(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		floor   func(t *testing.T) lane.StoredFloor
-		early   uint32
-		dropped bool
+		name     string
+		floor    func(t *testing.T) lane.StoredFloor
+		early    uint32
+		dropped  bool
+		offChain map[uint32]bool
+		// held says a row holds the partition back after its wait.
+		held bool
 	}{
 		{name: "every rule met", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 8, belowAnchor) }, dropped: true},
 		{name: "the floor short of the last row", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 4, belowAnchor) }},
 		{name: "no floor for the lane", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 6, 8, belowAnchor) }},
 		{name: "the wait not passed", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 8, belowAnchor) }, early: 1},
-		{name: "a listed position with a row", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 8, belowAnchor, 4, 6) }},
+		{name: "a listed position with a row", held: true,
+			floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 8, belowAnchor, 4, 6) }},
 		{name: "listed positions with no row", floor: func(t *testing.T) lane.StoredFloor { return floorAt(t, 5, 8, belowAnchor, 5, 6, 7) },
 			dropped: true},
+		{name: "a floor anchored on an abandoned branch", offChain: map[uint32]bool{7: true}, floor: func(t *testing.T) lane.StoredFloor {
+			floor := floorAt(t, 5, 8, belowAnchor)
+			floor.AnchorBlockID = 7
+
+			return floor
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newBelowDrop(t)
 			wait := d.s.belowDropWait()
 			d.floors.floors = []lane.StoredFloor{tc.floor(t)}
+			d.floors.offChain = tc.offChain
 
 			require.NoError(t, d.pass(belowFirstPass))
 			require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"), "never dropped on the pass that first settles it")
@@ -195,6 +231,22 @@ func TestBelowPartitionDropRules(t *testing.T) {
 				d.requireDropped(t)
 				return
 			}
+
+			if tc.held {
+				var settledAt int
+				require.NoError(t, d.s.pool.QueryRow(d.ctx, `SELECT settled_at FROM tx_below_partition`).Scan(&settledAt))
+				require.Equal(t, int(belowFirstPass+wait), settledAt, "the wait runs again, so the next pass does not read it")
+			}
+
+			for _, hash := range d.floors.askedOf {
+				require.Equal(t, belowPassHash, hash, "the floors are checked against the pass's block")
+			}
+
+			var refused, marks int
+			require.NoError(t, d.s.pool.QueryRow(d.ctx, `SELECT (SELECT refused_height FROM tx_below_state),
+				(SELECT count(*) FROM tx_below_lane)`).Scan(&refused, &marks))
+			require.Zero(t, refused)
+			require.Zero(t, marks, "no dropped mark")
 
 			d.requireOpen(t)
 			// The row requireOpen wrote is listed by no floor below.
@@ -324,6 +376,367 @@ func TestBelowPartitionDropInterrupted(t *testing.T) {
 	}
 }
 
+// The drop of a detached table takes the lock a create of the partition takes, and leaves the table,
+// its record and the dropped mark while another holds it.
+func TestBelowPartitionDropWaitsForTheCreateLock(t *testing.T) {
+	d := newBelowDrop(t)
+	d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+	require.NoError(t, d.pass(belowFirstPass))
+
+	holder, err := d.s.pool.Begin(d.ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = holder.Rollback(d.ctx) }()
+
+	_, err = holder.Exec(d.ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2("tx_below_l5_p0"))
+	require.NoError(t, err)
+
+	require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
+	require.InDelta(t, d.droppedBefore, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_below")), 0, "no drop counted")
+
+	var (
+		detached       bool
+		records, marks int
+	)
+
+	require.NoError(t, d.s.pool.QueryRow(d.ctx, `SELECT (SELECT NOT relispartition FROM pg_class WHERE oid = 'tx_below_l5_p0'::regclass),
+		(SELECT count(*) FROM tx_below_partition), (SELECT count(*) FROM tx_below_lane)`).Scan(&detached, &records, &marks))
+	require.True(t, detached)
+	require.Equal(t, 1, records)
+	require.Zero(t, marks, "no dropped mark")
+
+	require.NoError(t, holder.Rollback(d.ctx))
+	require.NoError(t, d.pass(belowFirstPass+d.s.belowDropWait()))
+	d.requireDropped(t)
+}
+
+// One pass at a time runs on a database: a second store's pass waits, so it cannot reopen a
+// partition the first is about to detach. A wait that is cancelled leaves nothing locked.
+func TestBelowPassesRunOneAtATime(t *testing.T) {
+	passLocks := fmt.Sprintf(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = %d AND objid = %d
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`, belowPassLockKey1, belowPassLockKey2)
+
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{{name: "the second pass waits"}, {name: "the second pass is cancelled while it waits", cancel: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newBelowDrop(t)
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+			require.NoError(t, d.pass(belowFirstPass))
+
+			// Its floor rests inside the partition, so its pass would keep and reopen it.
+			peer := d.peer(t)
+			peer.SetLaneFloorSource(&belowFloorSource{floors: []lane.StoredFloor{floorAt(t, 5, 4, belowAnchor)}})
+
+			svc, err := peer.GetPrunerService()
+			require.NoError(t, err)
+
+			var arrived atomic.Bool
+
+			held, release := make(chan struct{}), make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseOnce)
+
+			belowDropFault = func(step, _ string) error {
+				if step == "detach" && arrived.CompareAndSwap(false, true) {
+					close(held)
+					<-release
+				}
+
+				return nil
+			}
+
+			height := belowFirstPass + d.s.belowDropWait()
+			first, second := make(chan error, 1), make(chan error, 1)
+
+			go func() { first <- d.pass(height) }()
+
+			<-held
+
+			ctx, cancel := context.WithCancel(d.ctx)
+			defer cancel()
+
+			go func() {
+				_, err := svc.Prune(ctx, height, belowPassHash.String())
+				second <- err
+			}()
+
+			select {
+			case err := <-second:
+				require.Failf(t, "the second pass did not wait", "error %v, partition closed %t", err, d.closed(t))
+			case <-time.After(2 * time.Second):
+			}
+
+			require.True(t, d.closed(t), "closed while the first pass holds it")
+
+			if tc.cancel {
+				cancel()
+				require.ErrorContains(t, <-second, "tx_below pass lock")
+			}
+
+			releaseOnce()
+			require.NoError(t, <-first)
+
+			if !tc.cancel {
+				require.NoError(t, <-second)
+			}
+
+			require.Eventually(t, func() bool {
+				var locks int
+
+				return d.s.pool.QueryRow(d.ctx, passLocks).Scan(&locks) == nil && locks == 0
+			}, 10*time.Second, 10*time.Millisecond, "nothing left locked")
+			d.requireDropped(t)
+		})
+	}
+}
+
+// A pass waiting for another's lock holds no snapshot, which a detach left pending would wait for
+// while the lock's holder waited for the detach.
+func TestBelowPassWaitsWithNoSnapshot(t *testing.T) {
+	d := newBelowDrop(t)
+	d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+	require.NoError(t, d.pass(belowFirstPass))
+
+	midDetach(func(t *testing.T, d *belowDrop) {
+		belowDropFault = func(step, _ string) error {
+			if step == "detach" {
+				return errors.NewProcessingError("killed")
+			}
+
+			return nil
+		}
+
+		require.ErrorContains(t, d.pass(belowFirstPass+d.s.belowDropWait()), "killed")
+
+		belowDropFault = nil
+	})(t, d)
+
+	holder, err := d.s.pool.Acquire(d.ctx)
+	require.NoError(t, err)
+
+	defer holder.Release()
+
+	_, err = holder.Exec(d.ctx, `SELECT pg_advisory_lock($1, $2)`, int32(belowPassLockKey1), int32(belowPassLockKey2))
+	require.NoError(t, err)
+
+	unlock := sync.OnceFunc(func() {
+		_, _ = holder.Exec(d.ctx, `SELECT pg_advisory_unlock($1, $2)`, int32(belowPassLockKey1), int32(belowPassLockKey2))
+	})
+	defer unlock()
+
+	done := make(chan error, 1)
+
+	go func() { done <- d.pass(belowFirstPass + d.s.belowDropWait()) }()
+
+	select {
+	case err := <-done:
+		require.Failf(t, "the pass did not wait", "error %v", err)
+	case <-time.After(time.Second):
+	}
+
+	ctx, cancel := context.WithTimeout(d.ctx, 10*time.Second)
+	defer cancel()
+
+	_, err = d.s.pool.Exec(ctx, `ALTER TABLE tx_below DETACH PARTITION tx_below_l5_p0 FINALIZE`)
+	require.NoError(t, err, "the holder's detach finishes while a pass waits")
+
+	unlock()
+	require.NoError(t, <-done)
+	d.requireDropped(t)
+}
+
+// A closed partition refuses writes, so a drop that stops on an error reopens it before the pass
+// fails.
+func TestBelowPartitionReopensOnAnError(t *testing.T) {
+	floorsFail := func(d *belowDrop) { d.floors.err = errors.NewServiceError("no floors") }
+
+	// leftClosed is a partition a pass closed and then stopped at.
+	leftClosed := func(t *testing.T, d *belowDrop) {
+		belowDropFault = func(step, _ string) error {
+			if step == "recheck" {
+				return errors.NewProcessingError("killed")
+			}
+
+			return nil
+		}
+
+		require.ErrorContains(t, d.pass(belowFirstPass+d.s.belowDropWait()), "killed")
+		require.True(t, d.closed(t))
+
+		belowDropFault = nil
+	}
+
+	refusalFails := func(t *testing.T, d *belowDrop) {
+		_, err := d.s.pool.Exec(d.ctx, `CREATE FUNCTION no_refusal() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE EXCEPTION 'no refusal'; END $$;
+			CREATE TRIGGER no_refusal BEFORE UPDATE ON tx_below_state FOR EACH ROW EXECUTE FUNCTION no_refusal()`)
+		require.NoError(t, err)
+	}
+
+	// laterClosed is a second partition of the lane, which starts closed. Position 9 is in it.
+	laterClosed := func(t *testing.T, d *belowDrop) {
+		require.NoError(t, d.write(t, d.s, 2, 9))
+
+		closed, err := d.s.closeBelow(d.ctx, belowPartition{lane: 5, part: 1})
+		require.NoError(t, err)
+		require.True(t, closed)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		arrange   func(t *testing.T, d *belowDrop)
+		wantError string
+		// later says a second partition is there, and crashed that the hook stops the pass, which
+		// leaves both closed.
+		later, crashed bool
+	}{
+		{name: "the refusal fails with a later partition closed", wantError: "partition tx_below_l5_p0", later: true,
+			arrange: func(t *testing.T, d *belowDrop) {
+				laterClosed(t, d)
+				refusalFails(t, d)
+			}},
+		{name: "a crash with a later partition closed", wantError: "killed", later: true, crashed: true,
+			arrange: func(t *testing.T, d *belowDrop) {
+				laterClosed(t, d)
+
+				belowDropFault = func(step, _ string) error {
+					if step == "detach" {
+						return errors.NewProcessingError("killed")
+					}
+
+					return nil
+				}
+			}},
+		{name: "the close fails with the partition closed", wantError: "already exists", arrange: func(t *testing.T, d *belowDrop) {
+			// The constraint is there when the close's ALTER runs, as after a COMMIT whose answer was lost.
+			belowDropFault = func(step, _ string) error {
+				if step == "close" {
+					closed, err := d.s.closeBelow(d.ctx, belowPartition{lane: 5})
+					require.NoError(t, err)
+					require.True(t, closed)
+				}
+
+				return nil
+			}
+		}},
+		{name: "the floors fail at the recheck", wantError: "no floors", arrange: func(_ *testing.T, d *belowDrop) {
+			belowDropFault = func(step, _ string) error {
+				if step == "recheck" {
+					floorsFail(d)
+				}
+
+				return nil
+			}
+		}},
+		{name: "the refusal of the blocks fails", wantError: "no refusal", arrange: refusalFails},
+		{name: "the floors fail with the partition found closed", wantError: "no floors", arrange: func(t *testing.T, d *belowDrop) {
+			leftClosed(t, d)
+			floorsFail(d)
+		}},
+		{name: "the judgement of the partition found closed fails", wantError: "bitmap is 1 bytes", arrange: func(t *testing.T, d *belowDrop) {
+			leftClosed(t, d)
+			d.floors.floors[0].Listed = []byte{0xff}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newBelowDrop(t)
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+			require.NoError(t, d.pass(belowFirstPass))
+
+			tc.arrange(t, d)
+
+			err := d.pass(belowFirstPass + d.s.belowDropWait())
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantError)
+
+			if tc.crashed {
+				require.True(t, d.closed(t))
+			} else {
+				d.requireOpen(t)
+			}
+
+			if tc.later {
+				var closed bool
+				require.NoError(t, d.s.pool.QueryRow(d.ctx,
+					`SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'tx_below_l5_p1_closed')`).Scan(&closed))
+				require.Equal(t, tc.crashed, closed, "the later partition is closed")
+
+				if !tc.crashed {
+					require.NoError(t, d.write(t, d.s, 3, 10))
+					require.Equal(t, "tx_below_l5_p1", d.partitionOf(t, 10))
+				}
+			}
+		})
+	}
+}
+
+// A reopen whose lock is busy tries again until its bound, and past the bound the pass fails.
+func TestBelowPartitionReopenWaitsForItsLock(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  time.Duration
+		bound time.Duration
+		fails bool
+	}{
+		{name: "a lock held briefly", held: 1500 * time.Millisecond, bound: 20 * time.Second},
+		{name: "a lock held past the bound", bound: 1500 * time.Millisecond, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := belowReopenTimeout
+			belowReopenTimeout = tc.bound
+			t.Cleanup(func() { belowReopenTimeout = old })
+
+			d := newBelowDrop(t)
+			d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 8, belowAnchor)}
+			require.NoError(t, d.pass(belowFirstPass))
+
+			reader, err := d.s.pool.Begin(d.ctx)
+			require.NoError(t, err)
+
+			released := make(chan struct{})
+			release := sync.OnceFunc(func() {
+				_ = reader.Rollback(d.ctx)
+				close(released)
+			})
+			t.Cleanup(release)
+
+			// The reader comes once the partition is closed, and the floor then short keeps it.
+			belowDropFault = func(step, _ string) error {
+				if step != "recheck" {
+					return nil
+				}
+
+				var n int
+				require.NoError(t, reader.QueryRow(d.ctx, `SELECT count(*) FROM tx_below_l5_p0`).Scan(&n))
+				d.floors.floors = []lane.StoredFloor{floorAt(t, 5, 4, belowAnchor)}
+
+				if tc.held > 0 {
+					time.AfterFunc(tc.held, release)
+				}
+
+				return nil
+			}
+
+			failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("below"))
+			err = d.pass(belowFirstPass + d.s.belowDropWait())
+
+			if tc.fails {
+				require.ErrorContains(t, err, "tx_below_l5_p0")
+				require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("below")))
+				require.True(t, d.closed(t))
+
+				return
+			}
+
+			require.NoError(t, err)
+			<-released
+			d.requireOpen(t)
+		})
+	}
+}
+
 // midDetach is before followed by the state a detach stopped part way through leaves.
 func midDetach(before func(t *testing.T, d *belowDrop)) func(t *testing.T, d *belowDrop) {
 	return func(t *testing.T, d *belowDrop) {
@@ -441,7 +854,7 @@ func TestBelowPartitionWidthAndDropWait(t *testing.T) {
 
 			floors := &belowFloorSource{}
 			s.SetLaneFloorSource(floors)
-			dropped, err := s.dropBelowPartitions(ctx, belowFirstPass)
+			dropped, err := s.dropBelowPartitions(ctx, belowFirstPass, belowPassHash.String())
 			require.NoError(t, err)
 			require.Zero(t, dropped)
 			require.Zero(t, floors.calls, "no floor is read while tx_below has no partition")
@@ -781,6 +1194,9 @@ func TestBelowFloorChangesBeforeTheRecheck(t *testing.T) {
 	}{
 		{name: "a lower floor from another branch", change: lowerFloor},
 		{name: "no floor for the lane", change: func(_ *testing.T, d *belowDrop) { d.floors.floors = nil }},
+		{name: "the floor's anchor no longer on the chain", change: func(_ *testing.T, d *belowDrop) {
+			d.floors.offChain = map[uint32]bool{0: true}
+		}},
 		{name: "the same position with a new listed exception that a row holds", change: func(t *testing.T, d *belowDrop) { d.floor(t, 6, 3) }},
 		{name: "killed between the close and the recheck, then a lower floor", change: lowerFloor, killed: true},
 	} {
@@ -827,7 +1243,7 @@ func TestBelowFloorChangesBeforeTheRecheck(t *testing.T) {
 				require.NoError(t, err)
 
 				d.pass = func(height uint32) error {
-					_, err := svc.Prune(d.ctx, height, "")
+					_, err := svc.Prune(d.ctx, height, belowPassHash.String())
 					return err
 				}
 
@@ -837,11 +1253,18 @@ func TestBelowFloorChangesBeforeTheRecheck(t *testing.T) {
 			require.NoError(t, d.pass(height))
 			require.True(t, rechecked, "the drop reached its recheck")
 			d.requireStanding(t)
+
+			var refused, marks int
+			require.NoError(t, d.s.pool.QueryRow(d.ctx, `SELECT (SELECT refused_height FROM tx_below_state),
+				(SELECT count(*) FROM tx_below_lane)`).Scan(&refused, &marks))
+			require.Zero(t, refused)
+			require.Zero(t, marks, "no dropped mark")
 			require.Equal(t, 4, d.rows(t))
 
 			// Judged from the start: the wait runs again from the next pass that finds the floor
 			// inside the partition.
 			belowDropFault = nil
+			d.floors.offChain = nil
 			scans := d.scans("", nil)
 			d.floor(t, 6)
 
@@ -1131,9 +1554,18 @@ func TestBelowReturnedPositionsOfADroppedPartition(t *testing.T) {
 	}
 }
 
-// A lanes store with no lane floor source can drop no partition, and each pass says so.
+// A lanes store whose pass names no block, or that has no lane floor source, can drop no partition,
+// and each such pass says so.
 func TestBelowPruneWithNoFloorSource(t *testing.T) {
 	d := newBelowDrop(t)
+
+	for _, hash := range []string{"", "not a hash"} {
+		require.ErrorIs(t, d.prune(belowFirstPass, hash), errors.ErrProcessing, "hash %q", hash)
+	}
+
+	require.True(t, tableExists(t, d.s, d.ctx, "tx_below_l5_p0"))
+	require.Zero(t, d.floors.calls, "nothing is judged without the pass's block")
+
 	d.s.SetLaneFloorSource(nil)
 
 	for range 2 {
@@ -1179,7 +1611,7 @@ func TestBelowKilledAndReopened(t *testing.T) {
 
 		d.s = s
 		d.pass = func(height uint32) error {
-			_, err := svc.Prune(d.ctx, height, "")
+			_, err := svc.Prune(d.ctx, height, belowPassHash.String())
 			return err
 		}
 	}

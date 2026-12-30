@@ -483,7 +483,8 @@ type BlockAttempt struct {
 // list of that attempt. utxoset needs it for a list below the checkpoint at
 // utxostore_laneMigration lanes: a list whose token is not the one on record for the block looks
 // for each transaction before writing it, and a list with the token on record does not, unless
-// tx_mined partitions from before the switch to lanes remain.
+// tx_mined partitions from before the switch to lanes remain or another attempt marks the block
+// while it writes.
 func WithBlockAttempt(blockHash chainhash.Hash, token [16]byte) CreateOption {
 	return func(o *CreateOptions) {
 		o.BlockAttempt = &BlockAttempt{BlockHash: blockHash, Token: token}

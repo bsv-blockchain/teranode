@@ -181,7 +181,7 @@ func init() {
 		pruneStepErrors.WithLabelValues(step)
 	}
 
-	for _, table := range []string{"tx_body", "spend_journal", "conflict_children", "tx_mined"} {
+	for _, table := range []string{"tx_body", "spend_journal", "conflict_children", "tx_mined", "tx_below"} {
 		partitionsDropped.WithLabelValues(table)
 	}
 

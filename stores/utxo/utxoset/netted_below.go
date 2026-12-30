@@ -173,6 +173,11 @@ func sizedBatches(rows []int, size func(int) int64, maxRows int, maxBytes int64)
 // chunk there, as a crash would. nil in production.
 var nettedBelowFault func(chunk []int) error
 
+// nettedBelowHold is a test hook called before each chunk of the below-checkpoint netted write
+// opens its database transaction, with the list positions of the chunk's transactions. nil in
+// production.
+var nettedBelowHold func(chunk []int)
+
 const (
 	nettedBelowMinChunk = 32
 	nettedBelowMaxChunk = 256
@@ -612,6 +617,10 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	// Outputs the list spends are never coins.
 	_ = plan.takeNetted(spender)
 
+	if nettedBelowHold != nil {
+		nettedBelowHold(chunkPositions(chunk))
+	}
+
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][SpendAndCreateMulti] begin netted chunk", err)
@@ -629,7 +638,7 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	// other create. The reverse order deadlocks: this chunk holds the fence shared and waits on a
 	// transaction lock, while the writer that holds that lock waits for the fence behind the
 	// stamp's exclusive request.
-	if err = s.netBelowLockAndProbe(ctx, dbTx, chunk, look); err != nil {
+	if err = s.netBelowLockAndProbe(ctx, dbTx, chunk, look, list.Options.BlockAttempt); err != nil {
 		return err
 	}
 
@@ -721,12 +730,17 @@ func (s *Store) netBelowFault(chunk []*netBelowTx) error {
 		return nil
 	}
 
+	return nettedBelowFault(chunkPositions(chunk))
+}
+
+// chunkPositions is the list position of each transaction of the chunk.
+func chunkPositions(chunk []*netBelowTx) []int {
 	positions := make([]int, len(chunk))
 	for k, it := range chunk {
 		positions[k] = it.pos
 	}
 
-	return nettedBelowFault(positions)
+	return positions
 }
 
 // netBelowLockAndProbe takes the transaction lock of every transaction of the chunk and then
@@ -741,7 +755,8 @@ func (s *Store) netBelowFault(chunk []*netBelowTx) error {
 // no coin to delete. A writer that comes after the commit finds that record and its claim does
 // not take. Without the record, such a transaction could be stored a second time as unmined, with
 // every output a coin, while the chunk of its parent still runs.
-func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, look bool) error {
+func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*netBelowTx, look bool,
+	attempt *utxo.BlockAttempt) error {
 	ids := make([][]byte, len(chunk))
 
 	var unknown []chainhash.Hash
@@ -767,8 +782,25 @@ func (s *Store) netBelowLockAndProbe(ctx context.Context, dbTx pgx.Tx, chunk []*
 		return s.belowHeld(ctx, dbTx, chunk, unknown)
 	}
 
-	held, err := s.identityHeld(ctx, dbTx, unknown)
-	if err != nil {
+	var (
+		held map[chainhash.Hash]bool
+		err  error
+	)
+
+	if s.stopsMinedWrites() {
+		var ours bool
+
+		if held, ours, err = s.belowProbe(ctx, dbTx, unknown, attempt); err != nil {
+			return err
+		}
+
+		// Another attempt has marked the block since this list did. It commits its mark before it
+		// writes, and this statement's snapshot is taken after the txid locks (READ COMMITTED), so
+		// a row it wrote of the chunk comes with the changed mark.
+		if !ours {
+			return s.belowHeld(ctx, dbTx, chunk, unknown)
+		}
+	} else if held, err = s.identityHeld(ctx, dbTx, unknown); err != nil {
 		return err
 	}
 
