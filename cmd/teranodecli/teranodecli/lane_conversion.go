@@ -34,8 +34,10 @@ segment. Completion makes lane input strict at utxostore_laneMigration shadow fr
 every process. Run it to completion before moving a store that holds records to lanes: no process
 checks that at start, and records without lane positions then stall block validation and block
 assembly. On Aerospike a store that holds records completes only if it was synced from genesis at
-shadow, so reset a node whose store was seeded or holds records written at off. A node starting from nothing needs no
-conversion; on utxoset, run prepare-lane-schema before its first start at lanes.
+shadow, so reset a node whose store holds records written at off or was seeded by an older seeder.
+Two kinds of node need no conversion. One starts from nothing; on utxoset, run prepare-lane-schema
+before its first start at lanes. The other has a store seeded at shadow or lanes by a seeder that
+accepts lanes, and has not run at off since: do not run this command on that store.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
 the main chain from genesis. And it numbers it: every readable transaction without a lane position,

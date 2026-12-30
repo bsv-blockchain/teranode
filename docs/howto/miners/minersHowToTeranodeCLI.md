@@ -497,11 +497,13 @@ moving a store that holds records to `lanes`: no process checks that at start. R
 positions then stall the node: spends of them are refused, block validation cannot accept blocks it
 cannot judge, and block assembly fails to load such an unmined transaction. A node starting from
 nothing needs no conversion and starts at `lanes` directly; on utxoset, run `prepare-lane-schema`
-before that first start. It runs the
+before that first start. A store [seeded](../../topics/commands/seeder.md) at `shadow` or `lanes` by a
+seeder that accepts `lanes` needs none either, if the node has not run at `off` since: do not run this
+command on it. The command runs the
 `audit-lane-coverage` scan over the whole store. On Aerospike it converts a store that holds records only if
 it was synced from genesis at `shadow`, where every record already holds its lane position, and records an empty
-conversion segment at the best block. Reset a node whose Aerospike store was seeded or holds records
-written at `off`: this build cannot convert it. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+conversion segment at the best block. Reset a node whose Aerospike store holds records written at `off` or
+was seeded by an older seeder: this build cannot convert it. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
 record, or a parent copy entry whose parent has no record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
 `--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
