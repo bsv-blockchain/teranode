@@ -78,10 +78,6 @@ func (s *Store) writeParentLaneParts(ctx context.Context, txid *chainhash.Hash, 
 			continue
 		}
 
-		if err := ctx.Err(); err != nil {
-			return errors.NewStorageError("no time left to write the parts of the parent lane positions of %s", txid.String(), err)
-		}
-
 		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
 			return errors.NewStorageError("writing the parts of the parent lane positions of %s", txid.String(), err)
 		}
@@ -125,10 +121,6 @@ func (s *Store) deleteParentLaneParts(ctx context.Context, txid *chainhash.Hash,
 			}
 
 			records = append(records, aerospike.NewBatchDelete(policy, key))
-		}
-
-		if err := ctx.Err(); err != nil {
-			return errors.NewStorageError("no time left to delete the parts of the parent lane positions of %s", txid.String(), err)
 		}
 
 		if _, err := s.batchOperateWithin(ctx, util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
