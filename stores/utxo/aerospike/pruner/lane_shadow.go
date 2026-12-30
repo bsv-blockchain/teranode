@@ -20,8 +20,8 @@ import (
 
 // The pruner's lane rule on Aerospike, at every utxostore_laneMigration step that stamps lane
 // positions. This file is shadow's count, judged after the delete batch; at rows and lanes the same
-// judging gates the delete batch instead (lane_gate.go). The daemon still refuses rows and lanes at
-// start (settings.CheckLaneMigration).
+// judging gates the delete batch instead (lane_gate.go). The daemon refuses rows at start
+// (settings.CheckLaneMigration).
 //
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
@@ -682,7 +682,8 @@ func (l *laneShadow) addSlotCheck(m *laneMaster, s *lanereader.PruneSpender, kep
 }
 
 // entryFromBins is output's spent utxos entry, from the master's utxos bin when the query carried
-// it (defensive mode) and the output is on the master; nil otherwise.
+// it (the child check, which is off at lanes) and the output is on the master; nil otherwise, and
+// checkUnminedSlots then reads it.
 func (l *laneShadow) entryFromBins(rec *aerospike.Result, output uint32) []byte {
 	if rec == nil || int(output) >= l.s.utxoBatchSize {
 		return nil
