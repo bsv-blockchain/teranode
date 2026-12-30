@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,19 +34,19 @@ const waitTestPeer = "http://test-peer"
 
 // startBlockFoundPipeline runs one blockFoundCh worker and the block-processing workers until ctx
 // ends.
-func startBlockFoundPipeline(ctx context.Context, s *Server) {
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case bf := <-s.blockFoundCh:
-				s.processBlockFoundChItem(ctx, 0, bf)
-			}
-		}
-	}()
+func startBlockFoundPipeline(t *testing.T, ctx context.Context, s *Server) {
+	startBlockFoundIntake(t, ctx, s, 1)
+	startBlockProcessing(t, ctx, s)
+}
+
+// startBlockProcessing starts the block-processing workers until ctx ends, and waits for them when the
+// test ends. The wait is registered after the test's HTTP mock, so it runs first: a worker still
+// fetching when the mock is torn down races its transport.
+func startBlockProcessing(t *testing.T, ctx context.Context, s *Server) {
+	t.Helper()
 
 	s.startBlockProcessingSystem(ctx)
+	t.Cleanup(s.waitBlockProcessingSystem)
 }
 
 // serveBlock answers the peer's /block/<hash> fetches with block. Fetch number holdFetch (counted
@@ -105,7 +106,7 @@ func TestBlockFoundWait_ReturnsOnlyOnceTheBlockIsStored(t *testing.T) {
 	release := make(chan struct{})
 	fetches := serveBlock(t, block, 2, release)
 
-	startBlockFoundPipeline(ctx, s)
+	startBlockFoundPipeline(t, ctx, s)
 
 	done := blockFoundAndWait(ctx, s, block)
 
@@ -143,7 +144,7 @@ func TestBlockFoundWait_ParentMissingReturnsServiceError(t *testing.T) {
 	delete(store.Blocks, *block.Header.HashPrevBlock)
 
 	serveBlock(t, block, 0, nil)
-	startBlockFoundPipeline(ctx, s)
+	startBlockFoundPipeline(t, ctx, s)
 
 	select {
 	case err := <-blockFoundAndWait(ctx, s, block):
@@ -185,7 +186,7 @@ func TestBlockFoundWait_ValidationFailureReachesCaller(t *testing.T) {
 	require.NoError(t, err)
 
 	serveBlock(t, bad, 0, nil)
-	startBlockFoundPipeline(ctx, s)
+	startBlockFoundPipeline(t, ctx, s)
 
 	select {
 	case err := <-blockFoundAndWait(ctx, s, bad):
@@ -249,7 +250,7 @@ func TestBlockFoundWait_FetchFailureAnswersAtOnceAndRequeues(t *testing.T) {
 			return httpmock.NewStringResponse(http.StatusInternalServerError, "peer failed"), nil
 		})
 
-	startBlockFoundPipeline(ctx, s)
+	startBlockFoundPipeline(t, ctx, s)
 
 	// Well under blockFetchRetryDelay, so an answer after the first retry would miss it.
 	select {
@@ -333,7 +334,7 @@ func TestBlockFoundWait_WorkerNilWithoutStoreIsNotSuccess(t *testing.T) {
 
 	reply := newBlockFoundReply()
 	s.blockPriorityQueue.Add(processBlockFound{hash: block.Hash(), baseURL: waitTestPeer, reply: reply}, PriorityChainExtending, block.Height)
-	s.startBlockProcessingSystem(ctx)
+	startBlockProcessing(t, ctx, s)
 
 	err := awaitReply(t, reply)
 	require.Error(t, err, "a block the worker did not store must not be answered nil")
@@ -355,7 +356,7 @@ func TestBlockFoundWait_WorkerNilForStoredInvalidIsNotSuccess(t *testing.T) {
 
 	reply := newBlockFoundReply()
 	s.blockPriorityQueue.Add(processBlockFound{hash: block.Hash(), baseURL: waitTestPeer, reply: reply}, PriorityChainExtending, block.Height)
-	s.startBlockProcessingSystem(ctx)
+	startBlockProcessing(t, ctx, s)
 
 	err := awaitReply(t, reply)
 	require.Error(t, err)
@@ -498,10 +499,14 @@ func TestBlockFoundWait_BacklogDivertIsNotSuccess(t *testing.T) {
 const waitTestSecondPeer = "http://second-peer"
 
 // startBlockFoundIntake runs workers blockFoundCh workers, with no block-processing worker, so a
-// queued block stays on the queue until the test starts one.
-func startBlockFoundIntake(ctx context.Context, s *Server, workers int) {
-	for i := 0; i < workers; i++ {
-		go func(workerID int) {
+// queued block stays on the queue until the test starts one. It waits for them when the test ends.
+func startBlockFoundIntake(t *testing.T, ctx context.Context, s *Server, workers int) {
+	t.Helper()
+
+	var wg sync.WaitGroup
+
+	for workerID := 0; workerID < workers; workerID++ {
+		wg.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -510,8 +515,10 @@ func startBlockFoundIntake(ctx context.Context, s *Server, workers int) {
 					s.processBlockFoundChItem(ctx, workerID, bf)
 				}
 			}
-		}(i)
+		})
 	}
+
+	t.Cleanup(wg.Wait)
 }
 
 // failingSource makes the second peer's fetch of block fail with HTTP 500. Each fetch waits for
@@ -567,7 +574,7 @@ func requireStillWaiting(t *testing.T, done <-chan error) {
 func requireStoredAnswers(ctx context.Context, t *testing.T, s *Server, store *blockchain_store.MockStore, block *model.Block, waiters ...<-chan error) {
 	t.Helper()
 
-	s.startBlockProcessingSystem(ctx)
+	startBlockProcessing(t, ctx, s)
 
 	for _, done := range waiters {
 		select {
@@ -597,7 +604,7 @@ func TestBlockFoundWait_SecondWaiterFetchFailureDoesNotSettleIt(t *testing.T) {
 
 			serveBlock(t, block, 0, nil)
 			secondFetches := failingSource(block, nil)
-			startBlockFoundIntake(ctx, s, 1)
+			startBlockFoundIntake(t, ctx, s, 1)
 
 			first := blockFoundAndWait(ctx, s, block)
 			require.Eventually(t, func() bool { return s.blockPriorityQueue.Contains(*block.Hash()) }, 10*time.Second, 10*time.Millisecond,
@@ -636,7 +643,7 @@ func TestBlockFoundWait_BlockQueuedDuringSecondWaitersFetch(t *testing.T) {
 
 	serveBlock(t, block, 0, nil)
 	secondFetches := failingSource(block, release)
-	startBlockFoundIntake(ctx, s, 2)
+	startBlockFoundIntake(t, ctx, s, 2)
 
 	second := blockFoundFromSecondPeer(ctx, s, block)
 	require.Eventually(t, func() bool { return secondFetches.Load() == 1 }, 10*time.Second, 10*time.Millisecond,
@@ -664,7 +671,7 @@ func TestBlockFoundWait_FailedFetchWithNothingQueuedAnswersAtOnce(t *testing.T) 
 	t.Cleanup(httpmock.DeactivateAndReset)
 
 	failingSource(block, nil)
-	startBlockFoundIntake(ctx, s, 1)
+	startBlockFoundIntake(t, ctx, s, 1)
 
 	select {
 	case err := <-blockFoundFromSecondPeer(ctx, s, block):
@@ -781,7 +788,7 @@ func TestBlockFoundWait_QueuedBlockFinishesDuringSecondWaitersFetch(t *testing.T
 
 	serveBlock(t, block, 0, nil)
 	secondFetches := failingSource(block, release)
-	startBlockFoundIntake(ctx, s, 2)
+	startBlockFoundIntake(t, ctx, s, 2)
 
 	first := blockFoundAndWait(ctx, s, block)
 	require.Eventually(t, func() bool { return s.blockPriorityQueue.Contains(*block.Hash()) }, 10*time.Second, 10*time.Millisecond,
@@ -791,7 +798,7 @@ func TestBlockFoundWait_QueuedBlockFinishesDuringSecondWaitersFetch(t *testing.T
 	require.Eventually(t, func() bool { return secondFetches.Load() == 1 }, 10*time.Second, 10*time.Millisecond,
 		"setup: the second announcement's fetch never started")
 
-	s.startBlockProcessingSystem(ctx)
+	startBlockProcessing(t, ctx, s)
 
 	select {
 	case err := <-first:

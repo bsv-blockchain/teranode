@@ -265,21 +265,12 @@ func TestTargetOutbound(t *testing.T) {
 func TestRetryPermanent(t *testing.T) {
 	connected := make(chan *ConnReq)
 	disconnected := make(chan *ConnReq)
-
-	cmgr, err := New(ulogger.TestLogger{}, &Config{
-		RetryDuration:  time.Millisecond,
-		TargetOutbound: 1,
-		Dial:           mockDialer,
-		OnConnection: func(c *ConnReq, conn net.Conn) {
-			connected <- c
-		},
-		OnDisconnection: func(c *ConnReq) {
-			disconnected <- c
-		},
-	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
+	// The state each OnDisconnection sees. Only a removed request's is fixed before the callback;
+	// a retried one can already be redialled by the time the callback reads it.
+	disconnectedState := make(chan ConnState, 2)
+	// The state when the manager closes the socket, which it does on its own goroutine just before
+	// starting OnDisconnection, so this read does not race the redial.
+	closeState := make(chan ConnState, 4)
 
 	cr := &ConnReq{
 		addr: &net.TCPAddr{
@@ -287,6 +278,26 @@ func TestRetryPermanent(t *testing.T) {
 			Port: 18555,
 		},
 		Permanent: true,
+	}
+
+	cmgr, err := New(ulogger.TestLogger{}, &Config{
+		RetryDuration:  time.Millisecond,
+		TargetOutbound: 1,
+		Dial: func(addr net.Addr) (net.Conn, error) {
+			conn, err := mockDialer(addr)
+
+			return &closeHookConn{Conn: conn, onClose: func() { closeState <- cr.State() }}, err
+		},
+		OnConnection: func(c *ConnReq, conn net.Conn) {
+			connected <- c
+		},
+		OnDisconnection: func(c *ConnReq) {
+			disconnectedState <- c.State()
+			disconnected <- c
+		},
+	})
+	if err != nil {
+		t.Fatalf("New error: %v", err)
 	}
 
 	go cmgr.Connect(cr)
@@ -317,11 +328,14 @@ func TestRetryPermanent(t *testing.T) {
 		t.Fatalf("retry: %v - want ID %v, got ID %v", cr.GetAddr(), wantID, gotID)
 	}
 
-	// Intermediate ConnPending state is not observable deterministically:
-	// OnDisconnection is invoked from its own goroutine with no happens-before
-	// relation to the ConnPending update that precedes the retry dial. With
-	// RetryDuration: time.Millisecond, the retry can flip the state to
-	// ConnEstablished before we read it. Rely on the <-connected sync below.
+	// The callback's read is not asserted on the retry path: with RetryDuration: time.Millisecond the
+	// redial can set ConnEstablished before OnDisconnection reads the state. The socket is closed
+	// before the redial is scheduled, so it sees the re-pended request.
+	<-disconnectedState
+
+	if state := <-closeState; state != ConnPending {
+		t.Fatalf("retry: %v - socket closed in state %v, want %v", cr.GetAddr(), state, ConnPending)
+	}
 
 	gotConnReq = <-connected
 	wantID = cr.ID()
@@ -348,6 +362,14 @@ func TestRetryPermanent(t *testing.T) {
 		t.Fatalf("retry: %v - want ID %v, got ID %v", cr.GetAddr(), wantID, gotID)
 	}
 
+	if state := <-disconnectedState; state != ConnDisconnected {
+		t.Fatalf("retry: %v - OnDisconnection saw state %v, want %v", cr.GetAddr(), state, ConnDisconnected)
+	}
+
+	if state := <-closeState; state != ConnDisconnected {
+		t.Fatalf("retry: %v - socket closed in state %v, want %v", cr.GetAddr(), state, ConnDisconnected)
+	}
+
 	gotState = cr.State()
 	wantState = ConnDisconnected
 
@@ -356,6 +378,19 @@ func TestRetryPermanent(t *testing.T) {
 	}
 
 	cmgr.Stop()
+}
+
+// closeHookConn runs onClose when the connection is closed.
+type closeHookConn struct {
+	net.Conn
+
+	onClose func()
+}
+
+func (c *closeHookConn) Close() error {
+	c.onClose()
+
+	return c.Conn.Close()
 }
 
 // TestMaxRetryDuration tests the maximum retry duration.
