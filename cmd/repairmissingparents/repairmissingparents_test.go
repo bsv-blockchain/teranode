@@ -95,6 +95,11 @@ type peer struct {
 	blocks map[uint32][]byte
 }
 
+// laneConversion registers whether the historical lane conversion is complete.
+func laneConversion(chain *blockchain.Mock, finished bool, err error) {
+	chain.On("LaneConversionFinished", mock.Anything).Return(finished, err)
+}
+
 // tipAbove is how far the best height is above a record's block in these tests.
 const tipAbove = 1500
 
@@ -275,6 +280,7 @@ func chainFor(state blockchain.FSMStateType, blockHash chainhash.Hash, blockID, 
 	chain.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
 	chain.On("GetBestHeightAndTime", mock.Anything).Return(int(height+tipAbove), 0, nil)
 	expectTip(chain, height)
+	laneConversion(chain, false, nil)
 	chain.On("GetBlockHeader", mock.Anything, hashPtr(blockHash)).
 		Return(&model.BlockHeader{}, &model.BlockHeaderMeta{ID: blockID, Height: height}, nil)
 	chain.On("CheckBlockIsInCurrentChain", mock.Anything, []uint32{blockID}).Return(true, nil)
@@ -907,6 +913,7 @@ func TestChainMismatchAbortsRecord(t *testing.T) {
 			chain.On("GetFSMCurrentState", mock.Anything).Return(&idle, nil)
 			chain.On("GetBestHeightAndTime", mock.Anything).Return(int(f.blockHeight+1500), 0, nil)
 			expectTip(chain, f.blockHeight)
+			laneConversion(chain, false, nil)
 
 			if tt.chain != nil {
 				tt.chain(chain)
@@ -1755,6 +1762,47 @@ func TestLaneMigrationMustBeOff(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes} {
 		tSettings.UtxoStore.LaneMigration = step
 		require.ErrorContains(t, requireLaneMigrationOff(tSettings), "requires utxostore_laneMigration=off")
+	}
+}
+
+// Once the historical lane conversion is complete, a record without a lane position is one
+// a later start at shadow would trust. The setting alone does not show that.
+func TestFinishedLaneConversionIsRefused(t *testing.T) {
+	tests := []struct {
+		name     string
+		finished bool
+		err      error
+		want     string
+	}{
+		{"complete", true, nil, "the historical lane conversion is complete"},
+		{"cannot be read", false, errors.NewServiceError("unavailable"), "whether the historical lane conversion is complete"},
+		{"service predates it", false, &blockchain.LaneConversionUnsupportedError{}, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+
+			idle := blockchain.FSMStateIDLE
+			chain := &blockchain.Mock{}
+			chain.On("GetFSMCurrentState", mock.Anything).Return(&idle, nil)
+			chain.On("GetBestHeightAndTime", mock.Anything).Return(int(f.blockHeight+tipAbove), 0, nil)
+			expectTip(chain, f.blockHeight)
+			laneConversion(chain, tt.finished, tt.err)
+
+			store := baseStore()
+
+			r, _ := newRepairer(t, store, chain, f.peerServer(t, f.spentItems()).URL, Options{Scan: true})
+
+			_, err := r.Run(context.Background())
+			if tt.want == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorContains(t, err, tt.want)
+			store.AssertNotCalled(t, "GetUnminedTxIterator")
+		})
 	}
 }
 

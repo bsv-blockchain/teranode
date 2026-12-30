@@ -286,7 +286,30 @@ func requireLaneMigrationOff(tSettings *settings.Settings) error {
 		return nil
 	}
 
-	return errors.NewConfigurationError("repair-missing-parents requires utxostore_laneMigration=off, but it is %s: the tool takes no lane lease, so the store cannot give a rebuilt record a lane position", tSettings.UtxoStore.LaneMigration)
+	return errors.NewConfigurationError("repair-missing-parents requires utxostore_laneMigration=off, but it is %s: the tool takes no lane lease, so the store cannot give a rebuilt record a lane position. Do not switch a node whose historical lane conversion is complete to off: this tool cannot repair it", tSettings.UtxoStore.LaneMigration)
+}
+
+// requireLaneConversionUnfinished refuses a node whose historical lane conversion is
+// complete, whatever its setting says now. The rebuilt record would have no lane position,
+// and a later start at shadow would trust the conversion over it. The daemon refuses to
+// start at off for the same reason. A service too old for the call predates the conversion.
+func (r *Repairer) requireLaneConversionUnfinished(ctx context.Context) error {
+	finished, err := r.chain.LaneConversionFinished(ctx)
+
+	var unsupported *blockchain.LaneConversionUnsupportedError
+	if errors.As(err, &unsupported) {
+		return nil
+	}
+
+	if err != nil {
+		return errors.NewServiceError("failed to read whether the historical lane conversion is complete", err)
+	}
+
+	if finished {
+		return errors.NewConfigurationError("the historical lane conversion is complete, and this tool cannot give a rebuilt record the lane position that it then needs")
+	}
+
+	return nil
 }
 
 // plan is everything needed to write one parent, computed before any write.
@@ -313,6 +336,10 @@ type replay struct {
 // whose plan succeeded. Nothing is written when Options.DryRun is set.
 func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 	if err := r.gate(ctx); err != nil {
+		return nil, err
+	}
+
+	if err := r.requireLaneConversionUnfinished(ctx); err != nil {
 		return nil, err
 	}
 
