@@ -227,7 +227,7 @@ func (m *PeerManager) claimCompactBlock(sp *SyncPeer, header *wire.BlockHeader, 
 	if !known {
 		inserted, headerScore, accepted, acceptErr := m.headerSync.acceptHeader(header, hash)
 		if acceptErr != nil {
-			return nil, 0, false, acceptErr
+			return nil, headerScore, false, acceptErr
 		}
 
 		// net_processing.cpp:3743-3751: the refusal's own DoS value, applied
