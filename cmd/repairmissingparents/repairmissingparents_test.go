@@ -2033,52 +2033,47 @@ func unheldUnminedChildStore(f *fixture) *utxo.MockUtxostore {
 	return store
 }
 
-// The peer has a spender we never received and that is not mined anywhere: our node
-// never accepted it, so the output is rebuilt unspent and the spender is not replayed.
-func TestUnheldOffChainSpenderLeavesOutputUnspent(t *testing.T) {
-	f := newFixture(t)
-	parentHash := *f.parent.TxIDChainHash()
-
-	p := f.peer(f.spentItems())
-	p.metas[f.unminedChild.TxID()] = unminedMeta()
-
-	store := unheldUnminedChildStore(f)
-	store.On("SpendAndCreate", mock.Anything, txWithID(f.parent.TxID()), f.blockHeight, mock.Anything).Return(&meta.Data{}, nil, nil).Once()
-	store.On("SpendAndCreate", mock.Anything, txWithID(f.minedChild.TxID()), f.blockHeight+1, mock.Anything).Return(nil, []*utxo.Spend{}, nil).Once()
-
-	rebuilt := f.matching()
-	rebuilt.SpendingDatas[1] = nil
-	store.On("Get", mock.Anything, hashPtr(parentHash), mock.Anything).Return(rebuilt, nil)
-
-	r, _ := newRepairer(t, store, idleChain(t, f), p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}})
-
-	res := runOne(t, r)
-	require.Equal(t, OutcomeRepaired, res.Outcome, res.Detail)
-	require.Len(t, res.Spends, 1)
-	require.Contains(t, res.Detail, "output 1 left unspent: spender "+f.unminedChild.TxID()+" is not held here and not on our chain")
-	store.AssertNotCalled(t, "SpendAndCreate", mock.Anything, txWithID(f.unminedChild.TxID()), mock.Anything, mock.Anything)
-	store.AssertExpectations(t)
-}
-
-// The spender is mined in a block above our tip that we never received, which is the
-// wedged block itself. Validating that block writes the spend later.
-func TestUnheldSpenderInBlockUnknownHereLeavesOutputUnspent(t *testing.T) {
-	f := newFixture(t)
-	parentHash := *f.parent.TxIDChainHash()
+// A pruned parent had every output spent here. When the peer names a spender this node
+// never had, and no local child spends the output, the real owner is unknown. Rebuilding
+// the output unspent would let it be spent again, so the parent is refused.
+func TestUnexplainedSpenderIsRefused(t *testing.T) {
 	ahead := chainhash.HashH([]byte("block-above-our-tip"))
 
-	chain := idleChain(t, f)
-	chain.On("GetBlockHeader", mock.Anything, hashPtr(ahead)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
+	tests := []struct {
+		name string
+		meta map[string]any
+	}{
+		{"not mined", unminedMeta()},
+		{"mined in a block unknown here", minedMeta(ahead, 9_999_999)},
+	}
 
-	p := f.peer(f.spentItems())
-	p.metas[f.unminedChild.TxID()] = map[string]any{"blockHeights": []uint32{f.blockHeight + 1}, "blockHashes": []string{ahead.String()}, "subtreeIdxs": []int{0}, "mainChainIndex": 0}
+	for _, tt := range tests {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, dry run %t", tt.name, dryRun), func(t *testing.T) {
+				f := newFixture(t)
 
-	r, _ := newRepairer(t, unheldUnminedChildStore(f), chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}, DryRun: true})
+				chain := idleChain(t, f)
+				chain.On("GetBlockHeader", mock.Anything, hashPtr(ahead)).Return(nil, nil, errors.NewBlockNotFoundError("block not found"))
 
-	res := runOne(t, r)
-	require.Equal(t, OutcomePlanned, res.Outcome, res.Detail)
-	require.Len(t, res.Spends, 1)
-	require.Contains(t, res.Detail, "output 1 left unspent")
+				p := f.peer(f.spentItems())
+				p.metas[f.unminedChild.TxID()] = tt.meta
+
+				store := unheldUnminedChildStore(f)
+
+				r, out := newRepairer(t, store, chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{*f.parent.TxIDChainHash()}, DryRun: dryRun})
+
+				report, err := r.Run(context.Background())
+				require.NoError(t, err)
+				require.Len(t, report.Results, 1)
+				require.True(t, report.Failed())
+				require.Equal(t, OutcomeUnexplainedSpender, report.Results[0].Outcome, report.Results[0].Detail)
+				require.Contains(t, report.Results[0].Detail, "output 1 is spent by "+f.unminedChild.TxID()+" at the peer")
+				require.NotContains(t, report.Results[0].Detail, "output 0")
+				require.Contains(t, out.String(), "spender unknown here")
+				assertNoWrites(t, store)
+			})
+		}
+	}
 }
 
 // A transient failure while placing the spender must never read as "not on our chain",
@@ -2159,7 +2154,6 @@ func TestUnheldSpenderOnOurChainThroughANonMainBlockIsKept(t *testing.T) {
 	r, _ := newRepairer(t, store, chain, p.serve(t).URL, Options{TxIDs: []chainhash.Hash{parentHash}, DryRun: true})
 
 	res := runOne(t, r)
-	require.NotContains(t, res.Detail, "left unspent")
 	require.Equal(t, OutcomePrunedSpender, res.Outcome, res.Detail)
 	require.Contains(t, res.Detail, f.unminedChild.TxID())
 }
@@ -2231,7 +2225,8 @@ func TestPrunedSpenderOnStoreWithoutDeletedChildrenIsRefused(t *testing.T) {
 	assertNoWrites(t, store)
 }
 
-// A record rebuilt with an off-chain spend left unspent matches the peer on a rerun.
+// On a present record, a spender that this node does not know is not a difference: the
+// output is unspent here and the tool writes nothing.
 func TestAlreadyPresentWithOffChainSpendLeftUnspentMatches(t *testing.T) {
 	f := newFixture(t)
 
@@ -3159,9 +3154,9 @@ func TestIntegration_DryRunLeavesStaleChildren(t *testing.T) {
 }
 
 // The peer says P:0 is spent by X, which this node never received and which is not mined
-// anywhere. X also spends the healthy Q:0. P:0 is rebuilt unspent and X is not replayed,
-// so Q:0 stays unspent.
-func TestIntegration_UnheldOffChainSpenderLeavesOutputUnspent(t *testing.T) {
+// anywhere. X also spends the healthy Q:0. P is refused: it stays absent and Q:0 stays
+// unspent.
+func TestIntegration_UnexplainedSpenderChangesNothing(t *testing.T) {
 	_, store := startAerospike(t)
 	ctx := context.Background()
 
@@ -3196,15 +3191,14 @@ func TestIntegration_UnheldOffChainSpenderLeavesOutputUnspent(t *testing.T) {
 
 	report, err := r.Run(ctx)
 	require.NoError(t, err, out.String())
-	require.Equal(t, OutcomeRepaired, report.Results[0].Outcome, report.Results[0].Detail)
-	require.Contains(t, report.Results[0].Detail, "output 0 left unspent")
+	require.Equal(t, OutcomeUnexplainedSpender, report.Results[0].Outcome, report.Results[0].Detail)
 
 	qState := peerItemsFromStore(t, store, q)
 	require.Equal(t, statusOK, qState[0].Status, "Q:0 must stay unspent")
 	require.Nil(t, qState[0].SpendingData)
 
-	pState := peerItemsFromStore(t, store, p)
-	require.Equal(t, statusOK, pState[0].Status, "P:0 is rebuilt unspent")
+	_, err = store.Get(ctx, p.TxIDChainHash(), fields.BlockIDs)
+	require.ErrorIs(t, err, errors.ErrTxNotFound, "P must stay absent")
 }
 
 // pruneSpender does what the pruner does when it deletes a mined spender: it records the

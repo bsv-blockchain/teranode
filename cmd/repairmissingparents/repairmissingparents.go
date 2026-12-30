@@ -16,9 +16,9 @@
 // IMMATURE, or SPENT with spending data), the plan agrees with every local unmined child
 // of the parent, and every spender's other inputs are already recorded locally, so the
 // replay changes nothing outside the rebuilt record. An output is never rebuilt as
-// unspent when our chain records it as spent. An output whose spender is neither held
-// here nor mined on our chain is rebuilt unspent, which is what this node knows. A
-// spender that the pruner deleted here is recorded as a deleted child, so a re-broadcast
+// unspent when our chain records it as spent. A parent is refused when the peer names a
+// spender that is neither held here nor mined on our chain, because the output was spent
+// here and nothing shows by which transaction. A spender that the pruner deleted here is recorded as a deleted child, so a re-broadcast
 // of it is refused. A record whose create, replay or read-back fails is deleted again.
 // A record that is already present is compared with the peer and reported when it
 // differs.
@@ -86,6 +86,7 @@ const (
 	OutcomeChainMismatch       Outcome = "peer block not on our chain"
 	OutcomeUnsafeSpender       Outcome = "spender touches outputs outside the repair"
 	OutcomeLocalSpendConflict  Outcome = "contradicts a local unmined spend"
+	OutcomeUnexplainedSpender  Outcome = "spender unknown here"
 	OutcomePrunedSpender       Outcome = "spender pruned here; cannot replay"
 	OutcomeInconsistentSpender Outcome = "store records a different spender"
 	OutcomeFailed              Outcome = "failed"
@@ -829,13 +830,28 @@ func (r *Repairer) planOne(ctx context.Context, parent chainhash.Hash) (*plan, [
 		}
 	}
 
-	unheld, err := r.dropOffChainSpends(ctx, &p.res)
+	unheld, unknown, err := r.dropOffChainSpends(ctx, &p.res)
 	if err != nil {
 		p.res.Outcome, p.res.Detail = OutcomeFailed, err.Error()
 		return p, nil
 	}
 
+	// A local child that spends such an output was refused above by checkLocalSpends.
+	if !present && len(unknown) > 0 {
+		p.res.Outcome = OutcomeUnexplainedSpender
+
+		for _, s := range unknown {
+			p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("output %d is spent by %s at the peer, which is not held here and not on our chain, and no local unmined transaction spends it", s.Vout, s.Spender.String()))
+		}
+
+		return p, nil
+	}
+
 	if present {
+		for _, s := range unknown {
+			p.res.Detail = joinDetail(p.res.Detail, fmt.Sprintf("output %d is compared as unspent: its spender %s at the peer is not held here and not on our chain", s.Vout, s.Spender.String()))
+		}
+
 		// Presence alone proves nothing: an interrupted earlier run can leave a record
 		// with outputs unspent that the peer records as spent.
 		if err := r.verify(ctx, parent, p.res, len(view.tx.Outputs), false); err != nil {
@@ -1412,13 +1428,14 @@ func (r *Repairer) plannedSpends(tx *bt.Tx, utxos []peerUTXO, createHeight uint3
 }
 
 // dropOffChainSpends removes from res.Spends every spend whose spender is not held here
-// and not mined on our current chain. Our node never accepted such a spender, so the
-// output is rebuilt unspent, which is what this node would hold had it never lost the
-// parent; a block that mines the spender later writes the spend through validation.
-// Replaying it instead would record a spender this store does not contain, which
-// breaks conflict resolution when our chain mines a competitor. It returns the height of
-// the block on our chain that mined each kept spender that is not held here.
-func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[chainhash.Hash]uint32, error) {
+// and not mined on our current chain, and returns those spends. Our node never accepted
+// such a spender. A present record is right to hold the output as unspent: a block that
+// mines the spender later writes the spend through validation. An absent parent had the
+// output spent here, by a transaction that this does not reveal, so it is not rebuilt.
+// Replaying the peer's spender instead would record one this store does not contain,
+// which breaks conflict resolution when our chain mines a competitor. The map holds the
+// height of the block on our chain that mined each kept spender that is not held here.
+func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[chainhash.Hash]uint32, []PlannedSpend, error) {
 	dropped := make(map[chainhash.Hash]bool)
 	unheld := make(map[chainhash.Hash]uint32)
 
@@ -1429,7 +1446,7 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[cha
 
 		local, err := r.lookup(ctx, s.Spender, fields.BlockIDs)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if local != nil {
@@ -1439,7 +1456,7 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[cha
 
 		height, onChain, err := r.spenderOnOurChain(ctx, s.Spender)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		dropped[s.Spender] = !onChain
@@ -1451,18 +1468,20 @@ func (r *Repairer) dropOffChainSpends(ctx context.Context, res *Result) (map[cha
 
 	kept := make([]PlannedSpend, 0, len(res.Spends))
 
+	var unknown []PlannedSpend
+
 	for _, s := range res.Spends {
 		if !dropped[s.Spender] {
 			kept = append(kept, s)
 			continue
 		}
 
-		res.Detail = joinDetail(res.Detail, fmt.Sprintf("output %d left unspent: spender %s is not held here and not on our chain", s.Vout, s.Spender.String()))
+		unknown = append(unknown, s)
 	}
 
 	res.Spends = kept
 
-	return unheld, nil
+	return unheld, unknown, nil
 }
 
 // spenderOnOurChain asks the peer where the spender is mined and checks every block it
