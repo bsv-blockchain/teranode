@@ -1089,16 +1089,17 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 	m.logger.Infof("[svp2p] peer %s connected (%s)", nc.RemoteAddr(), connectionDirection(inbound))
 
 	general := transport.New(nc, transport.Config{
-		Net:             m.tSettings.ChainCfgParams.Net,
-		ProtocolVersion: wire.ProtocolVersion,
-		SendBudgetBytes: sendBudgetBytes,
-		RecvQueueLen:    recvQueueLen,
-		WriteTimeout:    writeTimeout,
-		MaxBlockPayload: m.maxBlockPayload,
-		MaxTxPayload:    m.maxTxPayload,
-		Logger:          m.logger,
-		StreamType:      wire.StreamTypeGeneral,
-		Prefix:          first,
+		Net:                 m.tSettings.ChainCfgParams.Net,
+		ProtocolVersion:     wire.ProtocolVersion,
+		SendBudgetBytes:     sendBudgetBytes,
+		RecvQueueLen:        recvQueueLen,
+		WriteTimeout:        writeTimeout,
+		MaxBlockPayload:     m.maxBlockPayload,
+		MaxTxPayload:        m.maxTxPayload,
+		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Logger:              m.logger,
+		StreamType:          wire.StreamTypeGeneral,
+		Prefix:              first,
 	})
 
 	// net_processing.cpp:210 CreateAssociationID: the side that dials names

@@ -194,6 +194,7 @@ func TestReadLoopDoesNotAllocateADeclaredPayload(t *testing.T) {
 			cfg := testConfig()
 			cfg.MaxBlockPayload = 1 << 30
 			cfg.MaxTxPayload = MaxTxPayloadConsensus
+			cfg.AcceptCompactBlocks = true
 
 			c := New(b, cfg)
 			c.Start(context.Background())
@@ -300,4 +301,59 @@ func TestReadLoopChecksumsALargeTx(t *testing.T) {
 	}
 
 	require.ErrorContains(t, c.Err(), "checksum")
+}
+
+// liveHeap is the heap still reachable after a collection, in bytes.
+func liveHeap() int64 {
+	runtime.GC()
+	runtime.GC()
+
+	var stats runtime.MemStats
+
+	runtime.ReadMemStats(&stats)
+
+	return int64(stats.HeapAlloc) //nolint:gosec // a heap size fits an int64
+}
+
+// A peer may declare a body close to the block limit for a command this node
+// ignores. The bytes must go from the socket to nowhere, not into a buffer.
+func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
+	cases := []struct {
+		name     string
+		command  string
+		declared uint32
+	}{
+		{name: "cmpctblock with compact blocks off", command: wire.CmdCmpctBlock, declared: 4_000_000_000},
+		{name: "getblocktxn", command: wire.CmdGetBlockTxn, declared: 119_000_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+
+			cfg := testConfig()
+			cfg.MaxBlockPayload = 4 << 30
+
+			c := New(b, cfg)
+			c.Start(context.Background())
+
+			defer c.Close()
+
+			before := liveHeap()
+
+			_, err := a.Write(frameHeader(wire.MainNet, tc.command, tc.declared, [4]byte{}))
+			require.NoError(t, err)
+
+			chunk := make([]byte, 1<<20)
+
+			for range 100 {
+				_, err = a.Write(chunk)
+				require.NoError(t, err)
+			}
+
+			require.Less(t, liveHeap()-before, int64(16<<20))
+			require.NoError(t, c.Err())
+		})
+	}
 }

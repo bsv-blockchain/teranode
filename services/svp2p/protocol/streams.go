@@ -361,15 +361,16 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 	}
 
 	stream := transport.New(nc, transport.Config{
-		Net:             m.tSettings.ChainCfgParams.Net,
-		ProtocolVersion: wire.ProtocolVersion,
-		SendBudgetBytes: sendBudgetBytes,
-		RecvQueueLen:    recvQueueLen,
-		WriteTimeout:    writeTimeout,
-		MaxBlockPayload: m.maxBlockPayload,
-		MaxTxPayload:    m.maxTxPayload,
-		Logger:          m.logger,
-		StreamType:      cs.StreamType,
+		Net:                 m.tSettings.ChainCfgParams.Net,
+		ProtocolVersion:     wire.ProtocolVersion,
+		SendBudgetBytes:     sendBudgetBytes,
+		RecvQueueLen:        recvQueueLen,
+		WriteTimeout:        writeTimeout,
+		MaxBlockPayload:     m.maxBlockPayload,
+		MaxTxPayload:        m.maxTxPayload,
+		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Logger:              m.logger,
+		StreamType:          cs.StreamType,
 	})
 
 	// Attach BEFORE SetPolicy: a refused Attach closes the stream it refused,
@@ -700,15 +701,16 @@ func (m *PeerManager) openNewStreamConnection(ctx context.Context, ps pendingStr
 	}
 
 	stream := transport.New(nc, transport.Config{
-		Net:             m.tSettings.ChainCfgParams.Net,
-		ProtocolVersion: ps.pver,
-		SendBudgetBytes: sendBudgetBytes,
-		RecvQueueLen:    recvQueueLen,
-		WriteTimeout:    writeTimeout,
-		MaxBlockPayload: m.maxBlockPayload,
-		MaxTxPayload:    m.maxTxPayload,
-		Logger:          m.logger,
-		StreamType:      ack.StreamType,
+		Net:                 m.tSettings.ChainCfgParams.Net,
+		ProtocolVersion:     ps.pver,
+		SendBudgetBytes:     sendBudgetBytes,
+		RecvQueueLen:        recvQueueLen,
+		WriteTimeout:        writeTimeout,
+		MaxBlockPayload:     m.maxBlockPayload,
+		MaxTxPayload:        m.maxTxPayload,
+		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Logger:              m.logger,
+		StreamType:          ack.StreamType,
 	})
 
 	// The association is already running, so Attach starts the stream. Attach

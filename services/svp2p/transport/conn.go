@@ -46,6 +46,10 @@ type Config struct {
 	// socket and dropped. Zero defers to the advertised receive limit.
 	MaxTxPayload uint64
 
+	// AcceptCompactBlocks delivers inbound cmpctblock messages. Without it the
+	// node ignores them, so each one is read off the socket and dropped.
+	AcceptCompactBlocks bool
+
 	// Logger receives the transport's own debug lines. It is optional: nil
 	// turns that logging off, which is what a test building a Conn directly
 	// wants.
@@ -386,6 +390,12 @@ func (c *Conn) readBuffered(hdr wireHeader) (wire.Message, error) {
 		return nil, c.copyPayload(io.Discard, hdr)
 	}
 
+	if c.ignoresBody(hdr.command) {
+		c.debugf("[svp2p] skipping a %d byte %s from %s: this node ignores it", hdr.length, hdr.command, c.RemoteAddr())
+
+		return nil, c.copyPayload(io.Discard, hdr)
+	}
+
 	var body io.Reader = c.nc
 
 	if hdr.length > uint64(wire.DefaultMaxRecvPayloadLength) {
@@ -405,6 +415,13 @@ func (c *Conn) readBuffered(hdr wireHeader) (wire.Message, error) {
 	}
 
 	return msg, err
+}
+
+// ignoresBody reports whether the node has no use for a command whose body may
+// be large: getblocktxn always, because compact blocks are receive-only, and
+// cmpctblock while compact blocks are off.
+func (c *Conn) ignoresBody(cmd string) bool {
+	return cmd == wire.CmdGetBlockTxn || (cmd == wire.CmdCmpctBlock && !c.cfg.AcceptCompactBlocks)
 }
 
 // copyPayload moves one declared payload off the socket into dst and counts the

@@ -808,9 +808,8 @@ func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
 	}
 
 	// Compact-block negotiation runs before the unsupported-message policy so
-	// sendcmpct and getblocktxn are handled here rather than falling through
-	// to it; neither can end the connection (see dispatchCompact's own doc
-	// comment).
+	// sendcmpct and cmpctblock are handled here rather than falling through to
+	// it (see dispatchCompact's own doc comment).
 	if err := p.dispatchCompact(ctx, msg, est); err != nil {
 		return err
 	}
@@ -823,19 +822,14 @@ func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
 }
 
 // dispatchCompact routes the compact-block commands that arrive as ordinary
-// messages: sendcmpct records this peer's flags (Task 6), cmpctblock drives
-// the receive path, and getblocktxn is refused with nothing, matching spec
-// §2's non-goal ("we never announce compact blocks, so no peer asks us; an
-// inbound getblocktxn is answered with nothing, like today's
-// unsupported-message policy for reject/notfound").
+// messages: sendcmpct records this peer's flags (Task 6) and cmpctblock drives
+// the receive path. An inbound getblocktxn never gets here: we never announce
+// compact blocks (spec §2's non-goal), so the transport reads its body off the
+// socket and drops it (transport/conn.go ignoresBody).
 //
 // blocktxn is NOT here. It arrives as a live stream on Conn.InboundTxns()
 // rather than as a decoded message, so the Run loop selects on it directly and
 // hands it to handleBlockTxn, the same shape a block takes.
-//
-// The nil-dispatcher check is per case, not at the top: without it an inbound
-// getblocktxn on a connection with no dispatcher would be dropped with no log
-// at all, since dispatchUnsupported has no case for it either.
 //
 // Kept separate from dispatchUnsupported: sendcmpct must be recorded even on a
 // connection where cfg.Sync is nil (compactDispatcher's own doc comment). It
@@ -865,14 +859,6 @@ func (p *Peer) dispatchCompact(ctx context.Context, msg wire.Message, establishe
 		}
 
 		return p.handleCompactBlock(ctx, m)
-
-	case *wire.MsgGetBlockTxn:
-		// spec §2: we never announce compact blocks, so a peer should never
-		// ask; SVNode's own serving handler (net_processing.cpp:4723, which
-		// dispatches to ProcessGetBlockTxnMessage at :2746) is not carried
-		// here at all.
-		p.cfg.Logger.Debugf("[svp2p] ignoring getblocktxn from %s: compact blocks are receive-only",
-			p.cfg.Conn.RemoteAddr())
 	}
 
 	return nil
