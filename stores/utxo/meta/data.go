@@ -425,6 +425,10 @@ func (d *Data) MetaBytes() ([]byte, error) {
 	return d.MetaBytesInto(nil)
 }
 
+// MetaFlagBits is the flag bits MetaBytesInto writes in the flags byte: bit 0 IsCoinbase to bit 6
+// RollingBack.
+const MetaFlagBits = byte(0b1111111)
+
 // MetaBytesInto is MetaBytes that serializes into the caller-provided buffer's
 // backing array when it is large enough, reusing its capacity instead of
 // allocating a fresh slice. The caller passes dst[:0] (any length is reset) and

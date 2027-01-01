@@ -2,18 +2,23 @@ package subtreevalidation
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -166,32 +171,99 @@ func TestProcessTxMetaUsingCache_PartialEntryTreatedAsMiss(t *testing.T) {
 	require.False(t, txMetaSlice[0].isSet, "partial entry must not be marked as set")
 }
 
+// A complete entry still in the create-first "creating" state is a miss, and the store then resolves it.
+// The block path leaves the entry in the cache; the subtree path replaces it. Strict lane input is the same.
 func TestProcessTxMetaUsingCache_CreatingEntryTreatedAsMiss(t *testing.T) {
-	cache := setupTestCache(t)
-	server := setupCacheTestServer(t, cache, 4, 1000)
-	ctx := context.Background()
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
+		t.Run(fmt.Sprintf("lanes=%v", migration == settings.LaneMigrationLanes), func(t *testing.T) {
+			ctx := context.Background()
 
-	// A complete entry (valid parents) but still in the create-first "creating"
-	// state must be treated as a miss so the store fallback re-checks it — parity
-	// with the store path (processTxMetaUsingStore treats Creating=true as missing).
-	hash := chainhash.HashH([]byte("creating-cache-entry"))
-	creating := &meta.Data{
-		Fee:         100,
-		SizeInBytes: 250,
-		// One parent, one vout (packed layout: count=1, vout=0).
-		TxInpoints: subtree.NewTxInpointsFromPacked([]chainhash.Hash{chainhash.HashH([]byte("parent"))}, []uint32{1, 0}),
-		BlockIDs:   []uint32{},
-		Creating:   true,
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = migration
+
+			utxoStoreURL, err := url.Parse(fmt.Sprintf("sqlitememory:///creating_cache_entry_%v", migration))
+			require.NoError(t, err)
+
+			utxoStore, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, utxoStoreURL)
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
+
+			c, err := txmetacache.NewTxMetaCache(ctx, tSettings, ulogger.TestLogger{}, utxoStore, testCacheBucket)
+			require.NoError(t, err)
+
+			cache := c.(*txmetacache.TxMetaCache)
+			server := setupCacheTestServer(t, cache, 4, 1000)
+			server.settings.UtxoStore.LaneMigration = migration
+
+			finishedHash := chainhash.HashH([]byte("finished-cache-entry"))
+			finished := &meta.Data{
+				Fee:         100,
+				SizeInBytes: 250,
+				// One parent, one vout (packed layout: count=1, vout=0).
+				TxInpoints:   subtree.NewTxInpointsFromPacked([]chainhash.Hash{chainhash.HashH([]byte("parent"))}, []uint32{1, 0}),
+				BlockIDs:     []uint32{},
+				LanePosition: lane.Pack(2, 7),
+			}
+
+			// The store holds this record finished; the cache entry is the same record still creating.
+			tx := bt.NewTx()
+			require.NoError(t, tx.From("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", 0, "76a91476a04053bda0a88bda5177b86a15c3b29f55987388ac", 2_000))
+			tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x01, 0x01})
+			require.NoError(t, tx.AddP2PKHOutputFromAddress("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", 1_000))
+
+			creating, _, err := utxoStore.SpendAndCreate(ctx, tx, 0, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(2, 8)))
+			require.NoError(t, err)
+
+			creatingHash := *tx.TxIDChainHash()
+			creating.Creating = true
+
+			require.NoError(t, cache.SetCache(&finishedHash, finished))
+			require.NoError(t, cache.SetCache(&creatingHash, creating))
+
+			txHashes := []chainhash.Hash{finishedHash, creatingHash}
+			blockSlice := make([]metaSliceItem, len(txHashes))
+
+			missed, err := server.processBlockTxMetaUsingCache(ctx, txHashes, blockSlice)
+			require.NoError(t, err)
+			require.Equal(t, 1, missed)
+
+			missed, err = server.processTxMetaUsingStore(ctx, txHashes, blockSlice, nil, nil, true, false, true)
+			require.NoError(t, err)
+			require.Zero(t, missed)
+			require.True(t, blockSlice[1].isSet)
+			require.False(t, blockSlice[1].creating)
+
+			txMetaSlice := make([]metaSliceItem, len(txHashes))
+
+			missed, err = server.processTxMetaUsingCache(ctx, txHashes, txMetaSlice, false)
+			require.NoError(t, err)
+			require.Equal(t, 1, missed, "a Creating=true cache entry must be treated as a miss, matching the store path")
+			require.True(t, txMetaSlice[0].isSet)
+			require.False(t, txMetaSlice[1].isSet, "a creating entry must not be served as a hit")
+
+			missed, err = server.processTxMetaUsingStore(ctx, txHashes, txMetaSlice, nil, nil, true, false, false)
+			require.NoError(t, err)
+			require.Zero(t, missed)
+			require.True(t, txMetaSlice[1].isSet)
+			require.False(t, txMetaSlice[1].creating)
+
+			fromCache := make([]metaSliceItem, len(txHashes))
+
+			missed, err = server.processTxMetaUsingCache(ctx, txHashes, fromCache, false)
+			require.NoError(t, err)
+			require.Zero(t, missed, "the store read replaces the creating entry")
+			require.True(t, fromCache[1].isSet)
+
+			if migration == settings.LaneMigrationLanes {
+				require.Equal(t, finished.LanePosition, txMetaSlice[0].lanePosition)
+				// The store returns a position only to a read that names fields.LanePosition.
+				require.Equal(t, lane.Pack(2, 8), blockSlice[1].lanePosition)
+				require.Equal(t, lane.Pack(2, 8), txMetaSlice[1].lanePosition)
+				require.Equal(t, lane.Pack(2, 8), fromCache[1].lanePosition)
+			}
+		})
 	}
-	require.NoError(t, cache.SetCache(&hash, creating))
-
-	txHashes := []chainhash.Hash{hash}
-	txMetaSlice := make([]metaSliceItem, 1)
-
-	missed, err := server.processTxMetaUsingCache(ctx, txHashes, txMetaSlice, false)
-	require.NoError(t, err)
-	require.Equal(t, 1, missed, "a Creating=true cache entry must be treated as a miss, matching the store path")
-	require.False(t, txMetaSlice[0].isSet, "a creating entry must not be served as a hit")
 }
 
 func TestProcessTxMetaUsingCache_CoinbaseEntryWithNoParentsIsHit(t *testing.T) {

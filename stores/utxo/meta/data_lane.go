@@ -20,7 +20,8 @@ import (
 //	[2:10]   own lane position, uint64 LE
 //	[10:18]  Fee, uint64 LE
 //	[18:26]  SizeInBytes, uint64 LE
-//	[26]     flags, as MetaBytes (bit 0 IsCoinbase, 1 Frozen, 2 Conflicting, 3 Locked, 4 InBlock)
+//	[26]     flags, the low five bits of MetaBytes' (bit 0 IsCoinbase, 1 Frozen, 2 Conflicting,
+//	         3 Locked, 4 InBlock), without Creating and RollingBack
 //	[27:]    TxInpoints, serialized as go-subtree serializes them
 //	then     one 8-byte lane position per distinct parent, in TxInpoints parent order
 //
@@ -134,7 +135,8 @@ func NewDataFromLaneMetaBytes(b []byte, d *Data) ([]uint64, error) {
 	return parents, nil
 }
 
-// metaFlags is the flags byte MetaBytes writes.
+// metaFlags is the lane encoding's flags byte: the low five bits of the one MetaBytes writes,
+// without Creating and RollingBack.
 func (d *Data) metaFlags() byte {
 	var f byte
 
@@ -340,9 +342,9 @@ func walkCacheForm(b []byte) cacheFormWalk {
 		return cacheFormWalk{fault: cacheFormTooShort}
 	}
 
-	// The flags byte ends MetaBytes' header; CacheBytesInto writes only the five known bits, as
-	// LaneMetaBytesView requires of the lane encoding.
-	if b[metaBytesHeader-1]&^0b11111 != 0 {
+	// The flags byte ends MetaBytes' header; CacheBytesInto writes it as MetaBytesInto does, with no
+	// bit outside MetaFlagBits.
+	if b[metaBytesHeader-1]&^MetaFlagBits != 0 {
 		return cacheFormWalk{fault: cacheFormFlags}
 	}
 

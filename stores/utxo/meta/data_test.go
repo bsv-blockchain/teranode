@@ -184,6 +184,13 @@ func Test_InBlockFlagRoundtrip(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, d2.RollingBack, "a creating record that is not rolling back must not read as rolling back")
 		require.True(t, d2.Creating)
+
+		data.IsCoinbase, data.Frozen, data.Conflicting, data.Locked, data.InBlock = true, true, true, true, true
+		data.Creating, data.RollingBack = true, true
+
+		mb, err = data.MetaBytes()
+		require.NoError(t, err)
+		require.Equal(t, MetaFlagBits, mb[16], "MetaFlagBits is every flag bit MetaBytes writes")
 	})
 }
 

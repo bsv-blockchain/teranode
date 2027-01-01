@@ -95,19 +95,33 @@ func TestNewDataFromLaneMetaBytesRejects(t *testing.T) {
 	zeroParent := append([]byte{}, good...)
 	copy(zeroParent[len(zeroParent)-8:], make([]byte, 8))
 
-	badFlags := append([]byte{}, good...)
-	badFlags[26] |= 0x80
+	flagged := func(bit byte) []byte {
+		b := append([]byte{}, good...)
+		b[26] |= bit
+
+		return b
+	}
+
+	// The view refuses these too: Creating, RollingBack and the bit nothing writes.
+	creatingFlag, rollingBackFlag, unknownFlag := flagged(0x20), flagged(0x40), flagged(0x80)
+
+	for _, b := range [][]byte{creatingFlag, rollingBackFlag, unknownFlag} {
+		_, err := LaneMetaBytesView(b)
+		require.Error(t, err, "flags %#x", b[26])
+	}
 
 	for name, b := range map[string][]byte{
-		"legacy MetaBytes": legacy,
-		"empty":            {},
-		"wrong magic":      append([]byte{0xA6}, good[1:]...),
-		"version 2":        append([]byte{LaneMetaMagic, 2}, good[2:]...),
-		"truncated":        good[:len(good)-1],
-		"trailing":         append(append([]byte{}, good...), 0),
-		"zero own":         zeroOwn,
-		"zero parent":      zeroParent,
-		"unknown flag":     badFlags,
+		"legacy MetaBytes":  legacy,
+		"empty":             {},
+		"wrong magic":       append([]byte{0xA6}, good[1:]...),
+		"version 2":         append([]byte{LaneMetaMagic, 2}, good[2:]...),
+		"truncated":         good[:len(good)-1],
+		"trailing":          append(append([]byte{}, good...), 0),
+		"zero own":          zeroOwn,
+		"zero parent":       zeroParent,
+		"creating flag":     creatingFlag,
+		"rolling back flag": rollingBackFlag,
+		"unknown flag":      unknownFlag,
 	} {
 		before := Data{Fee: 77}
 		_, err := NewDataFromLaneMetaBytes(b, &before)
@@ -177,8 +191,9 @@ func TestNewDataFromLaneMetaBytesRefusesWhatTheEncoderWouldNotWrite(t *testing.T
 	}
 }
 
-// Every flag round-trips on its own and together, and each lands on the bit MetaBytes uses.
-func TestLaneMetaBytesKeepsEveryFlag(t *testing.T) {
+// The five flags the lane encoding carries round-trip on their own and together, each on the bit
+// MetaBytes uses. It leaves out Creating and RollingBack, so its decoders never see them.
+func TestLaneMetaBytesKeepsItsFiveFlags(t *testing.T) {
 	set := map[string]func(*Data){
 		"coinbase":    func(d *Data) { d.IsCoinbase = true },
 		"frozen":      func(d *Data) { d.Frozen = true },
@@ -189,6 +204,7 @@ func TestLaneMetaBytesKeepsEveryFlag(t *testing.T) {
 		"all": func(d *Data) {
 			d.IsCoinbase, d.Frozen, d.Conflicting, d.Locked, d.InBlock = true, true, true, true, true
 		},
+		"creating and rolling back": func(d *Data) { d.Creating, d.RollingBack = true, true },
 	}
 
 	for name, apply := range set {
@@ -201,7 +217,7 @@ func TestLaneMetaBytesKeepsEveryFlag(t *testing.T) {
 
 		legacy, err := d.MetaBytes()
 		require.NoError(t, err, name)
-		require.Equal(t, legacy[16], b[26], "%s: the flags byte is MetaBytes' own", name)
+		require.Equal(t, legacy[16]&0b11111, b[26], "%s: the flags byte is MetaBytes' low five bits", name)
 
 		var got Data
 
@@ -210,6 +226,11 @@ func TestLaneMetaBytesKeepsEveryFlag(t *testing.T) {
 		require.Equal(t,
 			[5]bool{d.IsCoinbase, d.Frozen, d.Conflicting, d.Locked, d.InBlock},
 			[5]bool{got.IsCoinbase, got.Frozen, got.Conflicting, got.Locked, got.InBlock}, name)
+		require.False(t, got.Creating, name)
+		require.False(t, got.RollingBack, name)
+
+		_, err = LaneMetaBytesView(b)
+		require.NoError(t, err, name)
 	}
 }
 
@@ -317,6 +338,18 @@ func TestCachedPositionOf(t *testing.T) {
 
 	cutInVouts := valid[:metaBytesHeader+4+parentCount*chainhash.HashSize+2]
 
+	creating, _ := laneSample()
+	creating.Creating = true
+
+	creatingForm, err := creating.CacheBytes()
+	require.NoError(t, err)
+
+	// A rolling back record is always also creating.
+	creating.RollingBack = true
+
+	rollingBackForm, err := creating.CacheBytes()
+	require.NoError(t, err)
+
 	tests := []struct {
 		name string
 		in   []byte
@@ -325,6 +358,8 @@ func TestCachedPositionOf(t *testing.T) {
 		missing bool
 	}{
 		{"cache form", valid, d.LanePosition, false},
+		{"creating", creatingForm, d.LanePosition, false},
+		{"creating and rolling back", rollingBackForm, d.LanePosition, false},
 		{"plain MetaBytes", plain, 0, true},
 		{"empty", nil, 0, false},
 		{"truncated", valid[:len(valid)-3], 0, false},
@@ -458,7 +493,7 @@ func TestOwnCacheBytesViewRefusesWhatCacheBytesWouldNotWrite(t *testing.T) {
 		"zero position":          withPosition(lane.None),
 		"a lane and no position": withPosition(lane.Pack(4, 0)),
 		"the lane encoding":      laneContent,
-		"an unknown flag bit":    func() []byte { f := append([]byte(nil), content...); f[16] |= 0b100000; return f }(),
+		"an unknown flag bit":    func() []byte { f := append([]byte(nil), content...); f[16] |= 0b1000_0000; return f }(),
 		"empty":                  nil,
 	} {
 		_, _, err := OwnCacheBytesView(bad)

@@ -1648,11 +1648,14 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 		name      string
 		positions []uint64
 		refused   bool
+		// creating marks every value Creating, and the second one RollingBack too.
+		creating bool
 	}{
-		{"all valid", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false},
-		{"one without a position, first", []uint64{lane.None, lane.Pack(4, 11)}, true},
-		{"one without a position, last", []uint64{lane.Pack(3, 10), lane.None}, true},
-		{"two without a position", []uint64{lane.None, lane.Pack(4, 11), lane.None}, true},
+		{"all valid", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false, false},
+		{"all valid, creating", []uint64{lane.Pack(3, 10), lane.Pack(4, 11)}, false, true},
+		{"one without a position, first", []uint64{lane.None, lane.Pack(4, 11)}, true, false},
+		{"one without a position, last", []uint64{lane.Pack(3, 10), lane.None}, true, false},
+		{"two without a position", []uint64{lane.None, lane.Pack(4, 11), lane.None}, true, false},
 	}
 
 	for _, mode := range laneInputModes {
@@ -1669,6 +1672,8 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 
 						for i, position := range batch.positions {
 							hashes[i], datas[i] = laneInputMeta(uint64(i)+1, position)
+							datas[i].Creating = batch.creating
+							datas[i].RollingBack = batch.creating && i == 1
 							keys[i] = hashes[i][:]
 
 							var err error
@@ -1725,6 +1730,8 @@ func TestTxMetaCache_StrictLaneInput_Admit(t *testing.T) {
 							}
 
 							require.Equal(t, want, got.LanePosition)
+							require.Equal(t, datas[i].Creating, got.Creating)
+							require.Equal(t, datas[i].RollingBack, got.RollingBack)
 						}
 					})
 				}
@@ -1773,7 +1780,7 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				flagged, err := valid.CacheBytes()
 				require.NoError(t, err)
 
-				flagged[16] |= 0b100000
+				flagged[16] |= 0b1000_0000
 
 				inBlockHash, inBlock := laneInputMeta(6, lane.Pack(2, 8))
 				inBlock.InBlock = true
@@ -1816,10 +1823,45 @@ func TestTxMetaCache_StrictLaneInput_GetMetaCachedIntoAndGetMeta(t *testing.T) {
 				require.Equal(t, 2, hits)
 				require.Equal(t, valid.LanePosition, m.LanePosition)
 
-				// The last of the five flags the cache form knows, set, is no unknown flag.
+				// InBlock, set, is no unknown flag.
 				_, found, _, err = call(inBlockHash)
 				require.NoError(t, err)
 				require.True(t, found)
+
+				// Nor are Creating and RollingBack, which the typed writes put in as the record holds
+				// them. A rolling back record is always also creating.
+				creatingHash, creating := laneInputMeta(8, lane.Pack(2, 9))
+				creating.Creating = true
+
+				rollingHash, rolling := laneInputMeta(9, lane.Pack(2, 10))
+				rolling.Creating, rolling.RollingBack = true, true
+
+				for _, entry := range []struct {
+					hash chainhash.Hash
+					data *meta.Data
+				}{{creatingHash, creating}, {rollingHash, rolling}} {
+					require.NoError(t, c.SetCache(&entry.hash, entry.data))
+
+					ownMissing, malformed := refusals(lane.StrictReasonOwnMissing), refusals(lane.StrictReasonMalformed)
+
+					m, found, hits, err := call(entry.hash)
+					require.NoError(t, err)
+					require.True(t, found)
+					require.Equal(t, 2, hits)
+					require.True(t, m.Creating)
+					require.Equal(t, entry.data.LanePosition, m.LanePosition)
+					require.True(t, present(entry.hash))
+
+					var single meta.Data
+
+					require.NoError(t, c.GetMeta(ctx, &entry.hash, &single))
+					require.True(t, single.Creating)
+					require.Equal(t, entry.data.RollingBack, single.RollingBack)
+					require.Equal(t, entry.data.LanePosition, single.LanePosition)
+
+					require.InDelta(t, ownMissing, refusals(lane.StrictReasonOwnMissing), 0)
+					require.InDelta(t, malformed, refusals(lane.StrictReasonMalformed), 0)
+				}
 
 				ownMissing, malformed := refusals(lane.StrictReasonOwnMissing), refusals(lane.StrictReasonMalformed)
 
