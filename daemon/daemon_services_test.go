@@ -34,9 +34,10 @@ func TestNeedsLaneReader(t *testing.T) {
 // Start decides from the services the command line switches on. Each service that checks parents, and
 // the pruner, keeps a lane index; each that creates records takes a lane lease. A service that hands
 // its transactions to a validator (propagation, legacy, RPC) does either only when that validator runs in-process.
+// svp2p always does both: it creates a block's records itself.
 func TestLaneServicesWanted(t *testing.T) {
 	services := []string{serviceSubtreeValidationFormal, serviceBlockValidationFormal, serviceValidatorFormal,
-		serviceBlockAssemblyFormal, servicePropagationFormal, serviceLegacyFormal, serviceRPCFormal, servicePrunerFormal,
+		serviceBlockAssemblyFormal, servicePropagationFormal, serviceLegacyFormal, serviceSvp2pFormal, serviceRPCFormal, servicePrunerFormal,
 		serviceAssetFormal, serviceAlertFormal, serviceBlockPersisterFormal, serviceUtxoPersisterFormal, serviceNameP2PFormal, serviceBlockchainFormal}
 
 	only := func(on string) []string {
@@ -69,6 +70,8 @@ func TestLaneServicesWanted(t *testing.T) {
 		{servicePropagationFormal, false, false, false, false},
 		{serviceLegacyFormal, true, true, true, true},
 		{serviceLegacyFormal, false, false, false, true},
+		{serviceSvp2pFormal, true, true, true, true},
+		{serviceSvp2pFormal, false, true, true, true},
 		{serviceRPCFormal, true, true, true, true},
 		{serviceRPCFormal, false, false, false, false},
 		{serviceAssetFormal, true, false, false, false},
@@ -85,7 +88,7 @@ func TestLaneServicesWanted(t *testing.T) {
 }
 
 // startServices sets whether the process's UTXO store takes a lane lease before it starts anything:
-// a validator process takes one, legacy only with a local validator, and asset or the pruner none.
+// a validator or svp2p process takes one, legacy only with a local validator, and asset or the pruner none.
 func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 	for _, c := range []struct {
 		service    string
@@ -98,6 +101,7 @@ func TestStartServicesDecidesTheLaneLease(t *testing.T) {
 		{servicePrunerFormal, true, false, false},
 		{serviceLegacyFormal, true, true, true},
 		{serviceLegacyFormal, false, false, true},
+		{serviceSvp2pFormal, false, true, true},
 	} {
 		d := &Daemon{daemonStores: &Stores{skipLaneLease: c.wantLease, skipLaneStrict: c.wantStrict}, loggerFactory: func(string) ulogger.Logger { return ulogger.TestLogger{} }}
 
