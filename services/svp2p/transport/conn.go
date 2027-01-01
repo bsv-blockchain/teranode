@@ -624,10 +624,11 @@ func (c *Conn) decodeBody(hdr wireHeader, body io.Reader) (int, wire.Message, er
 }
 
 // ignoresBody reports whether the node has no use for a command whose body may
-// be large: getblocktxn always, because compact blocks are receive-only, and
-// cmpctblock while compact blocks are off.
+// be large: getblocktxn always, because compact blocks are receive-only, exttx
+// always, because no handler reads it, and cmpctblock while compact blocks are
+// off.
 func (c *Conn) ignoresBody(cmd string) bool {
-	return cmd == wire.CmdGetBlockTxn || (cmd == wire.CmdCmpctBlock && !c.cfg.AcceptCompactBlocks)
+	return cmd == wire.CmdGetBlockTxn || cmd == wire.CmdExtendedTx || (cmd == wire.CmdCmpctBlock && !c.cfg.AcceptCompactBlocks)
 }
 
 // copyPayload moves length payload bytes off the socket into dst and counts

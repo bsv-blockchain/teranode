@@ -367,6 +367,26 @@ func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
 	}
 }
 
+// No handler reads an exttx, so a small one must not be decoded and queued
+// outside the byte budget.
+func TestReadLoopDoesNotDeliverAnExtendedTx(t *testing.T) {
+	c, a := budgetConn(t, NewReceiveBudget(128<<20, 16<<20), time.Minute)
+
+	body := make([]byte, 200_000)
+
+	_, err := a.Write(frameHeader(wire.MainNet, wire.CmdExtendedTx, uint32(len(body)), [4]byte{}))
+	require.NoError(t, err)
+
+	_, err = a.Write(body)
+	require.NoError(t, err)
+
+	_, err = wire.WriteMessageN(a, wire.NewMsgVerAck(), wire.ProtocolVersion, wire.MainNet)
+	require.NoError(t, err)
+
+	require.IsType(t, &wire.MsgVerAck{}, (<-c.Inbound()).Message)
+	require.NoError(t, c.Err())
+}
+
 // budgetConn starts a Conn that shares budget and returns the peer's end.
 func budgetConn(t *testing.T, budget *ReceiveBudget, bodyTimeout time.Duration) (*Conn, net.Conn) {
 	t.Helper()
