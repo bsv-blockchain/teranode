@@ -171,8 +171,8 @@ func TestProcessTxMetaUsingCache_PartialEntryTreatedAsMiss(t *testing.T) {
 	require.False(t, txMetaSlice[0].isSet, "partial entry must not be marked as set")
 }
 
-// A complete entry still in the create-first "creating" state is a miss, as on the store path, and the
-// store fallback then resolves it and replaces the entry. Strict lane input treats it the same.
+// A complete entry still in the create-first "creating" state is a miss, and the store then resolves it.
+// The block path leaves the entry in the cache; the subtree path replaces it. Strict lane input is the same.
 func TestProcessTxMetaUsingCache_CreatingEntryTreatedAsMiss(t *testing.T) {
 	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationLanes} {
 		t.Run(fmt.Sprintf("lanes=%v", migration == settings.LaneMigrationLanes), func(t *testing.T) {
@@ -222,9 +222,21 @@ func TestProcessTxMetaUsingCache_CreatingEntryTreatedAsMiss(t *testing.T) {
 			require.NoError(t, cache.SetCache(&creatingHash, creating))
 
 			txHashes := []chainhash.Hash{finishedHash, creatingHash}
+			blockSlice := make([]metaSliceItem, len(txHashes))
+
+			missed, err := server.processBlockTxMetaUsingCache(ctx, txHashes, blockSlice)
+			require.NoError(t, err)
+			require.Equal(t, 1, missed)
+
+			missed, err = server.processTxMetaUsingStore(ctx, txHashes, blockSlice, nil, nil, true, false, true)
+			require.NoError(t, err)
+			require.Zero(t, missed)
+			require.True(t, blockSlice[1].isSet)
+			require.False(t, blockSlice[1].creating)
+
 			txMetaSlice := make([]metaSliceItem, len(txHashes))
 
-			missed, err := server.processTxMetaUsingCache(ctx, txHashes, txMetaSlice, false)
+			missed, err = server.processTxMetaUsingCache(ctx, txHashes, txMetaSlice, false)
 			require.NoError(t, err)
 			require.Equal(t, 1, missed, "a Creating=true cache entry must be treated as a miss, matching the store path")
 			require.True(t, txMetaSlice[0].isSet)
@@ -246,6 +258,7 @@ func TestProcessTxMetaUsingCache_CreatingEntryTreatedAsMiss(t *testing.T) {
 			if migration == settings.LaneMigrationLanes {
 				require.Equal(t, finished.LanePosition, txMetaSlice[0].lanePosition)
 				// The store returns a position only to a read that names fields.LanePosition.
+				require.Equal(t, lane.Pack(2, 8), blockSlice[1].lanePosition)
 				require.Equal(t, lane.Pack(2, 8), txMetaSlice[1].lanePosition)
 				require.Equal(t, lane.Pack(2, 8), fromCache[1].lanePosition)
 			}
