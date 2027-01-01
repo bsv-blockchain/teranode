@@ -113,6 +113,50 @@ func TestAssociation_AttachRefusesDuplicateType(t *testing.T) {
 	require.ErrorIs(t, a.Attach(general2), ErrStreamExists)
 }
 
+// A second stream buys no second share of the receive budget, and it is under the
+// handshake of the first.
+func TestAssociation_StreamsUseOneShareOfTheReceiveBudget(t *testing.T) {
+	budget := NewReceiveBudget(1<<20, 1000)
+
+	stream := func(streamType wire.StreamType) (*Conn, net.Conn) {
+		local, remote := net.Pipe()
+
+		cfg := testConfig()
+		cfg.StreamType = streamType
+		cfg.Budget = budget
+
+		t.Cleanup(func() { _ = remote.Close() })
+
+		return New(local, cfg), remote
+	}
+
+	general, generalFar := stream(wire.StreamTypeGeneral)
+	general.share.established.Store(true)
+
+	a := NewAssociation(general, nil)
+	a.Start(t.Context())
+
+	defer func() { _ = a.Close() }()
+
+	data1, data1Far := stream(wire.StreamTypeData1)
+	require.NoError(t, a.Attach(data1))
+
+	_, err := generalFar.Write(append(frameHeader(wire.MainNet, wire.CmdTx, 700, [4]byte{}), make([]byte, 600)...))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return budget.Outstanding() == 600 }, 5*time.Second, time.Millisecond)
+
+	tx := wire.NewMsgTx(1)
+	tx.AddTxOut(wire.NewTxOut(0, make([]byte, 500)))
+
+	_, err = wire.WriteMessageN(data1Far, tx, wire.ProtocolVersion, wire.MainNet)
+	require.NoError(t, err)
+
+	in := <-a.Inbound()
+	require.NotNil(t, in.RefusedTx)
+	require.Equal(t, tx.TxHash(), *in.RefusedTx)
+	require.Equal(t, int64(600), budget.Outstanding())
+}
+
 // stream_policy.cpp:187-195 BlockPriority routes block, ping and pong to DATA1
 // when it is present, and association.cpp:205-210 falls back to GENERAL when
 // the requested type is absent.

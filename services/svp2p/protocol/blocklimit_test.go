@@ -145,17 +145,20 @@ func TestOutbound_Data1CarriesTheConfiguredBlockPayloadCap(t *testing.T) {
 	requireChargedToTheNodeBudget(t, m, peer.Conns()...)
 }
 
-// requireChargedToTheNodeBudget declares a tx on each connection and expects the
-// one node-wide budget to hold them all before any body arrives.
+// requireChargedToTheNodeBudget sends part of a tx on each connection and expects
+// the one node-wide budget to hold exactly the bytes that arrived.
 func requireChargedToTheNodeBudget(t *testing.T, m *PeerManager, conns ...net.Conn) {
 	t.Helper()
 
-	const declared = 1000
+	const (
+		declared = 1000
+		arrived  = 400
+	)
 
 	require.Len(t, conns, 2)
 
 	for _, nc := range conns {
-		frame := make([]byte, wire.MessageHeaderSize)
+		frame := make([]byte, wire.MessageHeaderSize+arrived)
 		binary.LittleEndian.PutUint32(frame[0:4], uint32(m.tSettings.ChainCfgParams.Net))
 		copy(frame[4:4+wire.CommandSize], wire.CmdTx)
 		binary.LittleEndian.PutUint32(frame[16:20], declared)
@@ -164,6 +167,6 @@ func requireChargedToTheNodeBudget(t *testing.T, m *PeerManager, conns ...net.Co
 		require.NoError(t, err)
 	}
 
-	require.Eventually(t, func() bool { return m.recvBudget.Outstanding() == int64(len(conns)*declared) },
+	require.Eventually(t, func() bool { return m.recvBudget.Outstanding() == int64(len(conns)*arrived) },
 		5*time.Second, 10*time.Millisecond, "every stream must charge the node-wide receive budget")
 }

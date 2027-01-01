@@ -14,63 +14,120 @@ import (
 // node a handshake, a ping or a headers reply, only a large inventory list.
 const unchargedPayloadBytes = 256 << 10
 
-// ReceiveBudget is a node-wide counter of the payload bytes that every
-// connection holds in memory, from before a body is read until its message is
-// processed. SV Node bounds the same exposure with -maxreceivebuffer.
+// ReceiveBudget is a node-wide counter of the payload bytes that connections
+// hold for the messages it charges: every tx and cmpctblock, and any other
+// buffered message above unchargedPayloadBytes. Smaller messages are not
+// counted, and streamed blocks and blocktxn are not held. SV Node bounds the
+// same exposure with -maxreceivebuffer.
 //
-// It refuses a charge that would pass the limit, except when nothing is
-// outstanding, so one message larger than the whole limit still gets through,
-// one at a time. It counts payload bytes; the decoded form takes several times
-// that.
+// Bytes are charged as they arrive, so a header reserves nothing. One peer holds
+// at most peerLimit of the limit.
+//
+// A transaction above peerLimit could never fit, so the node takes one of those
+// at a time in the oversize slot, which is outside the limit. A peer that holds
+// the slot therefore delays only other oversize transactions. All charged bytes
+// together are at most limit plus the largest transaction a connection delivers.
+//
+// It counts payload bytes; the decoded form takes several times that.
 type ReceiveBudget struct {
-	mu    sync.Mutex
-	limit int64
-	used  int64
+	mu        sync.Mutex
+	limit     int64
+	peerLimit int64
+	used      int64
+
+	// oversize is the bytes in the oversize slot, and oversizeTaken whether a
+	// charge holds it.
+	oversize      int64
+	oversizeTaken bool
 }
 
-func NewReceiveBudget(limit int64) *ReceiveBudget {
-	return &ReceiveBudget{limit: limit}
+func NewReceiveBudget(limit, peerLimit int64) *ReceiveBudget {
+	return &ReceiveBudget{limit: limit, peerLimit: peerLimit}
 }
 
-// TryCharge reserves n bytes and reports whether the reservation was granted.
-// A nil budget grants every charge.
-func (b *ReceiveBudget) TryCharge(n int64) (*Charge, bool) {
-	if b == nil {
-		return nil, true
-	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if b.used > 0 && b.used+n > b.limit {
-		return nil, false
-	}
-
-	b.used += n
-
-	return newCharge(b, n), true
-}
-
-// Outstanding reports the bytes currently reserved.
+// Outstanding reports the bytes currently charged, the oversize slot included.
 func (b *ReceiveBudget) Outstanding() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return b.used
+	return b.used + b.oversize
 }
 
-// Charge is one reservation in a ReceiveBudget. It has one owner at a time.
-// Every method is safe on a nil Charge, which reserves nothing.
-type Charge struct {
+// peerShare is what one peer holds of a ReceiveBudget. Every stream of an
+// association uses the same one, so a second stream buys no second share. A nil
+// budget means no bound.
+type peerShare struct {
 	budget *ReceiveBudget
-	n      atomic.Int64
+
+	// used is guarded by budget.mu.
+	used int64
+
+	// established is set once the peer has sent its version and verack.
+	established atomic.Bool
 }
 
-func newCharge(b *ReceiveBudget, n int64) *Charge {
-	c := &Charge{budget: b}
-	c.n.Store(n)
+// fits reports whether a body of n bytes can ever be charged to the share.
+func (s *peerShare) fits(n uint64) bool {
+	return s.budget == nil || n <= uint64(s.budget.peerLimit) //nolint:gosec // a limit is never negative
+}
 
-	return c
+// newCharge opens an empty charge for a body of n bytes. mayOversize lets a body
+// that can never fit the share use the oversize slot.
+func (s *peerShare) newCharge(n uint64, mayOversize bool) *Charge {
+	if s.budget == nil {
+		return nil
+	}
+
+	return &Charge{share: s, mayOversize: mayOversize && !s.fits(n)}
+}
+
+// Charge is the bytes one message holds in a ReceiveBudget. It has one owner at
+// a time. Every method is safe on a nil Charge, which charges nothing.
+type Charge struct {
+	share       *peerShare
+	mayOversize bool
+
+	// The rest is guarded by the budget's mutex. shared counts against the peer
+	// and the limit, oversize against the slot, which the charge holds while
+	// holdsSlot is set.
+	shared    int64
+	oversize  int64
+	holdsSlot bool
+}
+
+// grow adds n bytes and reports whether they were granted. What the charge
+// already holds stays until Release.
+func (c *Charge) grow(n int64) bool {
+	if c == nil {
+		return true
+	}
+
+	b := c.share.budget
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !c.holdsSlot {
+		if c.share.used+n <= b.peerLimit && b.used+n <= b.limit {
+			c.shared += n
+			c.share.used += n
+			b.used += n
+
+			return true
+		}
+
+		if !c.mayOversize || b.oversizeTaken {
+			return false
+		}
+
+		c.holdsSlot = true
+		b.oversizeTaken = true
+	}
+
+	c.oversize += n
+	b.oversize += n
+
+	return true
 }
 
 // Release returns the bytes to the budget. A second call does nothing.
@@ -79,36 +136,57 @@ func (c *Charge) Release() {
 		return
 	}
 
-	n := c.n.Swap(0)
+	b := c.share.budget
 
-	c.budget.mu.Lock()
-	c.budget.used -= n
-	c.budget.mu.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	c.share.used -= c.shared
+	b.used -= c.shared
+	b.oversize -= c.oversize
+
+	if c.holdsSlot {
+		b.oversizeTaken = false
+	}
+
+	c.shared, c.oversize, c.holdsSlot = 0, 0, false
 }
 
-// Take moves the reservation to a new owner. A later Release of c does nothing,
-// so a caller can defer its own Release and still hand the bytes on.
+// Take moves the bytes to a new owner. A later Release of c does nothing, so a
+// caller can defer its own Release and still hand the bytes on.
 func (c *Charge) Take() *Charge {
 	if c == nil {
 		return nil
 	}
 
-	return newCharge(c.budget, c.n.Swap(0))
+	b := c.share.budget
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	taken := *c
+	c.shared, c.oversize, c.holdsSlot = 0, 0, false
+
+	return &taken
 }
 
 // InboundMessage is one entry of an inbound channel. Its receiver owns Charge
-// and must release it once it no longer holds the message.
+// and must release it once it no longer holds the message. Exactly one of
+// Message, RefusedTx and RefusedBlock is set.
 type InboundMessage struct {
-	// Message is nil when RefusedTx is set.
 	Message wire.Message
 
-	// Charge is the message's share of the receive budget, nil for a small
+	// Charge is what the message holds of the receive budget, nil for a small
 	// message.
 	Charge *Charge
 
 	// RefusedTx is the id of a transaction that the budget refused. Its body
 	// was read off the socket and dropped.
 	RefusedTx *chainhash.Hash
+
+	// RefusedBlock is the header of a cmpctblock that the budget refused. The
+	// rest of its body was read off the socket and dropped.
+	RefusedBlock *wire.BlockHeader
 }
 
 // ReleaseInbound takes the messages nobody will process off an inbound channel

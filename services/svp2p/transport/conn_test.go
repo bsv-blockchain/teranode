@@ -197,6 +197,7 @@ func TestReadLoopDoesNotAllocateADeclaredPayload(t *testing.T) {
 			cfg.AcceptCompactBlocks = true
 
 			c := New(b, cfg)
+			c.share.established.Store(true)
 			c.Start(context.Background())
 
 			defer c.Close()
@@ -247,6 +248,7 @@ func TestReadLoopReadsOrSkipsALargeTx(t *testing.T) {
 			cfg.MaxTxPayload = tc.maxTxPayload
 
 			c := New(b, cfg)
+			c.share.established.Store(true)
 			c.Start(context.Background())
 
 			defer c.Close()
@@ -285,6 +287,7 @@ func TestReadLoopChecksumsALargeTx(t *testing.T) {
 	cfg.MaxTxPayload = 4 << 20
 
 	c := New(b, cfg)
+	c.share.established.Store(true)
 	c.Start(context.Background())
 
 	payload := make([]byte, 3<<20)
@@ -322,8 +325,10 @@ func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
 		name     string
 		command  string
 		declared uint32
+		compact  bool
 	}{
 		{name: "cmpctblock with compact blocks off", command: wire.CmdCmpctBlock, declared: 4_000_000_000},
+		{name: "cmpctblock above an idle budget", command: wire.CmdCmpctBlock, declared: 4_000_000_000, compact: true},
 		{name: "getblocktxn", command: wire.CmdGetBlockTxn, declared: 119_000_000},
 	}
 
@@ -334,8 +339,11 @@ func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
 
 			cfg := testConfig()
 			cfg.MaxBlockPayload = 4 << 30
+			cfg.AcceptCompactBlocks = tc.compact
+			cfg.Budget = NewReceiveBudget(128<<20, 128<<20)
 
 			c := New(b, cfg)
+			c.share.established.Store(true)
 			c.Start(context.Background())
 
 			defer c.Close()
@@ -353,6 +361,7 @@ func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
 			}
 
 			require.Less(t, liveHeap()-before, int64(16<<20))
+			require.Zero(t, cfg.Budget.Outstanding())
 			require.NoError(t, c.Err())
 		})
 	}
@@ -372,6 +381,7 @@ func budgetConn(t *testing.T, budget *ReceiveBudget, bodyTimeout time.Duration) 
 	cfg.ChargedBodyTimeout = bodyTimeout
 
 	c := New(b, cfg)
+	c.share.established.Store(true)
 	c.Start(context.Background())
 
 	t.Cleanup(func() {
@@ -382,8 +392,50 @@ func budgetConn(t *testing.T, budget *ReceiveBudget, bodyTimeout time.Duration) 
 	return c, a
 }
 
+// A peer that has not finished the version handshake gets no share of the budget:
+// its bodies are read and dropped. A verack with no version before it is not one.
+func TestReadLoopDropsChargedBodiesBeforeTheHandshake(t *testing.T) {
+	a, b := net.Pipe()
+
+	cfg := testConfig()
+	cfg.Budget = NewReceiveBudget(1<<30, 1<<30)
+
+	c := New(b, cfg)
+	c.Start(context.Background())
+
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = a.Close()
+	})
+
+	send := func(msg wire.Message) {
+		_, err := wire.WriteMessageN(a, msg, wire.ProtocolVersion, wire.MainNet)
+		require.NoError(t, err)
+	}
+
+	addr := wire.NewNetAddressIPPort(nil, 8333, 0)
+	tx := wire.NewMsgTx(1)
+
+	for _, msg := range []wire.Message{wire.NewMsgVerAck(), wire.NewMsgVersion(addr, addr, 1, 0)} {
+		send(tx)
+		send(msg)
+		require.IsType(t, msg, (<-c.Inbound()).Message, "the tx before it must be dropped")
+		require.Zero(t, cfg.Budget.Outstanding())
+	}
+
+	send(wire.NewMsgVerAck())
+	require.IsType(t, &wire.MsgVerAck{}, (<-c.Inbound()).Message)
+
+	send(tx)
+
+	in := <-c.Inbound()
+	require.IsType(t, tx, in.Message)
+	require.Equal(t, int64(tx.SerializeSize()), cfg.Budget.Outstanding())
+}
+
 // A body the budget refuses is read off the socket without a buffer and the
-// connection stays aligned. Only a tx is reported, so it can be asked for again.
+// connection stays aligned. A tx and a cmpctblock are reported, so that the node
+// can ask for the transaction or the block again.
 func TestReadLoopDropsABodyTheBudgetRefuses(t *testing.T) {
 	tx := wire.NewMsgTx(1)
 	tx.AddTxOut(wire.NewTxOut(0, make([]byte, 3<<20)))
@@ -392,22 +444,35 @@ func TestReadLoopDropsABodyTheBudgetRefuses(t *testing.T) {
 
 	require.NoError(t, tx.BsvEncode(&txPayload, wire.ProtocolVersion, wire.BaseEncoding))
 
+	header := wire.BlockHeader{Version: 4, Nonce: 77, Timestamp: time.Unix(1_700_000_000, 0)}
+
+	compact := func(size int) []byte {
+		var payload bytes.Buffer
+
+		require.NoError(t, header.Serialize(&payload))
+
+		return append(payload.Bytes(), make([]byte, size)...)
+	}
+
 	cases := []struct {
 		name    string
 		command string
 		payload []byte
 	}{
 		{name: "tx", command: wire.CmdTx, payload: txPayload.Bytes()},
-		{name: "cmpctblock", command: wire.CmdCmpctBlock, payload: make([]byte, 100<<20)},
-		{name: "a large inv", command: wire.CmdInv, payload: make([]byte, unchargedPayloadBytes+1)},
+		{name: "cmpctblock", command: wire.CmdCmpctBlock, payload: compact(3 << 20)},
+		{name: "cmpctblock above a peer share", command: wire.CmdCmpctBlock, payload: compact(100 << 20)},
+		{name: "a large inv", command: wire.CmdInv, payload: make([]byte, 1<<20)},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			budget := NewReceiveBudget(1<<19 + 1)
+			const free = 100_000
 
-			held, ok := budget.TryCharge(1 << 19)
-			require.True(t, ok)
+			budget := NewReceiveBudget(1<<19+free, 4<<20)
+
+			held := (&peerShare{budget: budget}).newCharge(1<<19, false)
+			require.True(t, held.grow(1<<19))
 
 			defer held.Release()
 
@@ -417,11 +482,17 @@ func TestReadLoopDropsABodyTheBudgetRefuses(t *testing.T) {
 
 			writeRawFrame(t, a, wire.MainNet, tc.command, tc.payload)
 
-			if tc.command == wire.CmdTx {
+			switch tc.command {
+			case wire.CmdTx:
 				in := <-c.Inbound()
 				require.Nil(t, in.Message)
 				require.NotNil(t, in.RefusedTx)
 				require.Equal(t, tx.TxHash(), *in.RefusedTx)
+			case wire.CmdCmpctBlock:
+				in := <-c.Inbound()
+				require.Nil(t, in.Message)
+				require.NotNil(t, in.RefusedBlock)
+				require.Equal(t, header.BlockHash(), in.RefusedBlock.BlockHash())
 			}
 
 			require.Less(t, liveHeap()-before, int64(8<<20))
@@ -435,7 +506,7 @@ func TestReadLoopDropsABodyTheBudgetRefuses(t *testing.T) {
 	}
 }
 
-// The charge is taken from the declared length, before the body arrives, and
+// The charge grows with the bytes that arrive, not with the declared length, and
 // comes back on every way the read can end without a consumer.
 func TestReadLoopReleasesTheChargeOfAFailedBody(t *testing.T) {
 	const declared = 3 << 20
@@ -467,15 +538,16 @@ func TestReadLoopReleasesTheChargeOfAFailedBody(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			budget := NewReceiveBudget(1 << 30)
+			budget := NewReceiveBudget(1<<30, 1<<30)
 			c, a := budgetConn(t, budget, tc.timeout)
 
 			_, err := a.Write(frameHeader(wire.MainNet, wire.CmdTx, declared, [4]byte{1, 2, 3, 4}))
 			require.NoError(t, err)
+			require.Zero(t, budget.Outstanding())
 
 			_, err = a.Write([]byte{0})
 			require.NoError(t, err)
-			require.Equal(t, int64(declared), budget.Outstanding())
+			require.Eventually(t, func() bool { return budget.Outstanding() == 1 }, 5*time.Second, time.Millisecond)
 
 			tc.end(t, c, a)
 
@@ -491,10 +563,10 @@ func TestReadLoopReleasesTheChargeOfAFailedBody(t *testing.T) {
 	}
 }
 
-// One message larger than the whole budget is admitted when nothing is
-// outstanding, and the body timeout must not outlive the body it was set for.
-func TestReadLoopAdmitsAnOversizedBodyAlone(t *testing.T) {
-	budget := NewReceiveBudget(1000)
+// A transaction larger than the whole budget is taken through the oversize slot,
+// and the body timeout must not outlive the body it was set for.
+func TestReadLoopAdmitsAnOversizedTx(t *testing.T) {
+	budget := NewReceiveBudget(1000, 500)
 	c, a := budgetConn(t, budget, 500*time.Millisecond)
 
 	tx := wire.NewMsgTx(1)

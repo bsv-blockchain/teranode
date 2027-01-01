@@ -195,63 +195,10 @@ func (m *PeerManager) claimCompactBlock(sp *SyncPeer, header *wire.BlockHeader, 
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
-	if m.headerSync == nil || m.blockDownloader == nil || sp == nil || sp.State == nil {
-		return nil, 0, false, nil
+	node, accepted, out, score, err := m.acceptCompactHeader(sp, header, hash)
+	if !accepted {
+		return out, score, false, err
 	}
-
-	// net_processing.cpp:3721-3733: a header whose parent we do not hold is
-	// NOT run through AcceptBlockHeader — "Doesn't connect (or is genesis),
-	// instead of DoSing in AcceptBlockHeader, request deeper headers". The
-	// peer is not scored for announcing a block we are simply behind on; we
-	// ask for the headers that would connect it.
-	if _, known := m.headerIndex.Lookup(header.PrevBlock); !known {
-		// :3725 gates the push on !IsInitialBlockDownload(). This port's
-		// proxy for that predicate is HeaderSync.tipIsNearAdjustedTime, the
-		// same one BlockDownloader.maxDownloadTimeMicros uses and for the same
-		// stated reason: the work half of IsInitialBlockDownload has no
-		// counterpart here, so the age half carries it. Without the gate a
-		// peer can make a catching-up node emit one full locator per
-		// non-connecting announcement, which is a small message answered by a
-		// large one.
-		if !m.headerSync.tipIsNearAdjustedTime() {
-			m.logger.Debugf("[svp2p] ignoring non-connecting cmpctblock %s from %s: still in initial sync",
-				hash, peerAddrOf(sp))
-
-			return nil, 0, false, nil
-		}
-
-		m.logger.Debugf("[svp2p] cmpctblock %s from %s does not connect, asking for headers", hash, peerAddrOf(sp))
-
-		return []wire.Message{m.blockDownloader.getHeadersFor(chainhash.Hash{})}, 0, false, nil
-	}
-
-	// net_processing.cpp:3740-3762 ProcessNewBlockHeaders. A header already in
-	// the index is answered from it, the duplicate short-circuit
-	// AcceptBlockHeader takes at validation.cpp:6104-6117 and acceptHeaders
-	// documents at length.
-	node, known := m.headerIndex.Lookup(hash)
-
-	if !known {
-		inserted, headerScore, accepted, acceptErr := m.headerSync.acceptHeader(header, hash)
-		if acceptErr != nil {
-			return nil, headerScore, false, acceptErr
-		}
-
-		// net_processing.cpp:3743-3751: the refusal's own DoS value, applied
-		// only when it is above zero, exactly as a bad headers entry is.
-		if !accepted {
-			m.logger.Debugf("[svp2p] peer %s sent an invalid header via cmpctblock %s", peerAddrOf(sp), hash)
-
-			return nil, headerScore, false, nil
-		}
-
-		node = inserted
-	}
-
-	// net_processing.cpp:3789-3790 UpdateBlockAvailability, before any of the
-	// guards below, so a block we decline to reconstruct still counts as
-	// announced.
-	sp.State.updateBlockAvailability(m.headerIndex, hash)
 
 	if !m.blockDownloader.wantCompact(sp, node, m.activeTip) {
 		m.logger.Debugf("[svp2p] ignoring cmpctblock %s at height %d from %s: not wanted at tip height %d",
@@ -288,6 +235,86 @@ func (m *PeerManager) claimCompactBlock(sp *SyncPeer, header *wire.BlockHeader, 
 	m.blockDownloader.MarkBlockAsInFlight(sp, node, time.Now().UnixMicro())
 
 	return nil, 0, true, nil
+}
+
+// CompactBlockRefused takes the header of a cmpctblock the receive budget
+// refused as a plain header announcement. The peer may announce the block in no
+// other way, and the scheduler requests it by getdata only once the index holds
+// the header and the peer is known to have the block.
+func (m *PeerManager) CompactBlockRefused(sp *SyncPeer, header *wire.BlockHeader) ([]wire.Message, int, error) {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	_, _, out, score, err := m.acceptCompactHeader(sp, header, header.BlockHash())
+
+	return out, score, err
+}
+
+// acceptCompactHeader accepts the header of a cmpctblock into the index and
+// records that the peer has the block. accepted is false when the announcement
+// goes no further, in which case out, score and err are the verdict.
+//
+// Requires the caller to hold PeerManager's sync-state mutex.
+func (m *PeerManager) acceptCompactHeader(sp *SyncPeer, header *wire.BlockHeader, hash chainhash.Hash) (node HeaderNode, accepted bool, out []wire.Message, score int, err error) {
+	if m.headerSync == nil || m.blockDownloader == nil || sp == nil || sp.State == nil {
+		return HeaderNode{}, false, nil, 0, nil
+	}
+
+	// net_processing.cpp:3721-3733: a header whose parent we do not hold is
+	// NOT run through AcceptBlockHeader — "Doesn't connect (or is genesis),
+	// instead of DoSing in AcceptBlockHeader, request deeper headers". The
+	// peer is not scored for announcing a block we are simply behind on; we
+	// ask for the headers that would connect it.
+	if _, known := m.headerIndex.Lookup(header.PrevBlock); !known {
+		// :3725 gates the push on !IsInitialBlockDownload(). This port's
+		// proxy for that predicate is HeaderSync.tipIsNearAdjustedTime, the
+		// same one BlockDownloader.maxDownloadTimeMicros uses and for the same
+		// stated reason: the work half of IsInitialBlockDownload has no
+		// counterpart here, so the age half carries it. Without the gate a
+		// peer can make a catching-up node emit one full locator per
+		// non-connecting announcement, which is a small message answered by a
+		// large one.
+		if !m.headerSync.tipIsNearAdjustedTime() {
+			m.logger.Debugf("[svp2p] ignoring non-connecting cmpctblock %s from %s: still in initial sync",
+				hash, peerAddrOf(sp))
+
+			return HeaderNode{}, false, nil, 0, nil
+		}
+
+		m.logger.Debugf("[svp2p] cmpctblock %s from %s does not connect, asking for headers", hash, peerAddrOf(sp))
+
+		return HeaderNode{}, false, []wire.Message{m.blockDownloader.getHeadersFor(chainhash.Hash{})}, 0, nil
+	}
+
+	// net_processing.cpp:3740-3762 ProcessNewBlockHeaders. A header already in
+	// the index is answered from it, the duplicate short-circuit
+	// AcceptBlockHeader takes at validation.cpp:6104-6117 and acceptHeaders
+	// documents at length.
+	node, known := m.headerIndex.Lookup(hash)
+
+	if !known {
+		inserted, headerScore, accepted, acceptErr := m.headerSync.acceptHeader(header, hash)
+		if acceptErr != nil {
+			return HeaderNode{}, false, nil, headerScore, acceptErr
+		}
+
+		// net_processing.cpp:3743-3751: the refusal's own DoS value, applied
+		// only when it is above zero, exactly as a bad headers entry is.
+		if !accepted {
+			m.logger.Debugf("[svp2p] peer %s sent an invalid header via cmpctblock %s", peerAddrOf(sp), hash)
+
+			return HeaderNode{}, false, nil, headerScore, nil
+		}
+
+		node = inserted
+	}
+
+	// net_processing.cpp:3789-3790 UpdateBlockAvailability, before any of the
+	// caller's guards, so a block we decline to reconstruct still counts as
+	// announced.
+	sp.State.updateBlockAvailability(m.headerIndex, hash)
+
+	return node, true, nil, 0, nil
 }
 
 // holdCompactBlock records a partial block that is WAITING on a blocktxn. It

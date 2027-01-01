@@ -99,10 +99,16 @@ const (
 	recvQueueLen    = 128
 	writeTimeout    = 30 * time.Second
 
-	// receiveBudgetBytes bounds the payload bytes of every inbound message the
-	// node holds across all peers: being read, queued, or processed. Blocks and
-	// blocktxn are streamed and do not count.
-	receiveBudgetBytes = 128 << 20
+	// receiveBudgetBytes bounds the charged payload bytes the node holds across
+	// all peers, and peerReceiveBudgetBytes the part one peer holds: every tx and
+	// cmpctblock, and any other message above 256 KiB, while it is read, queued or
+	// processed. One transaction above the peer part is held outside both. See
+	// transport.ReceiveBudget.
+	//
+	// With the default legacy_maxPeersPerIP of 5, one host holds at most 5/8 of
+	// the budget.
+	receiveBudgetBytes     = 128 << 20
+	peerReceiveBudgetBytes = receiveBudgetBytes / 8
 
 	// defaultSyncTick is how often the manager runs the send pass the
 	// machines are clockless for: the net_processing.cpp SendMessages block
@@ -203,8 +209,8 @@ type PeerManager struct {
 	tSettings *settings.Settings
 	banList   *BanList
 
-	// recvBudget bounds the message bytes all peers together hold in memory,
-	// from before a body is read until the message is processed.
+	// recvBudget bounds the charged message bytes the peers hold in memory, each
+	// alone and all together, from their arrival until the message is processed.
 	recvBudget *transport.ReceiveBudget
 
 	// whitelist is the hosts whose misbehavior is neither scored nor banned.
@@ -363,7 +369,7 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		logger:          logger,
 		tSettings:       tSettings,
 		banList:         banList,
-		recvBudget:      transport.NewReceiveBudget(receiveBudgetBytes),
+		recvBudget:      transport.NewReceiveBudget(receiveBudgetBytes, peerReceiveBudgetBytes),
 		maxBlockPayload: BlockPayloadLimit(tSettings),
 		maxTxPayload:    TxPayloadLimit(tSettings),
 		peers:           make(map[*Peer]*SyncPeer),

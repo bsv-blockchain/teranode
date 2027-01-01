@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"hash"
 	"io"
 	"net"
 	"sync"
@@ -155,6 +156,7 @@ type queuedMsg struct {
 type Conn struct {
 	nc            net.Conn
 	cfg           Config
+	share         *peerShare
 	pver          atomic.Uint32
 	inbound       chan InboundMessage
 	inboundBlocks chan *BlockStream
@@ -182,6 +184,7 @@ func New(nc net.Conn, cfg Config) *Conn {
 	c := &Conn{
 		nc:      nc,
 		cfg:     cfg,
+		share:   &peerShare{budget: cfg.Budget},
 		inbound: make(chan InboundMessage, cfg.RecvQueueLen),
 		// Unbuffered: the read loop hands the socket to one consumer at a
 		// time and waits for it. See InboundBlocks.
@@ -238,6 +241,8 @@ func (c *Conn) readLoop() {
 	defer close(c.inbound)
 	defer close(c.inboundBlocks)
 	defer close(c.inboundTxns)
+
+	versionRead := false
 
 	for {
 		n, hdr, err := readWireHeader(c.nc)
@@ -300,8 +305,19 @@ func (c *Conn) readLoop() {
 			return
 		}
 
-		if in.Message == nil && in.RefusedTx == nil {
+		if in.Message == nil && in.RefusedTx == nil && in.RefusedBlock == nil {
 			continue
+		}
+
+		// Tracked here and not by the consumer, which runs behind this loop: a tx
+		// right after the verack must not be judged by a handshake still queued.
+		switch in.Message.(type) {
+		case *wire.MsgVersion:
+			versionRead = true
+		case *wire.MsgVerAck:
+			if versionRead {
+				c.share.established.Store(true)
+			}
 		}
 
 		select {
@@ -375,15 +391,11 @@ func (c *Conn) MaxTxPayload() uint64 {
 // It is reached only by basic frames, because an extended non-block header is
 // refused earlier, so the 24 byte header accounting stays correct.
 //
-// go-wire allocates the whole declared payload before it reads a byte. A
-// payload above the advertised receive limit is therefore read here first, into
-// a buffer that grows only with the bytes that arrive, so a header alone makes
-// this node allocate nothing.
-//
-// A large body is charged to the receive budget from its declared length, before
-// any of it is read. One the budget refuses is read off the socket and dropped.
-// The read loop never waits for the budget. An empty result with a nil error
-// means the payload was skipped.
+// go-wire allocates the whole declared payload before it reads a byte. A charged
+// body is therefore read here first, in chunks that are charged to the receive
+// budget as their bytes arrive. One the budget refuses is read off the socket
+// and dropped. The read loop never waits for the budget. An empty result with a
+// nil error means the payload was skipped.
 func (c *Conn) readBuffered(hdr wireHeader) (InboundMessage, error) {
 	if hdr.magic != c.cfg.Net {
 		return InboundMessage{}, errors.New(errors.ERR_NETWORK_INVALID_RESPONSE,
@@ -403,34 +415,32 @@ func (c *Conn) readBuffered(hdr wireHeader) (InboundMessage, error) {
 	if hdr.command == wire.CmdTx && hdr.length > c.MaxTxPayload() {
 		c.debugf("[svp2p] skipping a %d byte %s from %s: above the %d byte transaction limit", hdr.length, hdr.command, c.RemoteAddr(), c.MaxTxPayload())
 
-		return InboundMessage{}, c.copyPayload(io.Discard, hdr)
+		return InboundMessage{}, c.copyPayload(io.Discard, hdr.length)
 	}
 
 	if c.ignoresBody(hdr.command) {
 		c.debugf("[svp2p] skipping a %d byte %s from %s: this node ignores it", hdr.length, hdr.command, c.RemoteAddr())
 
-		return InboundMessage{}, c.copyPayload(io.Discard, hdr)
+		return InboundMessage{}, c.copyPayload(io.Discard, hdr.length)
 	}
 
 	if !isCharged(hdr) {
-		msg, err := c.decodeBody(hdr)
+		total, msg, err := c.decodeBody(hdr, c.nc)
+
+		if total > wire.MessageHeaderSize {
+			c.received.Add(uint64(total - wire.MessageHeaderSize)) //nolint:gosec // header bytes are already counted
+		}
 
 		return InboundMessage{Message: msg}, err
 	}
 
-	charge, granted := c.cfg.Budget.TryCharge(int64(hdr.length)) //nolint:gosec // bounded by maxBufferedPayload
-	if !granted {
-		return c.refuseBody(hdr)
+	if !c.share.established.Load() {
+		c.debugf("[svp2p] skipping a %d byte %s from %s: the handshake is not complete", hdr.length, hdr.command, c.RemoteAddr())
+
+		return InboundMessage{}, c.copyPayload(io.Discard, hdr.length)
 	}
 
-	msg, err := c.readChargedBody(hdr)
-	if err != nil {
-		charge.Release()
-
-		return InboundMessage{}, err
-	}
-
-	return InboundMessage{Message: msg, Charge: charge}, nil
+	return c.readCharged(hdr)
 }
 
 // isCharged reports whether a buffered message counts against the receive
@@ -440,78 +450,177 @@ func isCharged(hdr wireHeader) bool {
 	return hdr.command == wire.CmdTx || hdr.command == wire.CmdCmpctBlock || hdr.length > unchargedPayloadBytes
 }
 
-// readChargedBody is decodeBody under ChargedBodyTimeout. The limit covers the
-// whole body, because a limit per read lets a peer trickle one byte at a time.
-func (c *Conn) readChargedBody(hdr wireHeader) (wire.Message, error) {
-	if c.cfg.ChargedBodyTimeout <= 0 {
-		return c.decodeBody(hdr)
+// bodyChunkBytes is the most a charged body allocates ahead of the bytes that
+// arrive.
+const bodyChunkBytes = 64 << 10
+
+// readCharged reads one body under the receive budget. Only a transaction may
+// use the oversize slot: a block whose cmpctblock is refused arrives by getdata,
+// and a cmpctblock can be as large as the block limit.
+func (c *Conn) readCharged(hdr wireHeader) (InboundMessage, error) {
+	if hdr.command == wire.CmdCmpctBlock && !c.share.fits(hdr.length) {
+		return c.refuseBody(hdr, nil)
 	}
 
-	if err := c.nc.SetReadDeadline(time.Now().Add(c.cfg.ChargedBodyTimeout)); err != nil {
-		return nil, err
-	}
+	charge := c.share.newCharge(hdr.length, hdr.command == wire.CmdTx)
 
-	msg, err := c.decodeBody(hdr)
+	chunks, granted, err := c.receiveBody(hdr, charge)
 	if err != nil {
-		var timeout net.Error
+		charge.Release()
 
-		if errors.As(err, &timeout) && timeout.Timeout() {
-			return nil, errors.New(errors.ERR_NETWORK_TIMEOUT,
-				"svp2p: %d byte %s body not delivered within %s", hdr.length, hdr.command, c.cfg.ChargedBodyTimeout, err)
-		}
-
-		return nil, err
-	}
-
-	return msg, c.nc.SetReadDeadline(time.Time{})
-}
-
-// refuseBody reads a body the budget refused off the socket without a buffer. A
-// transaction is still hashed on the way, so the receiver can ask for it again.
-// Its id is also the message checksum, which is verified as on the decoding path.
-func (c *Conn) refuseBody(hdr wireHeader) (InboundMessage, error) {
-	c.debugf("[svp2p] dropping a %d byte %s from %s: receive budget exhausted", hdr.length, hdr.command, c.RemoteAddr())
-
-	if hdr.command != wire.CmdTx {
-		return InboundMessage{}, c.copyPayload(io.Discard, hdr)
-	}
-
-	digest := sha256.New()
-
-	if err := c.copyPayload(digest, hdr); err != nil {
 		return InboundMessage{}, err
 	}
 
-	hash := chainhash.Hash(sha256.Sum256(digest.Sum(nil)))
+	if !granted {
+		charge.Release()
 
-	if !bytes.Equal(hash[:4], hdr.raw[wire.MessageHeaderSize-4:]) {
+		return c.refuseBody(hdr, chunks)
+	}
+
+	_, msg, err := c.decodeBody(hdr, chunkReader(chunks))
+	if err != nil {
+		charge.Release()
+
+		return InboundMessage{}, err
+	}
+
+	return InboundMessage{Message: msg, Charge: charge}, nil
+}
+
+// receiveBody reads a body into chunks and grows charge by what arrives. It
+// stops, with granted false, at the first bytes the budget refuses; chunks then
+// holds everything read so far.
+//
+// ChargedBodyTimeout covers the whole body, because a limit per read lets a peer
+// trickle one byte at a time.
+func (c *Conn) receiveBody(hdr wireHeader, charge *Charge) (chunks [][]byte, granted bool, err error) {
+	if c.cfg.ChargedBodyTimeout > 0 {
+		if err = c.nc.SetReadDeadline(time.Now().Add(c.cfg.ChargedBodyTimeout)); err != nil {
+			return nil, false, err
+		}
+	}
+
+	granted = true
+
+	for remaining := hdr.length; remaining > 0 && granted; {
+		last := len(chunks) - 1
+
+		if last < 0 || len(chunks[last]) == cap(chunks[last]) {
+			chunks = append(chunks, make([]byte, 0, min(remaining, bodyChunkBytes)))
+			last++
+		}
+
+		chunk := chunks[last]
+
+		n, readErr := c.nc.Read(chunk[len(chunk):cap(chunk)])
+
+		c.received.Add(uint64(n)) //nolint:gosec // byte count is never negative
+
+		chunks[last] = chunk[:len(chunk)+n]
+		remaining -= uint64(n) //nolint:gosec // byte count is never negative
+
+		if readErr != nil && remaining > 0 {
+			return nil, false, c.bodyReadError(hdr, readErr)
+		}
+
+		granted = charge.grow(int64(n))
+	}
+
+	if c.cfg.ChargedBodyTimeout > 0 {
+		err = c.nc.SetReadDeadline(time.Time{})
+	}
+
+	return chunks, granted, err
+}
+
+func (c *Conn) bodyReadError(hdr wireHeader, err error) error {
+	if err == io.EOF { //nolint:errorlint // a socket read never wraps io.EOF
+		return io.ErrUnexpectedEOF
+	}
+
+	var timeout net.Error
+
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return errors.New(errors.ERR_NETWORK_TIMEOUT,
+			"svp2p: %d byte %s body not delivered within %s", hdr.length, hdr.command, c.cfg.ChargedBodyTimeout, err)
+	}
+
+	return err
+}
+
+func chunkReader(chunks [][]byte) io.Reader {
+	readers := make([]io.Reader, len(chunks))
+	for i, chunk := range chunks {
+		readers[i] = bytes.NewReader(chunk)
+	}
+
+	return io.MultiReader(readers...)
+}
+
+// refusedBody hashes a body that is not kept, and keeps its first bytes, which
+// in a cmpctblock are the block header.
+type refusedBody struct {
+	digest hash.Hash
+	prefix []byte
+}
+
+func (r *refusedBody) Write(p []byte) (int, error) {
+	if missing := wire.MaxBlockHeaderPayload - len(r.prefix); missing > 0 {
+		r.prefix = append(r.prefix, p[:min(missing, len(p))]...)
+	}
+
+	return r.digest.Write(p)
+}
+
+// refuseBody drops a body the budget refused: the chunks already read, then the
+// rest off the socket without a buffer. It reports what the receiver needs to
+// ask again: the id of a transaction, which is also its message checksum, or the
+// header of a cmpctblock.
+func (c *Conn) refuseBody(hdr wireHeader, chunks [][]byte) (InboundMessage, error) {
+	c.debugf("[svp2p] dropping a %d byte %s from %s: over the receive budget", hdr.length, hdr.command, c.RemoteAddr())
+
+	body := &refusedBody{digest: sha256.New()}
+	rest := hdr.length
+
+	for i, chunk := range chunks {
+		_, _ = body.Write(chunk)
+		rest -= uint64(len(chunk))
+		chunks[i] = nil
+	}
+
+	if err := c.copyPayload(body, rest); err != nil {
+		return InboundMessage{}, err
+	}
+
+	id := chainhash.Hash(sha256.Sum256(body.digest.Sum(nil)))
+
+	if !bytes.Equal(id[:4], hdr.raw[wire.MessageHeaderSize-4:]) {
 		return InboundMessage{}, errors.New(errors.ERR_NETWORK_INVALID_RESPONSE, "svp2p: %s payload checksum failed", hdr.command)
 	}
 
-	return InboundMessage{RefusedTx: &hash}, nil
-}
+	switch hdr.command {
+	case wire.CmdTx:
+		return InboundMessage{RefusedTx: &id}, nil
 
-// decodeBody reads one body off the socket and decodes it.
-func (c *Conn) decodeBody(hdr wireHeader) (wire.Message, error) {
-	var body io.Reader = c.nc
+	case wire.CmdCmpctBlock:
+		header := &wire.BlockHeader{}
 
-	if hdr.length > uint64(wire.DefaultMaxRecvPayloadLength) {
-		payload := &bytes.Buffer{}
-
-		if err := c.copyPayload(payload, hdr); err != nil {
-			return nil, err
+		if err := header.Deserialize(bytes.NewReader(body.prefix)); err != nil {
+			return InboundMessage{}, errors.New(errors.ERR_NETWORK_INVALID_RESPONSE, "svp2p: %s without a block header", hdr.command, err)
 		}
 
-		body = payload
+		return InboundMessage{RefusedBlock: header}, nil
 	}
 
+	return InboundMessage{}, nil
+}
+
+// decodeBody decodes one message from its header and body, and reports the
+// bytes go-wire consumed, the header included.
+func (c *Conn) decodeBody(hdr wireHeader, body io.Reader) (int, wire.Message, error) {
 	total, msg, _, err := wire.ReadMessageWithEncodingN(io.MultiReader(bytes.NewReader(hdr.raw[:]), body), c.pver.Load(), c.cfg.Net, wire.BaseEncoding)
 
-	if body == c.nc && total > wire.MessageHeaderSize {
-		c.received.Add(uint64(total - wire.MessageHeaderSize)) //nolint:gosec // header bytes are already counted
-	}
-
-	return msg, err
+	return total, msg, err
 }
 
 // ignoresBody reports whether the node has no use for a command whose body may
@@ -521,11 +630,10 @@ func (c *Conn) ignoresBody(cmd string) bool {
 	return cmd == wire.CmdGetBlockTxn || (cmd == wire.CmdCmpctBlock && !c.cfg.AcceptCompactBlocks)
 }
 
-// copyPayload moves one declared payload off the socket into dst and counts the
-// bytes. dst grows only with what arrives, so a short payload costs no more
-// than the peer sent.
-func (c *Conn) copyPayload(dst io.Writer, hdr wireHeader) error {
-	n, err := io.CopyN(dst, c.nc, int64(hdr.length)) //nolint:gosec // bounded by maxBufferedPayload
+// copyPayload moves length payload bytes off the socket into dst and counts
+// them.
+func (c *Conn) copyPayload(dst io.Writer, length uint64) error {
+	n, err := io.CopyN(dst, c.nc, int64(length)) //nolint:gosec // bounded by maxBufferedPayload
 
 	c.received.Add(uint64(n)) //nolint:gosec // byte count is never negative
 

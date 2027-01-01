@@ -1364,6 +1364,47 @@ func TestCompactBlock_HoldIsRefusedWhenTheClaimIsGone(t *testing.T) {
 	require.Nil(t, stranded, "nothing may be left on the peer after a refused hold")
 }
 
+// A cmpctblock larger than the receive budget is never buffered, even by an idle
+// node. Its header still counts as an announcement, so the block is requested.
+func TestCompactBlock_LargerThanTheBudgetIsRequestedByGetData(t *testing.T) {
+	genesis := syncGenesis()
+	header := minedRun(genesis, 1, 51)[0]
+
+	idx, err := NewHeaderIndex(genesis)
+	require.NoError(t, err)
+
+	m := compactSyncManager(t, idx, &recordingBodyIngestor{}, newTestTxIndex())
+	far := connectCompactPeer(t, m)
+
+	var payload bytes.Buffer
+
+	require.NoError(t, header.Serialize(&payload))
+	payload.Write(make([]byte, receiveBudgetBytes))
+
+	checksum := chainhash.DoubleHashB(payload.Bytes())
+
+	frame := make([]byte, wire.MessageHeaderSize)
+	binary.LittleEndian.PutUint32(frame[0:4], uint32(wire.MainNet))
+	copy(frame[4:4+wire.CommandSize], wire.CmdCmpctBlock)
+	binary.LittleEndian.PutUint32(frame[16:20], uint32(payload.Len())) //nolint:gosec // just above the budget
+	copy(frame[20:], checksum[:4])
+
+	require.NoError(t, far.nc.SetWriteDeadline(time.Now().Add(time.Minute)))
+
+	_, err = far.nc.Write(append(frame, payload.Bytes()...))
+	require.NoError(t, err)
+
+	req, ok := far.readUntil(t, wire.CmdGetData).(*wire.MsgGetData)
+	require.True(t, ok)
+	require.Len(t, req.InvList, 1)
+	require.Equal(t, header.BlockHash(), req.InvList[0].Hash)
+	require.Zero(t, m.recvBudget.Outstanding())
+
+	snaps := m.Snapshots()
+	require.Len(t, snaps, 1)
+	require.Zero(t, snaps[0].MisbehaviorScore)
+}
+
 // TestCompactBlock_HoldsItsReceiveChargeUntilTheBlockIsDone pins that a partial
 // block stays charged while it waits on a blocktxn, and that the charge comes
 // back when it is ingested and when its peer leaves.

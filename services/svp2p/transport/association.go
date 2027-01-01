@@ -243,6 +243,9 @@ func (a *Association) Attach(c *Conn) error {
 		return ErrStreamExists
 	}
 
+	// Before the stream runs: all streams of a peer use one receive budget share,
+	// and the handshake on GENERAL counts for them all.
+	c.share = a.streams[wire.StreamTypeGeneral].share
 	a.streams[t] = c
 
 	if !a.started {

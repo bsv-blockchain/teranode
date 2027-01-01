@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
@@ -273,7 +275,8 @@ func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 	logger := &debugCaptureLogger{}
 
 	first := wire.NewMsgTx(1)
-	budget := transport.NewReceiveBudget(int64(first.SerializeSize()) + 5)
+	limit := int64(first.SerializeSize()) + 5
+	budget := transport.NewReceiveBudget(limit, limit)
 	peer, sp := newTxIngestingTestPeerWith(t, ing, logger, budget)
 
 	var (
@@ -329,7 +332,7 @@ func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 // queued gives their bytes back to the node-wide budget.
 func TestPeerReleasesQueuedTxBytesOnExit(t *testing.T) {
 	ing := newBlockingTxIngestor(TxIngestOutcome{})
-	budget := transport.NewReceiveBudget(1 << 20)
+	budget := transport.NewReceiveBudget(1<<20, 1<<20)
 	peer, sp := newTxIngestingTestPeerWith(t, ing, ulogger.TestLogger{}, budget)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -385,7 +388,7 @@ func TestPeerBoundsTxBytesWhileTheLoopIsStalled(t *testing.T) {
 	)
 
 	ing := newBlockingTxIngestor(TxIngestOutcome{})
-	budget := transport.NewReceiveBudget(limit)
+	budget := transport.NewReceiveBudget(2*limit, limit)
 	peer, sp := newTxIngestingTestPeerWith(t, ing, ulogger.TestLogger{}, budget)
 
 	var forgotten atomic.Int64
@@ -440,7 +443,7 @@ func TestPeerBoundsTxBytesWhileTheLoopIsStalled(t *testing.T) {
 // TestPeerReleasesUnreadTxBytesOnExit is the disconnect of a peer whose loop
 // never reached the txs: they are still in the two inbound channels.
 func TestPeerReleasesUnreadTxBytesOnExit(t *testing.T) {
-	budget := transport.NewReceiveBudget(1 << 20)
+	budget := transport.NewReceiveBudget(1<<20, 1<<20)
 	peer, sp := newTxIngestingTestPeerWith(t, newBlockingTxIngestor(TxIngestOutcome{}), ulogger.TestLogger{}, budget)
 
 	done := make(chan struct{})
@@ -467,13 +470,63 @@ func TestPeerReleasesUnreadTxBytesOnExit(t *testing.T) {
 		sp.write(t, tx)
 	}
 
-	require.Equal(t, int64(sent*wire.NewMsgTx(1).SerializeSize()), budget.Outstanding())
+	require.Eventually(t, func() bool { return budget.Outstanding() == int64(sent*wire.NewMsgTx(1).SerializeSize()) },
+		5*time.Second, time.Millisecond)
 
 	peer.Disconnect("test done")
 	<-done
 
 	require.Eventually(t, func() bool { return budget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"a departed peer must leave no bytes charged")
+}
+
+// Peers that declare large transactions and never finish them must not stop the
+// node from taking an honest peer's transactions.
+func TestManagerTakesTxsWhileOtherPeersHoldUnfinishedOnes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body int
+	}{
+		{name: "headers only", body: 0},
+		{name: "most of the body", body: 90_000_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ing := newBlockingTxIngestor(TxIngestOutcome{})
+			close(ing.release)
+
+			m := startedManagerWith(t, func(s *settings.Settings) {
+				s.Policy = &settings.PolicySettings{MaxTxSizePolicy: 100_000_000}
+			}, func(m *PeerManager) { m.txIngestor = ing })
+
+			// Together the two lengths are exactly the budget.
+			for i, declared := range []uint32{100_000_000, receiveBudgetBytes - 100_000_000} {
+				far := establishAssociation(t, m, testAssociationID(byte(i+1))) //nolint:gosec // a small index
+
+				frame := make([]byte, wire.MessageHeaderSize+min(tc.body, int(declared)-1))
+				binary.LittleEndian.PutUint32(frame[0:4], uint32(wire.MainNet))
+				copy(frame[4:4+wire.CommandSize], wire.CmdTx)
+				binary.LittleEndian.PutUint32(frame[16:20], declared)
+
+				require.NoError(t, far.nc.SetWriteDeadline(time.Now().Add(time.Minute)))
+
+				_, err := far.nc.Write(frame)
+				require.NoError(t, err)
+			}
+
+			honest := establishAssociation(t, m, testAssociationID(3))
+
+			tx := wire.NewMsgTx(1)
+			tx.AddTxOut(wire.NewTxOut(0, make([]byte, 200)))
+			honest.write(t, tx)
+
+			require.Eventually(t, func() bool { return ing.callCount() == 1 }, 10*time.Second, 10*time.Millisecond)
+
+			if tc.body == 0 {
+				require.Eventually(t, func() bool { return m.recvBudget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+					"a header alone must reserve nothing")
+			}
+		})
+	}
 }
 
 // liveHeap is the heap still reachable after a collection, in bytes.

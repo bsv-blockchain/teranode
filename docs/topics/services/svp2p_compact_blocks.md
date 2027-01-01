@@ -80,10 +80,12 @@ follow-up.
    score.
 3. **Announce.** The peer sends `cmpctblock`: the 80-byte header, a nonce, the
    prefilled transactions, and one 48-bit short ID per remaining transaction.
-   The message counts against the node-wide receive budget until the block is
-   ingested or given up. A `cmpctblock` the budget refuses is dropped with no
-   score, and the block arrives by `getdata` instead. With
-   `legacy_compactBlocks` off, the transport drops every `cmpctblock` unread.
+   The message counts against the receive budget of the peer and of the node
+   until the block is ingested or given up. A `cmpctblock` above 16 MiB, or one
+   the budget has no room for, is dropped with no score. svp2p still takes its
+   header through step 4, so the scheduler requests the block by `getdata`
+   (`CompactBlockRefused` in `services/svp2p/protocol/compactdispatch.go`). With
+   `legacy_compactBlocks` off, the transport reads and drops every `cmpctblock`.
 4. **Accept the header.** svp2p accepts the header into the index AFTER the
    parent check and BEFORE every guard in section 4
    (`claimCompactBlock` in `services/svp2p/protocol/compactdispatch.go`). A `cmpctblock` whose

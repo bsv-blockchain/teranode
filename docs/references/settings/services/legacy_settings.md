@@ -140,21 +140,32 @@ cases. A network with no checkpoints has no such limit.
 
 ### Receive budget (svp2p)
 
-svp2p holds at most 128 MiB of inbound message bodies in memory across all peers. The value is a
-constant (`receiveBudgetBytes` in `services/svp2p/protocol/manager.go`), not a setting.
+svp2p limits the bytes of large inbound messages that it holds in memory. The budget is 128 MiB for
+all peers together and 16 MiB for one peer. One transaction above 16 MiB is held in addition to the
+budget. The values are constants (`receiveBudgetBytes` and `peerReceiveBudgetBytes` in
+`services/svp2p/protocol/manager.go`), not settings.
 
-- **What counts.** Every `tx` and `cmpctblock`, and any other message above 256 KiB. Blocks and
-  `blocktxn` are streamed and do not count.
-- **When.** svp2p charges the declared length before it reads the body. It releases the charge when
-  the message is processed or dropped, or when the peer disconnects.
+- **What counts.** Every `tx` and `cmpctblock`, and any other message above 256 KiB. Smaller messages
+  do not count. Blocks and `blocktxn` are streamed and do not count.
+- **When.** svp2p charges the bytes as they arrive, so a message header alone reserves nothing. It
+  releases the charge when the message is processed or dropped, or when the peer disconnects. All
+  streams of one peer share its 16 MiB.
+- **Before the handshake.** svp2p reads and drops a message that counts until the peer has sent
+  `version` and `verack`.
 - **Over the budget.** svp2p reads the body off the socket and drops it. It does not wait and it does
   not score the peer. It forgets that it asked for a dropped transaction, so the next `inv` requests
-  the transaction again.
-- **A message larger than the budget** is accepted when no other message is charged.
+  the transaction again. It keeps the header of a dropped `cmpctblock` and requests the block by
+  `getdata`.
+- **A transaction above 16 MiB.** svp2p takes one at a time, up to `maxtxsizepolicy`. It drops another
+  one that arrives meanwhile. Smaller transactions do not wait for it.
+- **A `cmpctblock` above 16 MiB** is always dropped.
 - **Slow bodies.** A peer that does not deliver a charged body within `legacy_peerIdleTimeout` is
   disconnected.
 
-The budget counts payload bytes. The heap in use is several times that while a body is decoded.
+The charged bytes are therefore at most 128 MiB plus `maxtxsizepolicy`. That is about 234 MB with the
+100 MB value in `settings.conf`. With no policy limit (`0`) the second part is 1 GB. The budget counts
+payload bytes. A decoded transaction that has very many small outputs takes about five times its
+payload in heap.
 
 ### Compact blocks (svp2p)
 

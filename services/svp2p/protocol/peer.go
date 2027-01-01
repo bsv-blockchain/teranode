@@ -310,6 +310,11 @@ type compactDispatcher interface {
 	// charge only when it keeps the block; the caller releases it either way.
 	CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.MsgCmpctBlock, charge *transport.Charge) ([]wire.Message, *CompactReady, int, error)
 
+	// CompactBlockRefused takes the header of a cmpctblock the receive budget
+	// refused, so that the block is requested by getdata. Like CompactBlock it
+	// can end the connection.
+	CompactBlockRefused(sp *SyncPeer, header *wire.BlockHeader) ([]wire.Message, int, error)
+
 	// BlockTxn dispatches NetMsgType::BLOCKTXN
 	// (net_processing.cpp ProcessBlockTxnMessage:3576-3688). It TAKES
 	// OWNERSHIP of the stream: every path either closes it or hands it on
@@ -507,9 +512,9 @@ type Peer struct {
 // chosen per peer rather than once for the whole node.
 //
 // This bound is on message count. The bytes a queued entry holds are bounded
-// separately, node-wide, by the receive budget the transport charges before it
-// reads the body (transport.ReceiveBudget): a count alone would let a few peers
-// hold gigabytes. A transaction the budget or this queue refuses is
+// separately, per peer and node-wide, by the receive budget the transport
+// charges as the body arrives (transport.ReceiveBudget): a count alone would let
+// a few peers hold gigabytes. A transaction the budget or this queue refuses is
 // dropped and its dedup entries cleared, so the next inv asks for it again.
 const txIngestQueueDepth = 100
 
@@ -656,6 +661,14 @@ func (p *Peer) Run(ctx context.Context) error {
 
 			if in.RefusedTx != nil {
 				p.txRefused(*in.RefusedTx)
+
+				continue
+			}
+
+			if in.RefusedBlock != nil {
+				if err := p.compactBlockRefused(in.RefusedBlock); err != nil {
+					return p.disconnect(err)
+				}
 
 				continue
 			}
@@ -900,6 +913,29 @@ func (p *Peer) handleCompactBlock(ctx context.Context, msg *wire.MsgCmpctBlock, 
 	}
 
 	return p.startCompactIngest(ctx, ready)
+}
+
+// compactBlockRefused handles a cmpctblock the receive budget refused in the
+// transport. Only its header is left, and it is scored as CompactBlock scores it.
+func (p *Peer) compactBlockRefused(header *wire.BlockHeader) error {
+	p.mu.Lock()
+	p.lastRecv = time.Now()
+	established := p.hs.Established()
+	p.mu.Unlock()
+
+	if !established || p.cfg.Compact == nil {
+		return nil
+	}
+
+	out, delta, err := p.cfg.Compact.CompactBlockRefused(p.cfg.SyncPeer, header)
+
+	p.send(out)
+
+	if scoreErr := p.scoreMisbehavior(delta); scoreErr != nil && err == nil {
+		return scoreErr
+	}
+
+	return err
 }
 
 // handleBlockTxn runs one inbound blocktxn stream through the dispatcher. The
