@@ -95,19 +95,33 @@ func TestNewDataFromLaneMetaBytesRejects(t *testing.T) {
 	zeroParent := append([]byte{}, good...)
 	copy(zeroParent[len(zeroParent)-8:], make([]byte, 8))
 
-	badFlags := append([]byte{}, good...)
-	badFlags[26] |= 0x80
+	flagged := func(bit byte) []byte {
+		b := append([]byte{}, good...)
+		b[26] |= bit
+
+		return b
+	}
+
+	// The view refuses these too: Creating, RollingBack and the bit nothing writes.
+	creatingFlag, rollingBackFlag, unknownFlag := flagged(0x20), flagged(0x40), flagged(0x80)
+
+	for _, b := range [][]byte{creatingFlag, rollingBackFlag, unknownFlag} {
+		_, err := LaneMetaBytesView(b)
+		require.Error(t, err, "flags %#x", b[26])
+	}
 
 	for name, b := range map[string][]byte{
-		"legacy MetaBytes": legacy,
-		"empty":            {},
-		"wrong magic":      append([]byte{0xA6}, good[1:]...),
-		"version 2":        append([]byte{LaneMetaMagic, 2}, good[2:]...),
-		"truncated":        good[:len(good)-1],
-		"trailing":         append(append([]byte{}, good...), 0),
-		"zero own":         zeroOwn,
-		"zero parent":      zeroParent,
-		"unknown flag":     badFlags,
+		"legacy MetaBytes":  legacy,
+		"empty":             {},
+		"wrong magic":       append([]byte{0xA6}, good[1:]...),
+		"version 2":         append([]byte{LaneMetaMagic, 2}, good[2:]...),
+		"truncated":         good[:len(good)-1],
+		"trailing":          append(append([]byte{}, good...), 0),
+		"zero own":          zeroOwn,
+		"zero parent":       zeroParent,
+		"creating flag":     creatingFlag,
+		"rolling back flag": rollingBackFlag,
+		"unknown flag":      unknownFlag,
 	} {
 		before := Data{Fee: 77}
 		_, err := NewDataFromLaneMetaBytes(b, &before)
