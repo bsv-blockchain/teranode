@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/svp2p/transport"
 )
 
 // readStatus is ReadStatus_t (blockencodings.h:143-153).
@@ -63,6 +64,11 @@ type compactState struct {
 	requested bool
 	status    readStatus
 	gaps      io.Reader
+
+	// charge is the cmpctblock's share of the receive budget. The prefilled
+	// transactions stay in memory until the block is ingested or given up, so
+	// the charge stays as long.
+	charge *transport.Charge
 }
 
 // newCompactState is PartiallyDownloadedBlock::InitData

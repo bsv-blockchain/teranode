@@ -107,9 +107,12 @@ func (m *PeerManager) SendCmpct(sp *SyncPeer, msg *wire.MsgSendcmpct) {
 // already in flight from ANOTHER peer, needs a second partial block per hash
 // and buys only a saved round trip.
 //
+// charge is the message's share of the receive budget. The partial block takes it
+// over when one is kept. Otherwise it stays with the caller, who releases it.
+//
 // ctx is the peer loop's own context, which the assembled stream reads the
 // index through; a disconnect cancels it, and the ingest with it.
-func (m *PeerManager) CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.MsgCmpctBlock) ([]wire.Message, *CompactReady, int, error) {
+func (m *PeerManager) CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.MsgCmpctBlock, charge *transport.Charge) ([]wire.Message, *CompactReady, int, error) {
 	hash := msg.Header.BlockHash()
 
 	// Read before syncMu is taken: txIndex() takes m.mu, and the two mutexes
@@ -154,10 +157,13 @@ func (m *PeerManager) CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.
 		return nil, nil, 0, nil
 	}
 
+	state.charge = charge.Take()
+
 	// net_processing.cpp:3864-3869 collects every slot the index could not
 	// fill; :3870-3881 either asks for them or completes the block at once.
 	if req := state.gapRequest(); req != nil {
 		if !m.holdCompactBlock(sp, state) {
+			state.charge.Release()
 			m.logger.Debugf("[svp2p] dropping compact block %s from %s: the claim ended while it was reconstructed",
 				hash, peerAddrOf(sp))
 
@@ -170,6 +176,7 @@ func (m *PeerManager) CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.
 	// No blocktxn was asked for, so this partial block goes straight to the
 	// ingesting state: nothing may fill it again.
 	if !m.handOffCompactBlock(sp, state) {
+		state.charge.Release()
 		m.logger.Debugf("[svp2p] dropping compact block %s from %s: the claim ended while it was reconstructed",
 			hash, peerAddrOf(sp))
 
@@ -336,7 +343,7 @@ func (m *PeerManager) failCompactBlock(sp *SyncPeer, hash chainhash.Hash) {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
-	sp.State.compact = nil
+	sp.State.dropCompact()
 	sp.State.compactIngest = nil
 
 	m.blockDownloader.BlockFailed(sp, hash, time.Now().UnixMicro())
@@ -406,6 +413,7 @@ func (m *PeerManager) BlockTxn(ctx context.Context, sp *SyncPeer, ts *transport.
 		releaseTxnStream(m.logger, ts)
 
 		m.failCompactBlock(sp, hash)
+		state.charge.Release()
 		m.logger.Debugf("[svp2p] compact block for %s abandoned: no transaction index", hash)
 
 		return nil, nil, 0, nil
@@ -442,7 +450,7 @@ func (m *PeerManager) fillCompactBlock(sp *SyncPeer, hash chainhash.Hash, ts *tr
 
 	status, err := state.fill(ts.Count(), ts.Reader())
 	if status != readOK {
-		sp.State.compact = nil
+		sp.State.dropCompact()
 		sp.State.compactIngest = nil
 
 		m.blockDownloader.BlockFailed(sp, hash, time.Now().UnixMicro())
@@ -475,7 +483,7 @@ func readyFrom(ctx context.Context, state *compactState, idx TxIndex, gaps io.Cl
 		Header:   &header,
 		Hash:     state.hash,
 		TxCount:  count,
-		TxReader: newCompactStream(txs, gaps),
+		TxReader: newCompactStream(txs, gaps, state),
 	}
 }
 
@@ -514,15 +522,20 @@ func takeCompactStatus(sp *SyncPeer, hash chainhash.Hash) (status readStatus, fo
 type compactStream struct {
 	txs  io.ReadCloser
 	gaps io.Closer
+
+	// state is the partial block the stream reads from. Nothing reads its
+	// transactions once the stream is closed.
+	state *compactState
 }
 
-func newCompactStream(txs io.ReadCloser, gaps io.Closer) *compactStream {
-	return &compactStream{txs: txs, gaps: gaps}
+func newCompactStream(txs io.ReadCloser, gaps io.Closer, state *compactState) *compactStream {
+	return &compactStream{txs: txs, gaps: gaps, state: state}
 }
 
 func (c *compactStream) Read(p []byte) (int, error) { return c.txs.Read(p) }
 
-// Close releases both halves and reports the assembler's own error, which is
+// Close releases both halves, and the partial block's transactions with their
+// share of the receive budget, and reports the assembler's own error, which is
 // the one that says whether the block was assembled. The stream's drain error
 // is not returned: an unread blocktxn tail is a bookkeeping detail of the
 // socket, not a verdict on the block.
@@ -532,6 +545,9 @@ func (c *compactStream) Close() error {
 	if c.gaps != nil {
 		_ = c.gaps.Close()
 	}
+
+	c.state.txs = nil
+	c.state.charge.Release()
 
 	return err
 }

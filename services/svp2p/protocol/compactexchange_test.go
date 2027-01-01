@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -1361,4 +1362,46 @@ func TestCompactBlock_HoldIsRefusedWhenTheClaimIsGone(t *testing.T) {
 	m.syncMu.Unlock()
 
 	require.Nil(t, stranded, "nothing may be left on the peer after a refused hold")
+}
+
+// TestCompactBlock_HoldsItsReceiveChargeUntilTheBlockIsDone pins that a partial
+// block stays charged while it waits on a blocktxn, and that the charge comes
+// back when it is ingested and when its peer leaves.
+func TestCompactBlock_HoldsItsReceiveChargeUntilTheBlockIsDone(t *testing.T) {
+	for _, filled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("filled=%t", filled), func(t *testing.T) {
+			genesis := syncGenesis()
+			header := minedRun(genesis, 1, 31)[0]
+
+			idx, err := NewHeaderIndex(genesis)
+			require.NoError(t, err)
+
+			txs := testTxs(3, 0x70)
+			ingestor := &recordingBodyIngestor{}
+			m := compactSyncManager(t, idx, ingestor, newTestTxIndex(txs[1]))
+
+			far := connectCompactPeer(t, m)
+			msg := compactBlockFor(t, header, txs, 0)
+			far.write(t, msg)
+
+			req, ok := far.readUntil(t, wire.CmdGetBlockTxn).(*wire.MsgGetBlockTxn)
+			require.True(t, ok)
+
+			var payload bytes.Buffer
+
+			require.NoError(t, msg.BsvEncode(&payload, wire.ProtocolVersion, wire.BaseEncoding))
+			require.Equal(t, int64(payload.Len()), m.recvBudget.Outstanding())
+
+			if filled {
+				far.write(t, blockTxnFor(t, header.BlockHash(), txs, req.Indexes))
+				require.Eventually(t, func() bool { return ingestor.count() == 1 }, 10*time.Second, 20*time.Millisecond)
+				require.Equal(t, assembledBody(txs), ingestor.body(0))
+			} else {
+				require.NoError(t, far.nc.Close())
+			}
+
+			require.Eventually(t, func() bool { return m.recvBudget.Outstanding() == 0 }, 10*time.Second, 20*time.Millisecond,
+				"the partial block is gone, so its bytes must return to the budget")
+		})
+	}
 }

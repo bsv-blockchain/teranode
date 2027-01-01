@@ -212,7 +212,7 @@ func TestAssociation_MergesInboundFromEveryStream(t *testing.T) {
 		select {
 		case msg, open := <-a.Inbound():
 			require.True(t, open, "the merged inbound channel closed early")
-			seen[msg.Command()] = true
+			seen[msg.Message.Command()] = true
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out with only %v merged", seen)
 		}
@@ -340,7 +340,7 @@ func TestAssociation_SumsByteCounters(t *testing.T) {
 	select {
 	case msg, open := <-a.Inbound():
 		require.True(t, open)
-		require.Equal(t, wire.CmdPong, msg.Command())
+		require.Equal(t, wire.CmdPong, msg.Message.Command())
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the pong")
 	}
@@ -486,7 +486,7 @@ func TestAssociation_AttachBeforeStartRunsOnTheCallersContext(t *testing.T) {
 	select {
 	case msg, open := <-a.Inbound():
 		require.True(t, open)
-		require.Equal(t, wire.CmdPong, msg.Command())
+		require.Equal(t, wire.CmdPong, msg.Message.Command())
 	case <-time.After(5 * time.Second):
 		t.Fatal("the pre-attached stream's message never reached the merged channel")
 	}

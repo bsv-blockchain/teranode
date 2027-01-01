@@ -306,8 +306,9 @@ type compactDispatcher interface {
 	// (net_processing.cpp ProcessCompactBlockMessage:3693-3979). Unlike
 	// SendCmpct it CAN end the connection: an invalid compact block is scored
 	// 100 and the error returned here is what drops the peer. A non-nil
-	// CompactReady is a finished block the caller must ingest.
-	CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.MsgCmpctBlock) ([]wire.Message, *CompactReady, int, error)
+	// CompactReady is a finished block the caller must ingest. It takes over
+	// charge only when it keeps the block; the caller releases it either way.
+	CompactBlock(ctx context.Context, sp *SyncPeer, msg *wire.MsgCmpctBlock, charge *transport.Charge) ([]wire.Message, *CompactReady, int, error)
 
 	// BlockTxn dispatches NetMsgType::BLOCKTXN
 	// (net_processing.cpp ProcessBlockTxnMessage:3576-3688). It TAKES
@@ -393,12 +394,8 @@ type PeerConfig struct {
 	// blocks. nil when sync is not wired; dispatchTx no-ops in that case.
 	MarkTxKnown func(sp *SyncPeer, hash chainhash.Hash)
 
-	// TxBudget is the node-wide byte budget for queued inbound transactions.
-	// Nil means no byte bound, which only tests that build a Peer directly use.
-	TxBudget *byteBudget
-
 	// ForgetRequestedTx clears the "already requested" dedup entries for a
-	// transaction this peer delivered but the queue refused, so the next inv
+	// transaction this peer delivered but the budget or the queue refused, so the next inv
 	// for it from any peer asks for it again. Nil means nothing to clear.
 	ForgetRequestedTx func(sp *SyncPeer, hash chainhash.Hash)
 }
@@ -492,7 +489,7 @@ type Peer struct {
 	// txMsgCh carries inbound tx messages to txIngestLoop, the single
 	// per-peer worker goroutine that actually calls TxIngestor.Ingest. See
 	// txIngestQueueDepth for the bound and its rationale.
-	txMsgCh chan *wire.MsgTx
+	txMsgCh chan queuedTx
 
 	// txDropped counts queueTx's own drops (txMsgCh full). Surfaced through
 	// PeerSnapshot.TxDropped; see that field's own doc comment.
@@ -510,11 +507,18 @@ type Peer struct {
 // chosen per peer rather than once for the whole node.
 //
 // This bound is on message count. The bytes a queued entry holds are bounded
-// separately, node-wide, by txIngestBudgetBytes (see byteBudget): a transaction
-// has no size limit below the block payload limit, so a count alone would let a
-// few peers hold gigabytes. A transaction the budget or this queue refuses is
+// separately, node-wide, by the receive budget the transport charges before it
+// reads the body (transport.ReceiveBudget): a count alone would let a few peers
+// hold gigabytes. A transaction the budget or this queue refuses is
 // dropped and its dedup entries cleared, so the next inv asks for it again.
 const txIngestQueueDepth = 100
+
+// queuedTx is one transaction waiting for txIngestLoop, with its share of the
+// receive budget.
+type queuedTx struct {
+	msg    *wire.MsgTx
+	charge *transport.Charge
+}
 
 // ingestReport is one finished ingest, delivered to the Run goroutine so the
 // scheduler update and the idle-timer reset happen on the loop that owns them.
@@ -543,7 +547,7 @@ func NewPeer(cfg PeerConfig) *Peer {
 		// Capacity one: it is an edge signal, not a queue. The queue is
 		// p.getData, and the serve loop drains it until it is empty.
 		getDataWake: make(chan struct{}, 1),
-		txMsgCh:     make(chan *wire.MsgTx, txIngestQueueDepth),
+		txMsgCh:     make(chan queuedTx, txIngestQueueDepth),
 	}
 }
 
@@ -586,6 +590,9 @@ func NewPeer(cfg PeerConfig) *Peer {
 // context every running ingest holds, so anything that drops a peer mid-ingest
 // aborts that ingest as well.
 func (p *Peer) Run(ctx context.Context) error {
+	// Runs last. Every return below has closed the connection, so it ends.
+	defer transport.ReleaseInbound(p.cfg.Conn)
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -640,14 +647,20 @@ func (p *Peer) Run(ctx context.Context) error {
 
 	for {
 		select {
-		case msg, open := <-p.cfg.Conn.Inbound():
+		case in, open := <-p.cfg.Conn.Inbound():
 			if !open {
 				return p.disconnect(p.cfg.Conn.Err())
 			}
 
 			resetIdle()
 
-			if err := p.handleMessage(ctx, msg); err != nil {
+			if in.RefusedTx != nil {
+				p.txRefused(*in.RefusedTx)
+
+				continue
+			}
+
+			if err := p.handleMessage(ctx, in.Message, in.Charge); err != nil {
 				return p.disconnect(err)
 			}
 
@@ -742,7 +755,11 @@ func (p *Peer) Run(ctx context.Context) error {
 	}
 }
 
-func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
+// handleMessage owns charge. It releases it on return unless a handler that
+// keeps the message took it.
+func (p *Peer) handleMessage(ctx context.Context, msg wire.Message, charge *transport.Charge) error {
+	defer charge.Release()
+
 	p.mu.Lock()
 	p.lastRecv = time.Now()
 	replies, err := p.hs.OnMessage(msg)
@@ -798,7 +815,7 @@ func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
 
 	// Tx ingestion is independent of the sync machines (see dispatchTx's own
 	// doc comment) and never returns an error that disconnects the peer.
-	p.dispatchTx(msg, est)
+	p.dispatchTx(msg, charge, est)
 
 	// Address handling is independent of the sync machines too, for the same
 	// reason (see dispatchAddr's own doc comment), and unlike tx ingestion it
@@ -810,7 +827,7 @@ func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
 	// Compact-block negotiation runs before the unsupported-message policy so
 	// sendcmpct and cmpctblock are handled here rather than falling through to
 	// it (see dispatchCompact's own doc comment).
-	if err := p.dispatchCompact(ctx, msg, est); err != nil {
+	if err := p.dispatchCompact(ctx, msg, charge, est); err != nil {
 		return err
 	}
 
@@ -836,7 +853,7 @@ func (p *Peer) handleMessage(ctx context.Context, msg wire.Message) error {
 // CAN now end the connection — an invalid compact block is one of the ways a
 // peer is dropped, listed on Run — which is why it returns an error where Task
 // 6's version returned nothing.
-func (p *Peer) dispatchCompact(ctx context.Context, msg wire.Message, established bool) error {
+func (p *Peer) dispatchCompact(ctx context.Context, msg wire.Message, charge *transport.Charge, established bool) error {
 	// net_processing.cpp ProcessMessage drops everything that arrives before
 	// the handshake completes; the handshake already scores those messages
 	// (the existing "missing-version" rule, unchanged by this task).
@@ -858,7 +875,7 @@ func (p *Peer) dispatchCompact(ctx context.Context, msg wire.Message, establishe
 			return nil
 		}
 
-		return p.handleCompactBlock(ctx, m)
+		return p.handleCompactBlock(ctx, m, charge)
 	}
 
 	return nil
@@ -869,8 +886,8 @@ func (p *Peer) dispatchCompact(ctx context.Context, msg wire.Message, establishe
 // every other scoring dispatch in this file uses and the order SVNode's own
 // Misbehaving-then-return does (see dispatchAddr's note): a disconnect that
 // skipped the score would lose the evidence the ban threshold counts.
-func (p *Peer) handleCompactBlock(ctx context.Context, msg *wire.MsgCmpctBlock) error {
-	out, ready, delta, err := p.cfg.Compact.CompactBlock(ctx, p.cfg.SyncPeer, msg)
+func (p *Peer) handleCompactBlock(ctx context.Context, msg *wire.MsgCmpctBlock, charge *transport.Charge) error {
+	out, ready, delta, err := p.cfg.Compact.CompactBlock(ctx, p.cfg.SyncPeer, msg, charge)
 
 	p.send(out)
 
@@ -1179,7 +1196,7 @@ func (p *Peer) dispatchUnsupported(msg wire.Message, established bool) error {
 // legacy command-line flag with no settings key in this port, and F5
 // forbids adding one — deliberately not carried here, disclosed rather
 // than silently dropped (review round 1, Minor 10).
-func (p *Peer) dispatchTx(msg wire.Message, established bool) {
+func (p *Peer) dispatchTx(msg wire.Message, charge *transport.Charge, established bool) {
 	if !established || p.cfg.TxIngestor == nil {
 		return
 	}
@@ -1205,7 +1222,7 @@ func (p *Peer) dispatchTx(msg wire.Message, established bool) {
 		p.cfg.MarkTxKnown(p.cfg.SyncPeer, hash)
 	}
 
-	p.queueTx(m, hash)
+	p.queueTx(m, charge, hash)
 }
 
 // send puts machine output on the droppable lane. A full send queue is not
@@ -1433,21 +1450,34 @@ func (p *Peer) drainIngestReports() {
 // tx, not just that one dropped). txDropped
 // (PeerSnapshot.TxDropped) is the counter for the aggregate signal; see its
 // own doc comment for what it does and does not yet reach.
-func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
-	size := int64(msg.SerializeSize())
+func (p *Peer) queueTx(msg *wire.MsgTx, charge *transport.Charge, hash chainhash.Hash) {
+	queued := queuedTx{msg: msg, charge: charge.Take()}
 
-	if !p.cfg.TxBudget.tryCharge(size) {
-		p.dropTx(hash, "byte budget exhausted")
+	select {
+	case p.txMsgCh <- queued:
+	default:
+		queued.charge.Release()
+		p.dropTx(hash, "queue full")
+	}
+}
 
+// txRefused handles a transaction the receive budget refused in the transport.
+// It applies dispatchTx's gates and marks, because the peer did deliver it.
+func (p *Peer) txRefused(hash chainhash.Hash) {
+	p.mu.Lock()
+	p.lastRecv = time.Now()
+	established := p.hs.Established()
+	p.mu.Unlock()
+
+	if !established || p.cfg.TxIngestor == nil {
 		return
 	}
 
-	select {
-	case p.txMsgCh <- msg:
-	default:
-		p.cfg.TxBudget.release(size)
-		p.dropTx(hash, "queue full")
+	if p.cfg.MarkTxKnown != nil {
+		p.cfg.MarkTxKnown(p.cfg.SyncPeer, hash)
 	}
+
+	p.dropTx(hash, "byte budget exhausted")
 }
 
 // dropTx counts and logs a refused inbound transaction and clears its dedup
@@ -1474,9 +1504,9 @@ func (p *Peer) txIngestLoop(ctx context.Context) {
 
 	for {
 		select {
-		case msg := <-p.txMsgCh:
-			p.ingestTx(ctx, msg)
-			p.releaseTx(msg)
+		case queued := <-p.txMsgCh:
+			p.ingestTx(ctx, queued.msg)
+			queued.charge.Release()
 		case <-p.gone:
 			return
 		case <-ctx.Done():
@@ -1485,18 +1515,13 @@ func (p *Peer) txIngestLoop(ctx context.Context) {
 	}
 }
 
-// releaseTx returns a queued transaction's bytes to the node-wide budget.
-func (p *Peer) releaseTx(msg *wire.MsgTx) {
-	p.cfg.TxBudget.release(int64(msg.SerializeSize()))
-}
-
 // drainTxQueue releases the budget held by transactions still queued when the
 // worker stops, so a departed peer never leaves bytes charged.
 func (p *Peer) drainTxQueue() {
 	for {
 		select {
-		case msg := <-p.txMsgCh:
-			p.releaseTx(msg)
+		case queued := <-p.txMsgCh:
+			queued.charge.Release()
 		default:
 			return
 		}

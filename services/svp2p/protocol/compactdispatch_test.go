@@ -54,7 +54,7 @@ func TestCompactBlock_ScoresAHeaderThatContradictsACheckpoint(t *testing.T) {
 			m.SetTxIndex(&fakeTxIndex{})
 			require.NoError(t, m.ConfigureSync(SyncConfig{Index: f.idx, Ingestor: &recordingBodyIngestor{}}))
 
-			out, ready, score, err := m.CompactBlock(t.Context(), fullNodePeer("1.2.3.4:8333"), &wire.MsgCmpctBlock{Header: *tt.header})
+			out, ready, score, err := m.CompactBlock(t.Context(), fullNodePeer("1.2.3.4:8333"), &wire.MsgCmpctBlock{Header: *tt.header}, nil)
 
 			require.ErrorContains(t, err, tt.wantMessage)
 			require.Equal(t, scoreCheckpoint, score)

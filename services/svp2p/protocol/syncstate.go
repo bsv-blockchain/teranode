@@ -312,6 +312,18 @@ type peerSyncState struct {
 	compactIngest *compactState
 }
 
+// dropCompact gives up the partial block waiting on a blocktxn, if any, and its
+// share of the receive budget. A partial block handed to an ingest is released by
+// its stream instead (compactStream.Close).
+func (s *peerSyncState) dropCompact() {
+	if s.compact == nil {
+		return
+	}
+
+	s.compact.charge.Release()
+	s.compact = nil
+}
+
 // newPeerSyncState returns a zero-value peerSyncState: no best known block,
 // no pending unknown announcement, sync not started, nothing in flight or
 // stalling. This mirrors a freshly default-constructed CNodeState entry.

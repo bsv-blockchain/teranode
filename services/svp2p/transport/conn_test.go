@@ -35,7 +35,7 @@ func TestConnRoundTrip(t *testing.T) {
 
 	select {
 	case msg := <-cb.Inbound():
-		ping, ok := msg.(*wire.MsgPing)
+		ping, ok := msg.Message.(*wire.MsgPing)
 		require.True(t, ok)
 		require.Equal(t, uint64(42), ping.Nonce)
 	case <-time.After(5 * time.Second):
@@ -260,7 +260,7 @@ func TestReadLoopReadsOrSkipsALargeTx(t *testing.T) {
 			if tc.wantDelivered {
 				select {
 				case msg := <-c.Inbound():
-					got, ok := msg.(*wire.MsgTx)
+					got, ok := msg.Message.(*wire.MsgTx)
 					require.True(t, ok)
 					require.Equal(t, bigTx.TxHash(), got.TxHash())
 				case <-time.After(10 * time.Second):
@@ -356,4 +356,163 @@ func TestReadLoopDoesNotHoldAnIgnoredBody(t *testing.T) {
 			require.NoError(t, c.Err())
 		})
 	}
+}
+
+// budgetConn starts a Conn that shares budget and returns the peer's end.
+func budgetConn(t *testing.T, budget *ReceiveBudget, bodyTimeout time.Duration) (*Conn, net.Conn) {
+	t.Helper()
+
+	a, b := net.Pipe()
+
+	cfg := testConfig()
+	cfg.MaxBlockPayload = 4 << 30
+	cfg.MaxTxPayload = MaxTxPayloadConsensus
+	cfg.AcceptCompactBlocks = true
+	cfg.Budget = budget
+	cfg.ChargedBodyTimeout = bodyTimeout
+
+	c := New(b, cfg)
+	c.Start(context.Background())
+
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = a.Close()
+	})
+
+	return c, a
+}
+
+// A body the budget refuses is read off the socket without a buffer and the
+// connection stays aligned. Only a tx is reported, so it can be asked for again.
+func TestReadLoopDropsABodyTheBudgetRefuses(t *testing.T) {
+	tx := wire.NewMsgTx(1)
+	tx.AddTxOut(wire.NewTxOut(0, make([]byte, 3<<20)))
+
+	var txPayload bytes.Buffer
+
+	require.NoError(t, tx.BsvEncode(&txPayload, wire.ProtocolVersion, wire.BaseEncoding))
+
+	cases := []struct {
+		name    string
+		command string
+		payload []byte
+	}{
+		{name: "tx", command: wire.CmdTx, payload: txPayload.Bytes()},
+		{name: "cmpctblock", command: wire.CmdCmpctBlock, payload: make([]byte, 100<<20)},
+		{name: "a large inv", command: wire.CmdInv, payload: make([]byte, unchargedPayloadBytes+1)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewReceiveBudget(1<<19 + 1)
+
+			held, ok := budget.TryCharge(1 << 19)
+			require.True(t, ok)
+
+			defer held.Release()
+
+			c, a := budgetConn(t, budget, time.Minute)
+
+			before := liveHeap()
+
+			writeRawFrame(t, a, wire.MainNet, tc.command, tc.payload)
+
+			if tc.command == wire.CmdTx {
+				in := <-c.Inbound()
+				require.Nil(t, in.Message)
+				require.NotNil(t, in.RefusedTx)
+				require.Equal(t, tx.TxHash(), *in.RefusedTx)
+			}
+
+			require.Less(t, liveHeap()-before, int64(8<<20))
+			require.Equal(t, int64(1<<19), budget.Outstanding())
+
+			go func() { _, _ = wire.WriteMessageN(a, wire.NewMsgPing(7), wire.ProtocolVersion, wire.MainNet) }()
+
+			recvPing(t, c, 7)
+			require.Equal(t, uint64(2*wire.MessageHeaderSize+len(tc.payload)+8), c.BytesReceived())
+		})
+	}
+}
+
+// The charge is taken from the declared length, before the body arrives, and
+// comes back on every way the read can end without a consumer.
+func TestReadLoopReleasesTheChargeOfAFailedBody(t *testing.T) {
+	const declared = 3 << 20
+
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		end     func(t *testing.T, c *Conn, a net.Conn)
+		wantErr string
+	}{
+		{name: "the peer trickles past the body timeout", timeout: 300 * time.Millisecond, wantErr: "not delivered within", end: func(t *testing.T, c *Conn, a net.Conn) {
+			for c.Err() == nil {
+				_, _ = a.Write([]byte{0})
+
+				time.Sleep(20 * time.Millisecond)
+			}
+		}},
+		{name: "the peer disconnects", timeout: time.Minute, wantErr: "EOF", end: func(t *testing.T, _ *Conn, a net.Conn) {
+			require.NoError(t, a.Close())
+		}},
+		{name: "the node closes", timeout: time.Minute, wantErr: "closed locally", end: func(t *testing.T, c *Conn, _ net.Conn) {
+			require.NoError(t, c.Close())
+		}},
+		{name: "the body does not decode", timeout: time.Minute, wantErr: "checksum", end: func(t *testing.T, _ *Conn, a net.Conn) {
+			_, err := a.Write(make([]byte, declared-1))
+			require.NoError(t, err)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewReceiveBudget(1 << 30)
+			c, a := budgetConn(t, budget, tc.timeout)
+
+			_, err := a.Write(frameHeader(wire.MainNet, wire.CmdTx, declared, [4]byte{1, 2, 3, 4}))
+			require.NoError(t, err)
+
+			_, err = a.Write([]byte{0})
+			require.NoError(t, err)
+			require.Equal(t, int64(declared), budget.Outstanding())
+
+			tc.end(t, c, a)
+
+			select {
+			case <-c.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the connection did not end")
+			}
+
+			require.ErrorContains(t, c.Err(), tc.wantErr)
+			require.Zero(t, budget.Outstanding())
+		})
+	}
+}
+
+// One message larger than the whole budget is admitted when nothing is
+// outstanding, and the body timeout must not outlive the body it was set for.
+func TestReadLoopAdmitsAnOversizedBodyAlone(t *testing.T) {
+	budget := NewReceiveBudget(1000)
+	c, a := budgetConn(t, budget, 500*time.Millisecond)
+
+	tx := wire.NewMsgTx(1)
+	tx.AddTxOut(wire.NewTxOut(0, make([]byte, 3<<20)))
+
+	_, err := wire.WriteMessageN(a, tx, wire.ProtocolVersion, wire.MainNet)
+	require.NoError(t, err)
+
+	in := <-c.Inbound()
+	require.NotNil(t, in.Message)
+	require.Equal(t, int64(tx.SerializeSize()), budget.Outstanding())
+
+	in.Charge.Release()
+	require.Zero(t, budget.Outstanding())
+
+	time.Sleep(700 * time.Millisecond)
+
+	go func() { _, _ = wire.WriteMessageN(a, wire.NewMsgPing(7), wire.ProtocolVersion, wire.MainNet) }()
+
+	recvPing(t, c, 7)
 }

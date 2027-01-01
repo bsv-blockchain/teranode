@@ -45,7 +45,7 @@ type Association struct {
 
 	pver atomic.Uint32
 
-	inbound       chan wire.Message
+	inbound       chan InboundMessage
 	inboundBlocks chan *BlockStream
 	inboundTxns   chan *TxnStream
 
@@ -73,7 +73,7 @@ func NewAssociation(general *Conn, id []byte) *Association {
 		policy:  policy,
 		// The merged channel inherits GENERAL's depth, so the association
 		// applies the same receive backpressure a single Conn does.
-		inbound: make(chan wire.Message, general.cfg.RecvQueueLen),
+		inbound: make(chan InboundMessage, general.cfg.RecvQueueLen),
 		// Unbuffered, like Conn.inboundBlocks: the reader that produced the
 		// stream is parked on the socket until the consumer closes it.
 		inboundBlocks: make(chan *BlockStream),
@@ -290,14 +290,16 @@ func (a *Association) forward(c *Conn) {
 
 		for {
 			select {
-			case msg, ok := <-c.Inbound():
+			case in, ok := <-c.Inbound():
 				if !ok {
 					return
 				}
 
 				select {
-				case a.inbound <- msg:
+				case a.inbound <- in:
 				case <-a.quit:
+					in.Charge.Release()
+
 					return
 				}
 			case <-a.quit:
@@ -377,6 +379,10 @@ func (a *Association) fail(cause error) {
 
 		for _, c := range streams {
 			_ = c.Close()
+
+			// The forwarders are leaving, so nothing else takes what this stream
+			// still holds. Not waited for: the read loop may end a little later.
+			go ReleaseInbound(c)
 		}
 
 		a.wg.Wait()
@@ -388,7 +394,7 @@ func (a *Association) fail(cause error) {
 	})
 }
 
-func (a *Association) Inbound() <-chan wire.Message { return a.inbound }
+func (a *Association) Inbound() <-chan InboundMessage { return a.inbound }
 
 func (a *Association) InboundBlocks() <-chan *BlockStream { return a.inboundBlocks }
 

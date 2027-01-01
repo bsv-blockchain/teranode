@@ -99,6 +99,11 @@ const (
 	recvQueueLen    = 128
 	writeTimeout    = 30 * time.Second
 
+	// receiveBudgetBytes bounds the payload bytes of every inbound message the
+	// node holds across all peers: being read, queued, or processed. Blocks and
+	// blocktxn are streamed and do not count.
+	receiveBudgetBytes = 128 << 20
+
 	// defaultSyncTick is how often the manager runs the send pass the
 	// machines are clockless for: the net_processing.cpp SendMessages block
 	// pass (SendGetDataBlocks) and the DetectStalling check. SVNode runs
@@ -197,7 +202,10 @@ type PeerManager struct {
 	logger    ulogger.Logger
 	tSettings *settings.Settings
 	banList   *BanList
-	txBudget  *byteBudget
+
+	// recvBudget bounds the message bytes all peers together hold in memory,
+	// from before a body is read until the message is processed.
+	recvBudget *transport.ReceiveBudget
 
 	// whitelist is the hosts whose misbehavior is neither scored nor banned.
 	// Set before Start by SetWhitelist and read without a lock after it.
@@ -355,7 +363,7 @@ func NewPeerManager(logger ulogger.Logger, tSettings *settings.Settings, banList
 		logger:          logger,
 		tSettings:       tSettings,
 		banList:         banList,
-		txBudget:        newByteBudget(txIngestBudgetBytes),
+		recvBudget:      transport.NewReceiveBudget(receiveBudgetBytes),
 		maxBlockPayload: BlockPayloadLimit(tSettings),
 		maxTxPayload:    TxPayloadLimit(tSettings),
 		peers:           make(map[*Peer]*SyncPeer),
@@ -1097,6 +1105,8 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		MaxBlockPayload:     m.maxBlockPayload,
 		MaxTxPayload:        m.maxTxPayload,
 		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Budget:              m.recvBudget,
+		ChargedBodyTimeout:  m.tSettings.Legacy.PeerIdleTimeout,
 		Logger:              m.logger,
 		StreamType:          wire.StreamTypeGeneral,
 		Prefix:              first,
@@ -1194,7 +1204,6 @@ func (m *PeerManager) runPeer(ctx context.Context, nc net.Conn, inbound bool, fi
 		// markTxKnown takes syncMu itself on each call, so there is nothing
 		// to read here ahead of time the way ingestor/fetcher/txIngestor are.
 		MarkTxKnown:       m.markTxKnown,
-		TxBudget:          m.txBudget,
 		ForgetRequestedTx: m.forgetRequestedTx,
 	})
 

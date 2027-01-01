@@ -41,7 +41,7 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 | SavePeers | bool | false | not set | legacy_savePeers | Persist the address book. When false the address manager is given no directory and keeps nothing across a restart |
 | AllowSyncCandidateFromLocalPeers | bool | false | not set | legacy_allowSyncCandidateFromLocalPeers | Regtest only. False admits only 127.0.0.1 and localhost peers as sync candidates. On every other network the setting is not read |
 | TempStore | *url.URL | "file://./data/tempstore" | `file://${DATADIR}/tempstore?checksum=false` | temp_store | Blob store for temporary data. The out-of-order block park writes here and needs a file:// URL |
-| PeerIdleTimeout | time.Duration | 125s | not set | legacy_peerIdleTimeout | Disconnect a peer after this long with no message. A multistream association with recent traffic on another stream resets the timer. Half this value bounds the streaming pipeline's admission wait |
+| PeerIdleTimeout | time.Duration | 125s | not set | legacy_peerIdleTimeout | Disconnect a peer after this long with no message. A multistream association with recent traffic on another stream resets the timer. Half this value bounds the streaming pipeline's admission wait. svp2p: also the longest a peer may take to deliver one message body that counts against the receive budget |
 | PeerSendTimeout | time.Duration | 20m | not set | legacy_peerSendTimeout | Disconnect a peer whose socket has accepted no bytes for at least this long. The check runs once per timeout window, so a peer that stalls partway through a window is dropped after between one and two times this value; SV Node `-p2ptimeout` drops it after one. Same default as SV Node. Non-positive falls back to 20m |
 | MaxPeers | int | 125 | not set | legacy_maxPeers | svp2p: peer connections held, inbound and outbound together. Inbound may use what is left after `legacy_targetOutboundPeers`, never below 1. Falls back to `legacy_config_MaxPeers` with a deprecation warning. `settings.conf` ships `legacy_config_MaxPeers = 20`, so a node that sets neither key runs with 20 and 12 inbound slots (20 less the default outbound target of 8) |
 | MaxPeersPerIP | int | 5 | not set | legacy_maxPeersPerIP | svp2p: inbound connections from one IP, counted from accept until close. 0 or below turns the per-IP check off. Falls back to `legacy_config_MaxPeersPerIP` with a deprecation warning |
@@ -138,6 +138,24 @@ The service therefore refuses to start, with a configuration error, in three cas
 This limit applies to a node that is already past the checkpoint too. Run the legacy service in these
 cases. A network with no checkpoints has no such limit.
 
+### Receive budget (svp2p)
+
+svp2p holds at most 128 MiB of inbound message bodies in memory across all peers. The value is a
+constant (`receiveBudgetBytes` in `services/svp2p/protocol/manager.go`), not a setting.
+
+- **What counts.** Every `tx` and `cmpctblock`, and any other message above 256 KiB. Blocks and
+  `blocktxn` are streamed and do not count.
+- **When.** svp2p charges the declared length before it reads the body. It releases the charge when
+  the message is processed or dropped, or when the peer disconnects.
+- **Over the budget.** svp2p reads the body off the socket and drops it. It does not wait and it does
+  not score the peer. It forgets that it asked for a dropped transaction, so the next `inv` requests
+  the transaction again.
+- **A message larger than the budget** is accepted when no other message is charged.
+- **Slow bodies.** A peer that does not deliver a charged body within `legacy_peerIdleTimeout` is
+  disconnected.
+
+The budget counts payload bytes. The heap in use is several times that while a body is decoded.
+
 ### Compact blocks (svp2p)
 
 `legacy_compactBlocks` turns on the BIP152 compact-block RECEIVE path, and nothing else. svp2p
@@ -153,6 +171,8 @@ svp2p answers a `getdata` for `MSG_CMPCT_BLOCK` with the full block, which BIP15
 (`Serving.OnGetData` in `services/svp2p/protocol/serving.go`). Turning the flag on makes such a
 request possible, because SVNode reads our `sendcmpct` as a willingness to provide compact blocks
 (`net_processing.cpp:1942-1946`). An inbound `getblocktxn` draws no reply.
+svp2p reads its body off the socket and drops it, and does the same with a `cmpctblock` while the
+flag is off.
 
 Every reconstruction failure falls back to an ordinary `getdata` for the whole block, so the flag
 costs bandwidth rather than correctness. It is not free of consequence for the announcing peer: a

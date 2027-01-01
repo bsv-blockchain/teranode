@@ -12,7 +12,7 @@ import (
 // and protocol/getdata.go — add nothing here for a state machine's convenience.
 type PeerConn interface {
 	Start(ctx context.Context)
-	Inbound() <-chan wire.Message
+	Inbound() <-chan InboundMessage
 	InboundBlocks() <-chan *BlockStream
 	InboundTxns() <-chan *TxnStream
 	Send(msg wire.Message) error

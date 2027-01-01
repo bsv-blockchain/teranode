@@ -1065,7 +1065,7 @@ func (bd *BlockDownloader) removeFromFlight(peer *SyncPeer, hash chainhash.Hash,
 		// one block while another of its claims is released keeps its
 		// reconstruction.
 		if state.compact != nil && state.compact.hash == hash {
-			state.compact = nil
+			state.dropCompact()
 		}
 
 		if state.compactIngest != nil && state.compactIngest.hash == hash {
@@ -1361,7 +1361,7 @@ func (bd *BlockDownloader) clearPeer(peer *SyncPeer) {
 		// too, and that is correct: the peer keeps the connection but no
 		// longer owes us this block, so a blocktxn for it would be
 		// unsolicited.
-		peer.State.compact = nil
+		peer.State.dropCompact()
 		peer.State.compactIngest = nil
 	}
 }

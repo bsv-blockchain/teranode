@@ -1,6 +1,8 @@
 package protocol
 
 import (
+	"encoding/binary"
+	"net"
 	"testing"
 	"time"
 
@@ -72,7 +74,7 @@ func TestInbound_StreamsCarryTheConfiguredBlockPayloadCap(t *testing.T) {
 	}, nil)
 
 	id := testAssociationID(3)
-	_ = establishAssociation(t, m, id)
+	general := establishAssociation(t, m, id)
 
 	raw := dialRaw(t, nodeAddr(t, m, "127.0.0.1"))
 	writeMsg(t, raw, &wire.MsgCreateStream{
@@ -96,6 +98,8 @@ func TestInbound_StreamsCarryTheConfiguredBlockPayloadCap(t *testing.T) {
 		require.True(t, held)
 		require.Equal(t, uint64(maxTx), txLimit, "stream %d must carry maxtxsizepolicy", streamType)
 	}
+
+	requireChargedToTheNodeBudget(t, m, general.nc, raw)
 }
 
 // The outbound DATA1 connection is opened on a separate socket with its own
@@ -137,4 +141,29 @@ func TestOutbound_Data1CarriesTheConfiguredBlockPayloadCap(t *testing.T) {
 		require.True(t, held)
 		require.Equal(t, uint64(maxTx), txLimit, "stream %d must carry maxtxsizepolicy", streamType)
 	}
+
+	requireChargedToTheNodeBudget(t, m, peer.Conns()...)
+}
+
+// requireChargedToTheNodeBudget declares a tx on each connection and expects the
+// one node-wide budget to hold them all before any body arrives.
+func requireChargedToTheNodeBudget(t *testing.T, m *PeerManager, conns ...net.Conn) {
+	t.Helper()
+
+	const declared = 1000
+
+	require.Len(t, conns, 2)
+
+	for _, nc := range conns {
+		frame := make([]byte, wire.MessageHeaderSize)
+		binary.LittleEndian.PutUint32(frame[0:4], uint32(m.tSettings.ChainCfgParams.Net))
+		copy(frame[4:4+wire.CommandSize], wire.CmdTx)
+		binary.LittleEndian.PutUint32(frame[16:20], declared)
+
+		_, err := nc.Write(frame)
+		require.NoError(t, err)
+	}
+
+	require.Eventually(t, func() bool { return m.recvBudget.Outstanding() == int64(len(conns)*declared) },
+		5*time.Second, 10*time.Millisecond, "every stream must charge the node-wide receive budget")
 }

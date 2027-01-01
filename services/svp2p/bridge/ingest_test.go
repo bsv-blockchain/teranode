@@ -626,8 +626,8 @@ func TestIngestBlock_ReleasesARealBlockStream(t *testing.T) {
 
 	select {
 	case msg := <-conn.Inbound():
-		ping, ok := msg.(*wire.MsgPing)
-		require.True(t, ok, "expected the ping that follows the block, got %T", msg)
+		ping, ok := msg.Message.(*wire.MsgPing)
+		require.True(t, ok, "expected the ping that follows the block, got %T", msg.Message)
 		require.Equal(t, pingNonce, ping.Nonce)
 	case <-time.After(30 * time.Second):
 		t.Fatal("the read loop is still parked on the block stream: IngestBlock did not release it")

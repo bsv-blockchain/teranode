@@ -3,9 +3,12 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,16 +104,19 @@ func (l *debugCaptureLogger) contains(substr string) bool {
 func newTxIngestingTestPeer(t *testing.T, ingestor TxIngestor) (*Peer, *scriptedPeer) {
 	t.Helper()
 
-	return newTxIngestingTestPeerWithLogger(t, ingestor, ulogger.TestLogger{})
+	return newTxIngestingTestPeerWith(t, ingestor, ulogger.TestLogger{}, nil)
 }
 
-func newTxIngestingTestPeerWithLogger(t *testing.T, ingestor TxIngestor, logger ulogger.Logger) (*Peer, *scriptedPeer) {
+// newTxIngestingTestPeerWith runs the peer over an Association with the
+// production queue depth and write timeout, as the manager does.
+func newTxIngestingTestPeerWith(t *testing.T, ingestor TxIngestor, logger ulogger.Logger, budget *transport.ReceiveBudget) (*Peer, *scriptedPeer) {
 	t.Helper()
 
 	a, b := net.Pipe()
 	conn := transport.New(a, transport.Config{
 		Net: wire.MainNet, ProtocolVersion: wire.ProtocolVersion,
-		SendBudgetBytes: 1 << 20, RecvQueueLen: 32, WriteTimeout: 5 * time.Second,
+		SendBudgetBytes: 1 << 20, RecvQueueLen: recvQueueLen, WriteTimeout: writeTimeout,
+		MaxTxPayload: 100_000_000, Budget: budget,
 	})
 
 	cfg := PeerConfig{
@@ -121,7 +127,7 @@ func newTxIngestingTestPeerWithLogger(t *testing.T, ingestor TxIngestor, logger 
 			LocalAddr:          wire.NewNetAddressIPPort(nil, 8333, 0),
 			RemoteAddr:         wire.NewNetAddressIPPort(nil, 8333, 0),
 		},
-		Conn: conn, Logger: logger,
+		Conn: transport.NewAssociation(conn, nil), Logger: logger,
 		IdleTimeout: 5 * time.Second, PingInterval: 5 * time.Second, BanThreshold: 100,
 		TxIngestor: ingestor,
 	}
@@ -221,7 +227,7 @@ func TestPeerSendsTxRejectFromIngestor(t *testing.T) {
 func TestPeerDropsTxWhenIngestQueueFull(t *testing.T) {
 	ing := newBlockingTxIngestor(TxIngestOutcome{})
 	logger := &debugCaptureLogger{}
-	peer, sp := newTxIngestingTestPeerWithLogger(t, ing, logger)
+	peer, sp := newTxIngestingTestPeerWith(t, ing, logger, nil)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -265,17 +271,16 @@ func TestPeerDropsTxWhenIngestQueueFull(t *testing.T) {
 func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 	ing := newBlockingTxIngestor(TxIngestOutcome{})
 	logger := &debugCaptureLogger{}
-	peer, sp := newTxIngestingTestPeerWithLogger(t, ing, logger)
 
 	first := wire.NewMsgTx(1)
-	budget := newByteBudget(int64(first.SerializeSize()) + 5)
+	budget := transport.NewReceiveBudget(int64(first.SerializeSize()) + 5)
+	peer, sp := newTxIngestingTestPeerWith(t, ing, logger, budget)
 
 	var (
 		forgetMu sync.Mutex
 		forgot   []chainhash.Hash
 	)
 
-	peer.cfg.TxBudget = budget
 	peer.cfg.ForgetRequestedTx = func(_ *SyncPeer, h chainhash.Hash) {
 		forgetMu.Lock()
 		forgot = append(forgot, h)
@@ -306,7 +311,7 @@ func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "a tx past the byte budget must be dropped and logged")
 
 	require.Equal(t, uint64(1), peer.Info().TxDropped)
-	require.Equal(t, int64(first.SerializeSize()), budget.outstanding(), "only the held tx may stay charged")
+	require.Equal(t, int64(first.SerializeSize()), budget.Outstanding(), "only the held tx may stay charged")
 
 	forgetMu.Lock()
 	require.Equal(t, []chainhash.Hash{second.TxHash()}, forgot, "the refused tx must be forgotten so a later inv requests it again")
@@ -314,7 +319,7 @@ func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 
 	close(ing.release)
 
-	require.Eventually(t, func() bool { return budget.outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return budget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the bytes must return to the budget once the tx is judged")
 
 	peer.Disconnect("test done")
@@ -324,10 +329,8 @@ func TestPeerRefusesTxPastByteBudget(t *testing.T) {
 // queued gives their bytes back to the node-wide budget.
 func TestPeerReleasesQueuedTxBytesOnExit(t *testing.T) {
 	ing := newBlockingTxIngestor(TxIngestOutcome{})
-	peer, sp := newTxIngestingTestPeer(t, ing)
-
-	budget := newByteBudget(1 << 20)
-	peer.cfg.TxBudget = budget
+	budget := transport.NewReceiveBudget(1 << 20)
+	peer, sp := newTxIngestingTestPeerWith(t, ing, ulogger.TestLogger{}, budget)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -356,7 +359,7 @@ func TestPeerReleasesQueuedTxBytesOnExit(t *testing.T) {
 		sp.write(t, tx)
 	}
 
-	require.Eventually(t, func() bool { return budget.outstanding() > int64(wire.NewMsgTx(1).SerializeSize()) },
+	require.Eventually(t, func() bool { return budget.Outstanding() > int64(wire.NewMsgTx(1).SerializeSize()) },
 		5*time.Second, 10*time.Millisecond, "the queued txs must be charged")
 
 	peer.Disconnect("test done")
@@ -367,6 +370,120 @@ func TestPeerReleasesQueuedTxBytesOnExit(t *testing.T) {
 		t.Fatal("peer never stopped")
 	}
 
-	require.Eventually(t, func() bool { return budget.outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return budget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"a departed peer must leave no bytes charged")
+}
+
+// TestPeerBoundsTxBytesWhileTheLoopIsStalled pins the receive budget against a
+// peer that stops reading, blocks the loop behind unanswered pongs and sends
+// large txs: they must be refused before they pile up in the inbound channels.
+func TestPeerBoundsTxBytesWhileTheLoopIsStalled(t *testing.T) {
+	const (
+		limit  = 32 << 20
+		txSize = 5 << 20
+		sent   = 40
+	)
+
+	ing := newBlockingTxIngestor(TxIngestOutcome{})
+	budget := transport.NewReceiveBudget(limit)
+	peer, sp := newTxIngestingTestPeerWith(t, ing, ulogger.TestLogger{}, budget)
+
+	var forgotten atomic.Int64
+
+	peer.cfg.ForgetRequestedTx = func(*SyncPeer, chainhash.Hash) { forgotten.Add(1) }
+
+	done := make(chan struct{})
+
+	go func() {
+		_ = peer.Run(t.Context())
+
+		close(done)
+	}()
+
+	completeHandshake(t, sp)
+
+	before := liveHeap()
+
+	// One pong blocks in the writer, 16 fill the priority lane, and the next
+	// blocks the loop.
+	for i := range 20 {
+		sp.write(t, wire.NewMsgPing(uint64(i)))
+	}
+
+	for i := range sent {
+		tx := wire.NewMsgTx(1)
+		tx.LockTime = uint32(i) //nolint:gosec // test data, distinguishes each tx's hash
+		tx.AddTxOut(wire.NewTxOut(0, make([]byte, txSize)))
+		sp.write(t, tx)
+	}
+
+	require.Zero(t, ing.callCount(), "the loop must be stalled for this test to mean anything")
+	require.LessOrEqual(t, budget.Outstanding(), int64(limit))
+	require.Greater(t, budget.Outstanding(), int64(limit-2*txSize), "the txs in the channels must be charged")
+	require.Less(t, liveHeap()-before, int64(2*limit))
+
+	// The peer reads again, the loop runs on, and every refused tx is forgotten
+	// so that the next inv asks for it again.
+	go func() { _, _ = io.Copy(io.Discard, sp.nc) }()
+
+	require.Eventually(t, func() bool { return forgotten.Load() == sent-limit/(txSize+1000) },
+		10*time.Second, 10*time.Millisecond)
+	require.Equal(t, uint64(forgotten.Load()), peer.Info().TxDropped) //nolint:gosec // a count is never negative
+
+	peer.Disconnect("test done")
+	<-done
+
+	require.Eventually(t, func() bool { return budget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"a departed peer must leave no bytes charged")
+}
+
+// TestPeerReleasesUnreadTxBytesOnExit is the disconnect of a peer whose loop
+// never reached the txs: they are still in the two inbound channels.
+func TestPeerReleasesUnreadTxBytesOnExit(t *testing.T) {
+	budget := transport.NewReceiveBudget(1 << 20)
+	peer, sp := newTxIngestingTestPeerWith(t, newBlockingTxIngestor(TxIngestOutcome{}), ulogger.TestLogger{}, budget)
+
+	done := make(chan struct{})
+
+	go func() {
+		_ = peer.Run(t.Context())
+
+		close(done)
+	}()
+
+	completeHandshake(t, sp)
+
+	for i := range 20 {
+		sp.write(t, wire.NewMsgPing(uint64(i)))
+	}
+
+	// More than one channel holds, so both the stream's and the association's
+	// have entries left.
+	const sent = recvQueueLen + 50
+
+	for i := range sent {
+		tx := wire.NewMsgTx(1)
+		tx.LockTime = uint32(i) //nolint:gosec // test data, distinguishes each tx's hash
+		sp.write(t, tx)
+	}
+
+	require.Equal(t, int64(sent*wire.NewMsgTx(1).SerializeSize()), budget.Outstanding())
+
+	peer.Disconnect("test done")
+	<-done
+
+	require.Eventually(t, func() bool { return budget.Outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"a departed peer must leave no bytes charged")
+}
+
+// liveHeap is the heap still reachable after a collection, in bytes.
+func liveHeap() int64 {
+	runtime.GC()
+	runtime.GC()
+
+	var stats runtime.MemStats
+
+	runtime.ReadMemStats(&stats)
+
+	return int64(stats.HeapAlloc) //nolint:gosec // a heap size fits an int64
 }

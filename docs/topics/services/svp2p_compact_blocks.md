@@ -80,9 +80,13 @@ follow-up.
    score.
 3. **Announce.** The peer sends `cmpctblock`: the 80-byte header, a nonce, the
    prefilled transactions, and one 48-bit short ID per remaining transaction.
+   The message counts against the node-wide receive budget until the block is
+   ingested or given up. A `cmpctblock` the budget refuses is dropped with no
+   score, and the block arrives by `getdata` instead. With
+   `legacy_compactBlocks` off, the transport drops every `cmpctblock` unread.
 4. **Accept the header.** svp2p accepts the header into the index AFTER the
    parent check and BEFORE every guard in section 4
-   (`services/svp2p/protocol/compactdispatch.go:166-192`). A `cmpctblock` whose
+   (`claimCompactBlock` in `services/svp2p/protocol/compactdispatch.go`). A `cmpctblock` whose
    parent is unknown returns earlier than this, with no header accepted, exactly
    as SVNode returns at `net_processing.cpp:3721-3733` before
    `ProcessNewBlockHeaders` at `:3740`.

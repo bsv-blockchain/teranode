@@ -137,8 +137,8 @@ func recvPing(t *testing.T, c *Conn, nonce uint64) {
 	case msg, open := <-c.Inbound():
 		require.True(t, open, "inbound channel closed")
 
-		ping, ok := msg.(*wire.MsgPing)
-		require.True(t, ok, "expected a ping, got %T", msg)
+		ping, ok := msg.Message.(*wire.MsgPing)
+		require.True(t, ok, "expected a ping, got %T", msg.Message)
 		require.Equal(t, nonce, ping.Nonce)
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the message after the block")
@@ -197,7 +197,7 @@ func TestBlockStreamNoBlockOnInbound(t *testing.T) {
 
 	select {
 	case msg := <-cb.Inbound():
-		t.Fatalf("block leaked onto Inbound() as %T", msg)
+		t.Fatalf("block leaked onto Inbound() as %T", msg.Message)
 	default:
 	}
 
@@ -380,7 +380,7 @@ func TestBlockStreamBlocksReadLoop(t *testing.T) {
 
 	select {
 	case msg := <-cb.Inbound():
-		t.Fatalf("read loop advanced past an open block stream: %T", msg)
+		t.Fatalf("read loop advanced past an open block stream: %T", msg.Message)
 	case <-time.After(250 * time.Millisecond):
 	}
 
@@ -588,7 +588,7 @@ func TestNonBlockCorruptChecksumFailsConn(t *testing.T) {
 
 	select {
 	case msg, open := <-cb.Inbound():
-		require.False(t, open, "a frame with a bad checksum must not be delivered, got %v", msg)
+		require.False(t, open, "a frame with a bad checksum must not be delivered, got %v", msg.Message)
 	case <-time.After(5 * time.Second):
 		t.Fatal("inbound channel did not close")
 	}

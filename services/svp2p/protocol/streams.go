@@ -369,6 +369,8 @@ func (m *PeerManager) moveStream(nc net.Conn, cs *wire.MsgCreateStream) error {
 		MaxBlockPayload:     m.maxBlockPayload,
 		MaxTxPayload:        m.maxTxPayload,
 		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Budget:              m.recvBudget,
+		ChargedBodyTimeout:  m.tSettings.Legacy.PeerIdleTimeout,
 		Logger:              m.logger,
 		StreamType:          cs.StreamType,
 	})
@@ -709,6 +711,8 @@ func (m *PeerManager) openNewStreamConnection(ctx context.Context, ps pendingStr
 		MaxBlockPayload:     m.maxBlockPayload,
 		MaxTxPayload:        m.maxTxPayload,
 		AcceptCompactBlocks: m.tSettings.Legacy.CompactBlocks,
+		Budget:              m.recvBudget,
+		ChargedBodyTimeout:  m.tSettings.Legacy.PeerIdleTimeout,
 		Logger:              m.logger,
 		StreamType:          ack.StreamType,
 	})
