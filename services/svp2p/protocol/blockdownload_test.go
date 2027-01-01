@@ -2792,6 +2792,26 @@ func TestCheckStall_RotationDoesNotForgiveTheFrontBlockClock(t *testing.T) {
 	require.Equal(t, StallActionDisconnectTimeout, f.bd.CheckStall(peer, noIngest, testNow+micros(10*time.Minute)+1))
 }
 
+// TestCheckStall_ASecondRotationReleasesAReHandedBatch: a silent peer re-handed
+// blocks is rotated again before its carried clock runs out. It then owes
+// nothing, so it is kept however much time passes.
+func TestCheckStall_ASecondRotationReleasesAReHandedBatch(t *testing.T) {
+	f := newDownloadFixture(t, 3)
+	peer := f.syncingPeer(t, "1.2.3.4:8333")
+
+	first := testNow + micros(MaxLastBlockTime) + 1
+	require.Equal(t, StallActionNone, f.bd.CheckStall(peer, noIngest, testNow))
+	require.Equal(t, StallActionRotateSyncPeer, f.bd.CheckStall(peer, noIngest, first))
+
+	require.True(t, f.bd.MarkBlockAsInFlight(peer, f.node(t, 3), first+micros(time.Second)))
+
+	peer.State.fSyncStarted = true
+
+	require.Equal(t, StallActionRotateSyncPeer, f.bd.CheckStall(peer, noIngest, first+micros(MaxLastBlockTime)+1))
+	require.Zero(t, f.bd.BlocksInFlight(), "the second rotation must put the blocks back on offer")
+	require.Equal(t, StallActionNone, f.bd.CheckStall(peer, noIngest, testNow+micros(time.Hour)))
+}
+
 // TestBlockReceived_ClearsTheCarriedClock: a rotated peer that then DELIVERS
 // has paid its debt; the next batch it is handed starts a fresh clock.
 func TestBlockReceived_ClearsTheCarriedClock(t *testing.T) {

@@ -59,11 +59,14 @@ func TestParity_MultiPeerDistribution(t *testing.T) {
 		Drive: func(t *testing.T, n *nodeUnderTest, peers []*svp2ptest.ScriptedPeer) {
 			n.WaitForHeight(t, chain, 240*time.Second)
 
-			// How long the silent peer had been owing its LAST batch when the
-			// sync finished: a peer inside its per-block budget is rightly kept.
+			// How long the silent peer has owed its LAST batch when the sync
+			// finishes. A rotation takes the blocks back, so a peer rotated after
+			// that batch owes nothing, however long ago it was asked.
 			owing := time.Duration(0)
+			rotated := n.Logger.LastMatch("rotating the sync peer " + peers[2].Addr + ":")
+
 			for _, e := range peers[2].Transcript.Snapshot() {
-				if e.Dir == svp2ptest.In && e.Cmd == "getdata" {
+				if e.Dir == svp2ptest.In && e.Cmd == "getdata" && e.At.After(rotated) {
 					owing = time.Since(e.At)
 				}
 			}
@@ -106,14 +109,12 @@ func TestParity_MultiPeerDistribution(t *testing.T) {
 		"the silent peer is handed at most %d batches per connection", batchesPerConn)
 	owing, err := time.ParseDuration(s.Notes["silent-owing-at-end"])
 	require.NoError(t, err)
-	// Three legitimate outcomes: dropped on the carried clock; handed only its
-	// first batch, which the rotation released so it owed nothing more (the
-	// serving peers took the rest of the window); or re-handed so late that its
-	// budget had not run out when the sync finished.
-	require.True(t, s.Disconnected["peer2"] == "node" ||
-		s.Requests["peer2"] <= protocol.MaxBlocksInTransitPerPeer ||
-		owing < budget+maxLastBlockTime,
-		"a silent peer re-handed blocks and owing them past its budget must be dropped (requests=%d, owing %s at the end, disconnected=%q)",
+	// Three legitimate outcomes: dropped on the carried clock; owing nothing,
+	// because a rotation released its last batch and the serving peers took the
+	// rest of the window; or handed a batch so late that its budget had not run
+	// out when the sync finished.
+	require.True(t, s.Disconnected["peer2"] == "node" || owing < budget+maxLastBlockTime,
+		"a silent peer owing blocks past its budget must be dropped (requests=%d, owing %s at the end, disconnected=%q)",
 		s.Requests["peer2"], owing, s.Disconnected["peer2"])
 
 	require.GreaterOrEqual(t, s.Served["peer0"]+s.Served["peer1"], chain, "every block crossed the wire from a serving peer")

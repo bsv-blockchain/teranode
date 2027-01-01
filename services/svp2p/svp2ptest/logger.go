@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
 )
@@ -18,6 +19,7 @@ type RecordingLogger struct {
 
 	mu    sync.Mutex
 	lines []string
+	times []time.Time
 }
 
 func (l *RecordingLogger) record(format string, args ...interface{}) {
@@ -25,6 +27,7 @@ func (l *RecordingLogger) record(format string, args ...interface{}) {
 	defer l.mu.Unlock()
 
 	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+	l.times = append(l.times, time.Now())
 }
 
 func (l *RecordingLogger) Warnf(format string, args ...interface{}) { l.record(format, args...) }
@@ -76,6 +79,21 @@ func (l *RecordingLogger) Lines() []string {
 	copy(out, l.lines)
 
 	return out
+}
+
+// LastMatch reports when the newest line containing substr was recorded, or the
+// zero time when there is none.
+func (l *RecordingLogger) LastMatch(substr string) time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		if strings.Contains(l.lines[i], substr) {
+			return l.times[i]
+		}
+	}
+
+	return time.Time{}
 }
 
 // Matching returns the recorded lines that contain substr.
