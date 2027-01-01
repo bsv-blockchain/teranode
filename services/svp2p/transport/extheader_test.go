@@ -199,18 +199,22 @@ func TestSendBlock_RoundTripsAcrossTheExtendedBoundary(t *testing.T) {
 			require.NoError(t, err)
 			defer ln.Close()
 
+			sent := make(chan error, 1)
+
 			go func() {
 				nc, err := net.Dial("tcp", ln.Addr().String())
-				require.NoError(t, err)
+				if err != nil {
+					sent <- err
+					return
+				}
 
 				c := New(nc, Config{Net: wire.MainNet, ProtocolVersion: ExtendedPayloadVersion, SendBudgetBytes: 1 << 20, RecvQueueLen: 4, WriteTimeout: time.Minute})
 				c.Start(context.Background())
 
-				err = c.SendBlock(context.Background(), BlockSendRequest{
+				sent <- c.SendBlock(context.Background(), BlockSendRequest{
 					Length: length,
 					Open:   func(context.Context) (io.ReadCloser, error) { return nopCloser{&countingReader{left: length}}, nil },
 				})
-				require.NoError(t, err)
 			}()
 
 			nc, err := ln.Accept()
@@ -233,6 +237,7 @@ func TestSendBlock_RoundTripsAcrossTheExtendedBoundary(t *testing.T) {
 			n, err := io.Copy(io.Discard, bs.TxReader())
 			require.NoError(t, err)
 			require.Equal(t, length, preConsumed+uint64(n))
+			require.NoError(t, <-sent)
 		})
 	}
 }
