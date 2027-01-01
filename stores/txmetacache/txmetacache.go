@@ -790,9 +790,9 @@ func (t *TxMetaCache) GetMetaCachedInto(_ context.Context, hashes []chainhash.Ha
 		}
 
 		// The decoder above already walked the entry to an exact 8-byte own position, which
-		// readStrict checked, but it ignores flag bits past the five it decodes; strict input
-		// refuses those, as admission and the single read do.
-		if t.laneStrict && entry[16]&^0b11111 != 0 {
+		// readStrict checked, but it ignores flag bits it does not decode; strict input refuses
+		// any outside meta.MetaFlagBits, as admission and the single read do.
+		if t.laneStrict && entry[16]&^meta.MetaFlagBits != 0 {
 			lane.CountStrictRefusal("txmetacache", lane.StrictCacheRead, lane.StrictReasonMalformed, 1)
 			t.cache.Del(hashes[i][:])
 			refuse(i, errors.NewProcessingError("txmeta cache entry for %s has unknown flag bits under strict lane input", hashes[i]))
