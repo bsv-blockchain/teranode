@@ -41,8 +41,10 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 | SavePeers | bool | false | not set | legacy_savePeers | Persist the address book. When false the address manager is given no directory and keeps nothing across a restart |
 | AllowSyncCandidateFromLocalPeers | bool | false | not set | legacy_allowSyncCandidateFromLocalPeers | Regtest only. False admits only 127.0.0.1 and localhost peers as sync candidates. On every other network the setting is not read |
 | TempStore | *url.URL | "file://./data/tempstore" | `file://${DATADIR}/tempstore?checksum=false` | temp_store | Blob store for temporary data. The out-of-order block park writes here and needs a file:// URL |
-| PeerIdleTimeout | time.Duration | 125s | not set | legacy_peerIdleTimeout | Disconnect a peer after this long with no message. A multistream association with recent traffic on another stream resets the timer. Half this value bounds the streaming pipeline's admission wait |
+| PeerIdleTimeout | time.Duration | 125s | not set | legacy_peerIdleTimeout | Disconnect a peer after this long with no message. A multistream association with recent traffic on another stream resets the timer. Half this value bounds the streaming pipeline's admission wait. svp2p: also the longest a peer may take to deliver one message body that counts against the receive budget |
 | PeerSendTimeout | time.Duration | 20m | not set | legacy_peerSendTimeout | Disconnect a peer whose socket has accepted no bytes for at least this long. The check runs once per timeout window, so a peer that stalls partway through a window is dropped after between one and two times this value; SV Node `-p2ptimeout` drops it after one. Same default as SV Node. Non-positive falls back to 20m |
+| MaxPeers | int | 125 | not set | legacy_maxPeers | svp2p: peer connections held, inbound and outbound together. Inbound may use what is left after `legacy_targetOutboundPeers`, never below 1. Falls back to `legacy_config_MaxPeers` with a deprecation warning. `settings.conf` ships `legacy_config_MaxPeers = 20`, so a node that sets neither key runs with 20 and 12 inbound slots (20 less the default outbound target of 8) |
+| MaxPeersPerIP | int | 5 | not set | legacy_maxPeersPerIP | svp2p: inbound connections from one IP, counted from accept until close. 0 or below turns the per-IP check off. Falls back to `legacy_config_MaxPeersPerIP` with a deprecation warning |
 | MaxAddnodePeers | int | 8 | not set | legacy_maxAddnodePeers | Ceiling on addnode peers, budgeted separately from MaxPeers and enforced on both the startup list and the runtime RPC |
 | ReplenishInterval | time.Duration | 2s | not set | legacy_replenishInterval | How often the connection manager dials to close its outbound deficit. 0 restores the one-minute ticker and disables the event-driven wake |
 | MaxFeelerPeers | int | 1 | not set | legacy_maxFeelerPeers | Peer slots reserved for short-lived feeler probes, and the cap on probes at once. 0 disables feelers and the reservation together |
@@ -60,6 +62,24 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 | ParkStoreTimeout | time.Duration | 10s | not set | legacy_parkStoreTimeout | Deadline on each park blob store operation, bounding the wait for the file store's shared permits. Values below 1s are raised to 1s |
 | PeerRegistryEnabled | bool | true | not set | legacy_peerRegistryEnabled | Mirror connected legacy peers into the centralized peer registry so the dashboard can show them |
 | PeerRegistrySyncInterval | time.Duration | 10s | not set | legacy_peerRegistrySyncInterval | How often that mirror reconciles connected legacy peers into the registry |
+| StoreBatcherSize | int | 1024 | 1024 | legacy_storeBatcherSize | svp2p: **CRITICAL** - Store operation batch size |
+| StoreBatcherConcurrency | int | 32 | 32 | legacy_storeBatcherConcurrency | svp2p: **CRITICAL** - Store operation parallelism |
+| SpendBatcherSize | int | 1024 | 1024 | legacy_spendBatcherSize | svp2p: **CRITICAL** - Spend operation batch size |
+| SpendBatcherConcurrency | int | 4 | 4 | legacy_spendBatcherConcurrency | svp2p: **CRITICAL** - Spend operation parallelism |
+| OutpointBatcherSize | int | 1024 | 1024 | legacy_outpointBatcherSize | svp2p: **CRITICAL** - Outpoint operation batch size |
+| OutpointBatcherConcurrency | int | 32 | 32 | legacy_outpointBatcherConcurrency | svp2p: Outpoint operation parallelism |
+| BlockFailureBackoffBase | time.Duration | 5s | not set | legacy_blockFailureBackoffBase | svp2p: Base per-block backoff after a transient storage/service failure (0 disables) |
+| BlockFailureBackoffMaxDuration | time.Duration | 150s | not set | legacy_blockFailureBackoffMaxDuration | svp2p: Cap on the per-block backoff window and the failure-tracking map TTL, kept below the 180s sync-peer stall window (0 disables) |
+| BlockPrefetchBufferBytes | int64 | 268435456 | not set | legacy_blockPrefetchBufferBytes | svp2p: Byte budget for blocks downloaded ahead of processing during sync (0 disables prefetch) |
+| TargetOutboundPeers | int | 8 | not set | legacy_targetOutboundPeers | svp2p: outbound peers the addrman-driven dialer keeps (SVNode DEFAULT_MAX_OUTBOUND_CONNECTIONS) |
+| BlockDownloadSlowFetchTimeout | time.Duration | 30s | not set | legacy_blockDownloadSlowFetchTimeout | svp2p: a block still not delivered after this may be fetched in parallel from another peer |
+| BlockDownloadMaxParallelFetch | int | 3 | not set | legacy_blockDownloadMaxParallelFetch | svp2p: maximum peers a single block is fetched from at once |
+| MinSyncPeerNetworkSpeed | uint64 | 51200 | not set | legacy_minSyncPeerNetworkSpeed | svp2p: bytes/s below which the sync peer is rotated (0 disables). Falls back to `legacy_config_MinSyncPeerNetworkSpeed` with a deprecation warning |
+| DisableBanning | bool | false | not set | legacy_disableBanning | svp2p: the bsvd `--nobanning` switch. Falls back to `legacy_config_DisableBanning` with a deprecation warning |
+| Whitelists | []string | [] | not set | legacy_whitelists | svp2p: pipe-separated IP addresses and CIDR networks that are never scored or banned for misbehavior (the SVNode `-whitelist` rule). Falls back to `legacy_config_Whitelists` with a deprecation warning |
+| DisableDNSSeed | bool | false | not set | legacy_disableDNSSeed | svp2p: the bsvd `--nodnsseed` switch; with it off the fixed-seed list still applies after 60 s. Falls back to `legacy_config_DisableDNSSeed` with a deprecation warning |
+| CompactBlocks | bool | false | not set | legacy_compactBlocks | svp2p: send `sendcmpct(0,1)` after verack and accept `cmpctblock` (the BIP152 receive path). Every failure falls back to a full `getdata` |
+| CompactBlocksRecentTxs | int | 5000000 | not set | legacy_compactBlocksRecentTxs | svp2p: capacity of the recent-transaction hash ring that compact-block reconstruction matches short IDs against. About 105 bytes per hash (~504 MiB at the default), allocated only when `legacy_compactBlocks` is on |
 
 ## Configuration Dependencies
 
@@ -79,6 +99,125 @@ context), and `${LEGACY_GRPC_PORT}` is `8099`.
 - There is no working `legacy_upnp` key. The struct field exists but nothing
   loads it, so it is always false. UPnP is reached through `legacy_config_Upnp`,
   which is copied onto the legacy config struct by field name.
+- In svp2p, a non-empty `ConnectPeers` also switches off DNS seeding, the
+  fixed-seed fallback and the address-book dialler.
+
+### svp2p and the `legacy_config_*` namespace
+
+The svp2p service (`-svp2p=1`, mutually exclusive with `-legacy=1`) reuses the `legacy_*` keys
+above so a cutover changes no settings. Four keys the legacy service reads through its
+reflective `legacy_config_<Field>` loader have svp2p-owned names: `legacy_disableBanning`,
+`legacy_disableDNSSeed`, `legacy_minSyncPeerNetworkSpeed` and `legacy_whitelists`. svp2p reads the old spelling as
+a fallback when the new key is unset and prints
+`WARN: setting legacy_config_X is deprecated ... set legacy_Y instead` at startup. The
+`legacy_config_*` namespace is removed with the legacy service.
+
+svp2p also honours `excessiveblocksize` at the wire: it is the receive cap for a single block
+(blocks over 4 GiB use the SVNode extended message header), and a value of 0 — documented as
+"unlimited" for validation — is mapped to the 4 GiB default at the wire, with a warning at start.
+
+svp2p disconnects a peer whose misbehavior score reaches 100, bans its IP address for 24 hours, and
+drops every other connection from that address. The ban is saved in `banlist.json` in
+`legacy_workingDir`. Three kinds of peer are exempt:
+
+- A local address, such as 127.0.0.1, is disconnected but not banned.
+- A `legacy_connect_peers` host is disconnected but not banned, whichever side opened the connection,
+  and svp2p dials it again. For an entry that is a name, this covers the IP addresses it resolves to.
+- An address in `legacy_whitelists` gets no score. The service refuses to start when an entry is not
+  a valid IP address or CIDR network.
+
+On a network with hardcoded checkpoints, svp2p takes the blocks below the highest one only by
+quick validation. It produces no header proof, and it writes no lane bitmaps file for those blocks.
+The service therefore refuses to start, with a configuration error, in three cases:
+
+- `blockvalidation_quick_validate_below_checkpoint` is false.
+- The UTXO store nets the blocks below the checkpoint (utxoset).
+- Lane input is strict: `utxostore_laneMigration` is `lanes`, or it is `shadow` and the historical
+  lane conversion is complete.
+
+This limit applies to a node that is already past the checkpoint too. Run the legacy service in these
+cases. A network with no checkpoints has no such limit.
+
+### Receive budget (svp2p)
+
+svp2p limits the bytes of large inbound messages that it holds in memory. The budget is 128 MiB for
+all peers together and 16 MiB for one peer. One transaction above 16 MiB is held in addition to the
+budget. The values are constants (`receiveBudgetBytes` and `peerReceiveBudgetBytes` in
+`services/svp2p/protocol/manager.go`), not settings.
+
+- **What counts.** Every `tx` and `cmpctblock`, and any other message above 256 KiB. Smaller messages
+  do not count. Blocks and `blocktxn` are streamed and do not count.
+- **When.** svp2p charges the bytes as they arrive, so a message header alone reserves nothing. It
+  releases the charge when the message is processed or dropped, or when the peer disconnects. All
+  streams of one peer share its 16 MiB.
+- **Before the handshake.** svp2p reads and drops a message that counts until the peer has sent
+  `version` and `verack`.
+- **Over the budget.** svp2p reads the body off the socket and drops it. It does not wait and it does
+  not score the peer. It forgets that it asked for a dropped transaction, so the next `inv` requests
+  the transaction again. It keeps the header of a dropped `cmpctblock` and requests the block by
+  `getdata`.
+- **A transaction above 16 MiB.** svp2p takes one at a time, up to `maxtxsizepolicy`. It drops another
+  one that arrives meanwhile. Smaller transactions do not wait for it.
+- **A `cmpctblock` above 16 MiB** is always dropped.
+- **Slow bodies.** A peer that does not deliver a charged body within `legacy_peerIdleTimeout` is
+  disconnected.
+
+The charged bytes are therefore at most 128 MiB plus `maxtxsizepolicy`. That is about 234 MB with the
+100 MB value in `settings.conf`. With no policy limit (`0`) the second part is 1 GB. The budget counts
+payload bytes. A decoded transaction that has very many small outputs takes about five times its
+payload in heap.
+
+### Compact blocks (svp2p)
+
+`legacy_compactBlocks` turns on the BIP152 compact-block RECEIVE path, and nothing else. svp2p
+sends `sendcmpct(announce=false, version=1)` once per peer after verack, and it accepts a
+`cmpctblock` a peer sends. svp2p never announces a block as `cmpctblock` and never serves one.
+
+`announce=false` tells the peer to keep announcing by `headers` or `inv`. That announce bool is
+the FIRST of `sendcmpct`'s two fields and the version is the second
+(`net_processing.cpp:2390-2394`; go-wire's `MsgSendcmpct` is `{SendCmpct bool, Version uint64}`),
+and it IS BIP152 high-bandwidth mode. There is no separate flag for it.
+
+svp2p answers a `getdata` for `MSG_CMPCT_BLOCK` with the full block, which BIP152 allows
+(`Serving.OnGetData` in `services/svp2p/protocol/serving.go`). Turning the flag on makes such a
+request possible, because SVNode reads our `sendcmpct` as a willingness to provide compact blocks
+(`net_processing.cpp:1942-1946`). An inbound `getblocktxn` draws no reply.
+svp2p reads its body off the socket and drops it, and does the same with a `cmpctblock` while the
+flag is off.
+
+Every reconstruction failure falls back to an ordinary `getdata` for the whole block, so the flag
+costs bandwidth rather than correctness. It is not free of consequence for the announcing peer: a
+`readFailed` costs that peer nothing, and any known holder may then serve the block, but a
+`readInvalid` scores it 100 and disconnects it. When that peer was the only known holder, the
+block waits for another announcement. See
+[svp2p compact blocks](../../../topics/services/svp2p_compact_blocks.md) for the message flow,
+the outcome table, and the divergences from SVNode.
+
+`legacy_compactBlocksRecentTxs` sizes `bridge.RecentTxIndex`, the ring of recently seen
+transaction hashes that stands in for the mempool SVNode matches short IDs against. Teranode has
+no mempool, so the ring is fed by the txmeta topic's ADD entries alone — those
+that are neither coinbase nor block-originated, since `services/svp2p/bridge/kafka.go:337-340`
+and `:344-351` skip both classes, which is what keeps mined transactions out of the ring. Budget
+about 105 bytes per hash: a 32-byte ring slot plus roughly 70 bytes in the dedup map. At the
+5,000,000 default that is about 504 MiB of resident heap once the ring is full — a 160 MiB ring
+and a ~344 MiB map, measured by `TestRecentTxIndex_FootprintAtDefaultCapacity`. That test LOGS
+the breakdown and asserts only loose bounds — a heap delta above 300 MiB and below 1 GiB — and it
+is skipped unless `SVP2P_MEASURE_INDEX=1` is set, so no CI run re-checks the 504 MiB figure. A
+match adds a
+transient 160 MiB copy of the ring for the length of one call. The ring grows into its capacity
+as hashes arrive, so a node that never fills it never pays for the whole of it. A value of 0 or
+below falls back to the default rather than disabling the index.
+
+Cutover guidance:
+
+- Leave `legacy_compactBlocks` at `false` unless the node has the ~504 MiB of headroom the
+  default ring needs, plus the CPU for one pass over the ring per announced block.
+- Turn it on for one node first and watch the reconstruction log lines. A low hit rate is not a
+  fault: it degrades to one `getblocktxn` that carries most of the block, which is no worse than
+  a `getdata`.
+- Lower `legacy_compactBlocksRecentTxs` on a memory-tight node before turning the feature off. A
+  smaller ring reconstructs less and still saves the round trip on the transactions it holds.
+- The index is allocated only when the flag is on, so a node with the flag off pays nothing.
 
 ### Feeler Probes
 

@@ -143,6 +143,7 @@ nav:
           - Pruner: topics/services/pruner.md
           - Probe: topics/services/probe.md
           - Legacy: topics/services/legacy.md
+          - svp2p Compact Blocks: topics/services/svp2p_compact_blocks.md
           - RPC: topics/services/rpc.md
           - UTXO Persister: topics/services/utxoPersister.md
       - Stores:
